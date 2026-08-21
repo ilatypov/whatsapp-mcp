@@ -24,6 +24,7 @@ import subprocess
 from wa_watcher_common import (
     describe_media,
     download_media,
+    fetch_edited_messages,
     fetch_history as _fetch_history,
     fetch_message_by_id,
     fetch_new_messages,
@@ -44,6 +45,7 @@ HISTORY_LIMIT = 40
 PAST_MEDIA_LIMIT = 3
 SUMMARY_EVERY = 20  # refresh the long-term summary after this many processed messages
 SUMMARY_WINDOW = 150  # how far back the long-term summary looks
+SEEN_CONTENT_LIMIT = 500  # bound on how many message snapshots we keep around to diff edits against
 
 REFERENCE_RE = re.compile(
     r"\b(photo|picture|pic|image|video|pdf|document|doc|file|attachment)\b",
@@ -91,10 +93,12 @@ Recent chat history for context (oldest first; pulled from the chat log, you wer
 {history}
 
 New message from {who}: "{content}"
-{media_note}{past_media_note}{quoted_note}
+{edit_note}{media_note}{past_media_note}{quoted_note}
 Don't limit yourself to answering literal questions -- thoughts, feelings, ideas, and suggestions are fair game too. But before replying, judge it honestly: would this reply be genuinely USEFUL to {who} -- answers a question, adds real information, offers a suggestion that helps, or gives meaningful emotional support? Or would it just be generic warmth/filler that doesn't actually help the person who sent it?
 
 Skip anything where your reply wouldn't be genuinely useful: pure logistics/acknowledgments ("Yes", "Okay", "pls", "Tornado warning"), a bare link with no comment, AND generic validation that doesn't add anything real.
+
+If the note above says this message was edited: most edits are just typo fixes or minor rewording of something already sent -- for those, respond SKIP, since a reply was already sent (or correctly skipped) for the original text and a cosmetic change doesn't warrant a new one. Only treat it as worth a fresh reply if the edit meaningfully changes the question or request -- a new question, an added ask, or a changed detail (date, name, amount) that changes what the right answer would be. In that case judge the edited text fully on its own merits, exactly like a new message.
 
 Use the history above only to understand context for the NEW message -- never reply to something from the history itself, only to the new message. If the new message refers to something earlier (e.g. "that photo from last week"), use whatever local file paths you've been given above to actually look at it with your Read tool if that would help your answer. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer.
 
@@ -118,7 +122,10 @@ def send_reply(text):
 
 
 def load_state():
-    return _load_state(STATE_PATH, CHAT_JID, {}, LOG_PATH)
+    # `last_edited_ts` present in defaults tells wa_watcher_common to derive
+    # an initial edited_at watermark (mirroring last_timestamp) instead of
+    # replaying every historical edit on a fresh install.
+    return _load_state(STATE_PATH, CHAT_JID, {"last_edited_ts": None}, LOG_PATH)
 
 
 def save_state(state):
@@ -197,6 +204,48 @@ def resolve_quoted_message(quoted_message_id):
     return note + "\n"
 
 
+def build_media_note(msg_id, media_type):
+    """Download + describe an attached media file (if any) and return the
+    note text to splice into the classify prompt. Shared by the new-message
+    and edited-message code paths in main() so the two stay in sync."""
+    if not media_type:
+        return ""
+    try:
+        dl = download_media(msg_id, CHAT_JID)
+        if dl.get("success"):
+            desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH)
+            if desc:
+                return f"(This message has an attached {media_type} file -- {desc})\n"
+            return (
+                f"(This message has an attached {media_type} file, "
+                f"saved locally at: {dl['path']})\n"
+            )
+        return (
+            f"(This message has an attached {media_type} file, "
+            f"but downloading it failed: {dl.get('message')})\n"
+        )
+    except Exception as e:
+        return (
+            f"(This message has an attached {media_type} file, "
+            f"but downloading it failed: {e})\n"
+        )
+
+
+def remember_seen_content(state, msg_id, content):
+    """Snapshot a message's content as first seen by the watcher, so that if
+    it's edited later (after the DB has already overwritten the row's
+    content in place) we can still show the model an old-vs-new diff.
+    Bounded to SEEN_CONTENT_LIMIT entries -- since callers always insert in
+    chronological (ts-ascending) order, trimming from the front drops the
+    oldest snapshots first, which are also the ones least likely to still be
+    edited."""
+    seen = state.setdefault("seen_content", {})
+    seen[msg_id] = content or ""
+    if len(seen) > SEEN_CONTENT_LIMIT:
+        for old_id in list(seen.keys())[: len(seen) - SEEN_CONTENT_LIMIT]:
+            del seen[old_id]
+
+
 def summarize_older_history(before_ts):
     rows = _fetch_history(CHAT_JID, before_ts, SUMMARY_WINDOW)
     if not rows:
@@ -213,7 +262,8 @@ def summarize_older_history(before_ts):
         return None
 
 
-def classify_and_answer(content, is_from_me, history, media_note, past_media_note, long_term_summary, quoted_note):
+def classify_and_answer(content, is_from_me, history, media_note, past_media_note, long_term_summary, quoted_note,
+                         edit_note=""):
     who = "the chat owner (you)" if is_from_me else "a family member"
     prompt = CLASSIFY_PROMPT.format(
         who=who,
@@ -223,6 +273,7 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         past_media_note=past_media_note,
         long_term_summary=long_term_summary or "(no long-term summary yet)",
         quoted_note=quoted_note,
+        edit_note=edit_note,
     )
     result = subprocess.run(
         ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS],
@@ -242,8 +293,78 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
     return out
 
 
+def process_edited_messages(state):
+    """Poll for messages that were edited since the last time we checked, and
+    run genuinely-changed ones back through the same classify/reply path as
+    new messages -- reusing CLASSIFY_PROMPT's existing SKIP judgment rather
+    than duplicating it, so most edits (typo fixes, rewording) still end in
+    SKIP just like an ordinary uninteresting message would. See
+    fetch_edited_messages in wa_watcher_common.py for why this is a separate
+    poll from fetch_new_messages: an edit doesn't change the row's original
+    timestamp, so the normal timestamp-keyed cursor never sees it."""
+    edited_rows = fetch_edited_messages(CHAT_JID, state["last_edited_ts"])
+    for msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id, edited_at in edited_rows:
+        is_own_reply = bool(content) and content.startswith(REPLY_PREFIX)
+        if is_own_reply:
+            # Never react to edits of our own replies.
+            state["last_edited_ts"] = edited_at
+            save_state(state)
+            continue
+
+        if ts > state["last_timestamp"]:
+            # This message hasn't been through the new-message poll yet, so
+            # fetch_new_messages will pick it up on its own next pass --
+            # already carrying the edited content, since edits overwrite the
+            # row in place. Processing it here too would just double it up.
+            state["last_edited_ts"] = edited_at
+            save_state(state)
+            continue
+
+        old_content = state.get("seen_content", {}).get(msg_id)
+        if old_content is None or old_content == (content or ""):
+            # Either we never saw this message originally (e.g. watcher was
+            # restarted between the original send and this edit, so there's
+            # nothing to diff against) or the content looks unchanged from
+            # what we already have on record -- nothing new to evaluate.
+            state["last_edited_ts"] = edited_at
+            save_state(state)
+            continue
+
+        log(f"Edited message [{msg_id}] (from_me={is_from_me}): \"{old_content[:150]}\" -> \"{content[:150]}\"")
+
+        quoted_note = resolve_quoted_message(quoted_message_id)
+        media_note = build_media_note(msg_id, media_type)
+        edit_note = (
+            f'(This message was edited -- it originally said: "{old_content}"; '
+            f"the text above is what it now says.)\n"
+        )
+
+        history_rows = _fetch_history(CHAT_JID, ts, HISTORY_LIMIT)
+        history = format_history(history_rows)
+        past_media_note = maybe_fetch_referenced_media(content, history_rows)
+
+        answer = classify_and_answer(
+            content or "(no caption -- just an attached file)", is_from_me, history, media_note,
+            past_media_note, state.get("summary"), quoted_note, edit_note=edit_note,
+        )
+        if answer:
+            try:
+                result = send_reply(answer)
+                log(f"Replied to edit: {answer[:200]} -> {result}")
+            except Exception as e:
+                log(f"Failed to send reply to edit: {e}")
+        else:
+            log("Skipped edit (not a meaningful change, or not genuinely useful)")
+
+        remember_seen_content(state, msg_id, content)
+        state["last_edited_ts"] = edited_at
+        save_state(state)
+
+
 def main():
     state = load_state()
+    state.setdefault("last_edited_ts", state["last_timestamp"])
+    state.setdefault("seen_content", {})
     wake_event = start_wake_listener(WAKE_PORT, LOG_PATH)
     log("Family AI watcher started, polling every %ds (or immediately on webhook wake)" % POLL_SECONDS)
     while True:
@@ -260,30 +381,7 @@ def main():
                     log(f"New message [{msg_id}] (from_me={is_from_me}): {display_content[:200]}")
 
                     quoted_note = resolve_quoted_message(quoted_message_id)
-
-                    media_note = ""
-                    if media_type:
-                        try:
-                            dl = download_media(msg_id, CHAT_JID)
-                            if dl.get("success"):
-                                desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH)
-                                if desc:
-                                    media_note = f"(This message has an attached {media_type} file -- {desc})\n"
-                                else:
-                                    media_note = (
-                                        f"(This message has an attached {media_type} file, "
-                                        f"saved locally at: {dl['path']})\n"
-                                    )
-                            else:
-                                media_note = (
-                                    f"(This message has an attached {media_type} file, "
-                                    f"but downloading it failed: {dl.get('message')})\n"
-                                )
-                        except Exception as e:
-                            media_note = (
-                                f"(This message has an attached {media_type} file, "
-                                f"but downloading it failed: {e})\n"
-                            )
+                    media_note = build_media_note(msg_id, media_type)
 
                     history_rows = _fetch_history(CHAT_JID, ts, HISTORY_LIMIT)
                     history = format_history(history_rows)
@@ -302,6 +400,8 @@ def main():
                     else:
                         log("Skipped (not genuinely useful to the requester)")
 
+                    remember_seen_content(state, msg_id, content)
+
                     state["messages_since_summary"] = state.get("messages_since_summary", 0) + 1
                     if state["messages_since_summary"] >= SUMMARY_EVERY:
                         summary = summarize_older_history(ts)
@@ -311,6 +411,8 @@ def main():
                         state["messages_since_summary"] = 0
                 state["last_timestamp"] = ts
                 save_state(state)
+
+            process_edited_messages(state)
         except Exception as e:
             log(f"Watcher loop error: {e}")
 
