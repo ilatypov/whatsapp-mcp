@@ -17,6 +17,7 @@ the reply would actually be useful to whoever sent the message -- no idle
 chatter, no filler, and never a reply to an old message unless the new
 message actually asks about it."""
 
+import json
 import os
 import re
 import subprocess
@@ -24,12 +25,16 @@ import subprocess
 from wa_watcher_common import (
     describe_media,
     download_media,
+    edit_message,
+    fetch_ai_reply_for_question,
+    fetch_deleted_messages,
     fetch_edited_messages,
     fetch_history as _fetch_history,
     fetch_message_by_id,
     fetch_new_messages,
     load_state as _load_state,
     log as _log,
+    revoke_message,
     save_state as _save_state,
     send_reply as _send_reply,
     start_wake_listener,
@@ -51,6 +56,18 @@ REFERENCE_RE = re.compile(
     r"\b(photo|picture|pic|image|video|pdf|document|doc|file|attachment)\b",
     re.IGNORECASE,
 )
+
+# A message that directly addresses the bot by name should always get a real
+# reply -- being addressed by name is itself a signal it's meant for you,
+# regardless of how minor the message looks on its own.
+AI_ADDRESS_RE = re.compile(r"\bai\b", re.IGNORECASE)
+
+# Sentinel distinguishing "the claude -p call itself failed" (API error, rate
+# limit, non-JSON output) from a genuine SKIP judgment -- both used to
+# collapse to None and get logged identically as "not genuinely useful",
+# which made a hard failure (e.g. a session rate limit) look like every
+# message was being judged useless.
+CLASSIFY_FAILED = object()
 
 # Safety net for replies that hedge about their own necessity instead of
 # just committing to SKIP (the prompt asks for this directly, but models
@@ -76,7 +93,10 @@ CALENDAR_TOOLS = [
     "mcp__claude_ai_Google_Calendar__update_event",
     "mcp__claude_ai_Google_Calendar__respond_to_event",
 ]
-ALLOWED_TOOLS = "Read WebFetch " + " ".join(CALENDAR_TOOLS)
+ALLOWED_TOOLS = (
+    "Read WebFetch Bash(python3 /home/user/whatsapp-mcp/lookup_messages.py *) "
+    + " ".join(CALENDAR_TOOLS)
+)
 
 SUMMARIZE_PROMPT = (
     "Summarize this family WhatsApp group chat log in a concise brief (under "
@@ -97,10 +117,12 @@ New message from {who}: "{content}"
 Don't limit yourself to answering literal questions -- thoughts, feelings, ideas, and suggestions are fair game too. But before replying, judge it honestly: would this reply be genuinely USEFUL to {who} -- answers a question, adds real information, offers a suggestion that helps, or gives meaningful emotional support? Or would it just be generic warmth/filler that doesn't actually help the person who sent it?
 
 Skip anything where your reply wouldn't be genuinely useful: pure logistics/acknowledgments ("Yes", "Okay", "pls", "Tornado warning"), a bare link with no comment, AND generic validation that doesn't add anything real.
+{direct_address_note}
+Judge the new message on its own content, not on the vibe of the surrounding history. If the new message is itself a direct, answerable question or request (e.g. "what's 23x19?"), answer it even if recent history nearby looks like testing, debugging, or meta-chatter about this very bot -- a real question doesn't become a throwaway just because it resembles an earlier test, or because people were recently talking about the bot itself.
 
 If the note above says this message was edited: most edits are just typo fixes or minor rewording of something already sent -- for those, respond SKIP, since a reply was already sent (or correctly skipped) for the original text and a cosmetic change doesn't warrant a new one. Only treat it as worth a fresh reply if the edit meaningfully changes the question or request -- a new question, an added ask, or a changed detail (date, name, amount) that changes what the right answer would be. In that case judge the edited text fully on its own merits, exactly like a new message.
-
-Use the history above only to understand context for the NEW message -- never reply to something from the history itself, only to the new message. If the new message refers to something earlier (e.g. "that photo from last week"), use whatever local file paths you've been given above to actually look at it with your Read tool if that would help your answer. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer.
+{prior_reply_note}
+Use the history above only to understand context for the NEW message -- never reply to something from the history itself, only to the new message. If the new message refers to something earlier (e.g. "that photo from last week"), use whatever local file paths you've been given above to actually look at it with your Read tool if that would help your answer. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer. If the new message references something further back than the recent history above or the long-term summary covers, you can look it up yourself: run `python3 /home/user/whatsapp-mcp/lookup_messages.py --search 'keyword'` (or `--before <timestamp> --limit N` to page further back in time) via your Bash tool to search this chat's full message log directly, rather than guessing or skipping.
 
 You have direct read/write access to this family's Google Calendar (the shared calendar is named "Family" -- use list_calendars to resolve its ID or others by name if needed). If asked about the family's schedule, upcoming events, or to add/move/RSVP to something, actually use the calendar tools rather than saying you can't -- that's a genuinely useful reply. Before creating or modifying an event, make sure you actually have the necessary details (date, time, title) from the message or history; if something critical is genuinely ambiguous, ask a clarifying question as your reply instead of guessing, since a wrong calendar entry is worse than no reply. You do not have delete access -- if asked to remove an event, say so and suggest the owner do it.
 
@@ -117,15 +139,20 @@ def log(msg):
     return _log(LOG_PATH, msg)
 
 
-def send_reply(text):
-    return _send_reply(CHAT_JID, REPLY_PREFIX, text)
+def send_reply(text, reply_to_message_id=None):
+    return _send_reply(CHAT_JID, REPLY_PREFIX, text, reply_to_message_id=reply_to_message_id)
 
 
 def load_state():
-    # `last_edited_ts` present in defaults tells wa_watcher_common to derive
-    # an initial edited_at watermark (mirroring last_timestamp) instead of
-    # replaying every historical edit on a fresh install.
-    return _load_state(STATE_PATH, CHAT_JID, {"last_edited_ts": None}, LOG_PATH)
+    # `last_edited_ts`/`last_deleted_ts` present in defaults tells
+    # wa_watcher_common to derive an initial edited_at/deleted_at watermark
+    # (mirroring last_timestamp) instead of replaying every historical
+    # edit/deletion on a fresh install.
+    return _load_state(
+        STATE_PATH, CHAT_JID,
+        {"last_edited_ts": None, "last_deleted_ts": None},
+        LOG_PATH,
+    )
 
 
 def save_state(state):
@@ -263,8 +290,19 @@ def summarize_older_history(before_ts):
 
 
 def classify_and_answer(content, is_from_me, history, media_note, past_media_note, long_term_summary, quoted_note,
-                         edit_note=""):
+                         edit_note="", prior_reply_note=""):
     who = "the chat owner (you)" if is_from_me else "a family member"
+    direct_address_note = (
+        "This message directly addresses \"ai\" -- always give a real, "
+        "substantive reply; do not respond SKIP for this one, even if it "
+        "would otherwise look minor or like idle chatter, AND EVEN IF the "
+        "long-term summary above characterizes this chat (or the owner "
+        "specifically) as testing/pinging the bot -- that framing does not "
+        "apply here; a direct address always gets answered, full stop. A "
+        "short reply like \"Yep, here -- what's up?\" counts as a real reply "
+        "and is fine if there's nothing more specific to respond to.\n"
+        if AI_ADDRESS_RE.search(content) else ""
+    )
     prompt = CLASSIFY_PROMPT.format(
         who=who,
         content=content.replace('"', "'"),
@@ -274,17 +312,45 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         long_term_summary=long_term_summary or "(no long-term summary yet)",
         quoted_note=quoted_note,
         edit_note=edit_note,
+        direct_address_note=direct_address_note,
+        prior_reply_note=prior_reply_note,
     )
     result = subprocess.run(
-        ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS],
+        ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS, "--output-format", "json"],
         capture_output=True,
         text=True,
         timeout=120,
     )
-    if result.returncode != 0:
-        log(f"claude -p failed: {result.stderr.strip()[:300]}")
-        return None
-    out = result.stdout.strip()
+    # The CLI often still emits valid JSON on stdout even when it exits
+    # nonzero (rate limits, auth errors) -- and stderr can be empty for
+    # those cases, which previously produced a blank, useless failure log
+    # ("claude -p failed: "). Try to parse stdout first regardless of
+    # returncode so the real reason (e.g. a session rate limit) gets logged.
+    payload = None
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        payload = None
+
+    if result.returncode != 0 or (payload and payload.get("is_error")):
+        if payload:
+            reason = payload.get("result") or payload.get("subtype") or "unknown API error"
+            status = payload.get("api_error_status", result.returncode)
+            log(f"claude -p failed ({status}): {reason}")
+        else:
+            log(f"claude -p failed: {result.stderr.strip()[:300] or '(no stderr, no parseable stdout)'}")
+        return CLASSIFY_FAILED
+    if payload is None:
+        # Full output, untruncated -- a 300-char cutoff previously hid exactly
+        # the part that broke parsing (usually stray text before/after the
+        # JSON blob), making this undiagnosable when it recurred.
+        log(f"claude -p returned non-JSON output: {result.stdout.strip()}")
+        return CLASSIFY_FAILED
+
+    cost_usd = payload.get("total_cost_usd")
+    if cost_usd is not None:
+        log(f"turn cost: ${cost_usd:.4f}")
+    out = (payload.get("result") or "").strip()
     if out == "SKIP" or out.upper().startswith("SKIP"):
         return None
     if HEDGE_RE.search(out):
@@ -339,6 +405,27 @@ def process_edited_messages(state):
             f"the text above is what it now says.)\n"
         )
 
+        # Looked up once here, before classifying, so its presence can also
+        # inform the prompt (prior_reply_note below) -- and reused after
+        # classify_and_answer returns to decide edit-vs-send, rather than
+        # querying twice.
+        prior_reply_id = fetch_ai_reply_for_question(CHAT_JID, msg_id)
+        prior_reply_note = (
+            "This question already received a real reply before (you're now "
+            "looking at an edit of it) -- that already establishes it's worth "
+            "engaging with. Your only job here is judging whether this edit "
+            "changes the actual content enough to need a fresh answer (per "
+            "the edit-handling guidance above: a changed detail that changes "
+            "what the right answer would be). Do not skip merely because the "
+            "topic looks like casual trivia or bot-testing based on the "
+            "long-term summary or chat history -- that framing does not "
+            "apply to whether an edit with a genuinely different "
+            "question/answer deserves a fresh reply. If the edit is truly "
+            "cosmetic (typo, rewording) with no change to the actual "
+            "question, SKIP is still correct.\n"
+            if prior_reply_id else ""
+        )
+
         history_rows = _fetch_history(CHAT_JID, ts, HISTORY_LIMIT)
         history = format_history(history_rows)
         past_media_note = maybe_fetch_referenced_media(content, history_rows)
@@ -346,13 +433,25 @@ def process_edited_messages(state):
         answer = classify_and_answer(
             content or "(no caption -- just an attached file)", is_from_me, history, media_note,
             past_media_note, state.get("summary"), quoted_note, edit_note=edit_note,
+            prior_reply_note=prior_reply_note,
         )
-        if answer:
-            try:
-                result = send_reply(answer)
-                log(f"Replied to edit: {answer[:200]} -> {result}")
-            except Exception as e:
-                log(f"Failed to send reply to edit: {e}")
+        if answer is CLASSIFY_FAILED:
+            log("Classify call failed for edit -- see error above, treating as no-reply this turn")
+        elif answer:
+            if prior_reply_id:
+                # We already answered this question once -- update that same
+                # reply in place rather than posting a second, separate one.
+                try:
+                    result = edit_message(CHAT_JID, prior_reply_id, f"{REPLY_PREFIX}{answer}")
+                    log(f"Edited prior reply [{prior_reply_id}] to: {answer[:200]} -> {result}")
+                except Exception as e:
+                    log(f"Failed to edit prior reply [{prior_reply_id}]: {e}")
+            else:
+                try:
+                    result = send_reply(answer, reply_to_message_id=msg_id)
+                    log(f"Replied to edit: {answer[:200]} -> {result}")
+                except Exception as e:
+                    log(f"Failed to send reply to edit: {e}")
         else:
             log("Skipped edit (not a meaningful change, or not genuinely useful)")
 
@@ -361,9 +460,29 @@ def process_edited_messages(state):
         save_state(state)
 
 
+def process_deleted_messages(state):
+    """Poll for messages that were deleted (WhatsApp "delete for everyone")
+    since the last time we checked, and if we ever answered one, revoke our
+    own reply too -- see fetch_ai_reply_for_question/revoke_message in
+    wa_watcher_common.py. Mirrors process_edited_messages's polling style,
+    but keyed on the deleted_at cursor instead of edited_at."""
+    deleted_rows = fetch_deleted_messages(CHAT_JID, state["last_deleted_ts"])
+    for msg_id, content, ts, is_from_me, chat_jid, deleted_at in deleted_rows:
+        reply_id = fetch_ai_reply_for_question(CHAT_JID, msg_id)
+        if reply_id:
+            try:
+                result = revoke_message(CHAT_JID, reply_id)
+                log(f"Deleted question [{msg_id}] had our reply [{reply_id}] -- revoked it -> {result}")
+            except Exception as e:
+                log(f"Deleted question [{msg_id}] had our reply [{reply_id}], but revoking it failed: {e}")
+        state["last_deleted_ts"] = deleted_at
+        save_state(state)
+
+
 def main():
     state = load_state()
     state.setdefault("last_edited_ts", state["last_timestamp"])
+    state.setdefault("last_deleted_ts", state["last_timestamp"])
     state.setdefault("seen_content", {})
     wake_event = start_wake_listener(WAKE_PORT, LOG_PATH)
     log("Family AI watcher started, polling every %ds (or immediately on webhook wake)" % POLL_SECONDS)
@@ -391,9 +510,11 @@ def main():
                         display_content, is_from_me, history, media_note, past_media_note,
                         state.get("summary"), quoted_note,
                     )
-                    if answer:
+                    if answer is CLASSIFY_FAILED:
+                        log("Classify call failed -- see error above, treating as no-reply this turn")
+                    elif answer:
                         try:
-                            result = send_reply(answer)
+                            result = send_reply(answer, reply_to_message_id=msg_id)
                             log(f"Replied: {answer[:200]} -> {result}")
                         except Exception as e:
                             log(f"Failed to send reply: {e}")
@@ -413,6 +534,7 @@ def main():
                 save_state(state)
 
             process_edited_messages(state)
+            process_deleted_messages(state)
         except Exception as e:
             log(f"Watcher loop error: {e}")
 
