@@ -93,9 +93,28 @@ CALENDAR_TOOLS = [
     "mcp__claude_ai_Google_Calendar__update_event",
     "mcp__claude_ai_Google_Calendar__respond_to_event",
 ]
+# Event lookup via the local ticketmaster MCP server (ticketmaster-mcp/),
+# which wraps Ticketmaster's official Discovery API. The claude.ai
+# "Ticketmaster" connector is deliberately not used: it rejects this client
+# during the MCP initialize handshake ("client not permitted"), so it exposes
+# no tools at all here. Lookup only -- no purchase step happens without the
+# user going to the site themselves.
+TICKETMASTER_TOOLS = [
+    "mcp__ticketmaster__search_events",
+    "mcp__ticketmaster__event_details",
+]
+# Read-only access to the owner's mail store (~/mail), so questions like "did
+# the driving school ever reply?" can be answered from the archive instead of
+# guessed at. Deliberately search/show only -- mail-send, mail-reply,
+# mail-flag, mail-trim and the rest of ~/mail/bin stay out of reach, since
+# this bot auto-posts with no human review step per message.
+MAIL_TOOLS = [
+    "Bash(/home/user/mail/bin/mail-search *)",
+    "Bash(/home/user/mail/bin/mail-show *)",
+]
 ALLOWED_TOOLS = (
     "Read WebFetch Bash(python3 /home/user/whatsapp-mcp/lookup_messages.py *) "
-    + " ".join(CALENDAR_TOOLS)
+    + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS)
 )
 
 SUMMARIZE_PROMPT = (
@@ -122,9 +141,16 @@ Judge the new message on its own content, not on the vibe of the surrounding his
 
 If the note above says this message was edited: most edits are just typo fixes or minor rewording of something already sent -- for those, respond SKIP, since a reply was already sent (or correctly skipped) for the original text and a cosmetic change doesn't warrant a new one. Only treat it as worth a fresh reply if the edit meaningfully changes the question or request -- a new question, an added ask, or a changed detail (date, name, amount) that changes what the right answer would be. In that case judge the edited text fully on its own merits, exactly like a new message.
 {prior_reply_note}
-Use the history above only to understand context for the NEW message -- never reply to something from the history itself, only to the new message. If the new message refers to something earlier (e.g. "that photo from last week"), use whatever local file paths you've been given above to actually look at it with your Read tool if that would help your answer. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer. If the new message references something further back than the recent history above or the long-term summary covers, you can look it up yourself: run `python3 /home/user/whatsapp-mcp/lookup_messages.py --search 'keyword'` (or `--before <timestamp> --limit N` to page further back in time) via your Bash tool to search this chat's full message log directly, rather than guessing or skipping.
+Use the history above only to understand context for the NEW message -- never reply to something from the history itself, only to the new message. If the new message refers to something earlier (e.g. "that photo from last week"), use whatever local file paths you've been given above to actually look at it with your Read tool if that would help your answer.
+
+Anything you say about an attachment must be grounded in what is actually in that file -- never in what the conversation implies it probably contains. The attachment notes above are matched by a crude keyword heuristic, so the file you were handed is often NOT the thing being asked about: a question about a document may pull up a screenshot of an email discussing that document, a photo of something else entirely, or an older unrelated file. So before answering anything about an attachment, check what it actually is. If it isn't the thing being asked about, say so plainly ("that's a screenshot of the email asking for it, not the licence itself") -- that is a genuinely useful reply. If a description above says the file could not be read at all, say you couldn't see it. Never assess, judge, or describe details of something you have not actually looked at (legibility, glare, framing, whether all fields are visible, what a document says) -- inventing plausible specifics about an unseen file is far worse than admitting you can't see it, because it looks exactly like a real answer and gets acted on. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer. If the new message references something further back than the recent history above or the long-term summary covers, you can look it up yourself: run `python3 /home/user/whatsapp-mcp/lookup_messages.py --search 'keyword'` (or `--before <timestamp> --limit N` to page further back in time) via your Bash tool to search this chat's full message log directly, rather than guessing or skipping.
 
 You have direct read/write access to this family's Google Calendar (the shared calendar is named "Family" -- use list_calendars to resolve its ID or others by name if needed). If asked about the family's schedule, upcoming events, or to add/move/RSVP to something, actually use the calendar tools rather than saying you can't -- that's a genuinely useful reply. Before creating or modifying an event, make sure you actually have the necessary details (date, time, title) from the message or history; if something critical is genuinely ambiguous, ask a clarifying question as your reply instead of guessing, since a wrong calendar entry is worse than no reply. You do not have delete access -- if asked to remove an event, say so and suggest the owner do it.
+
+You also have Ticketmaster event lookup (search_events / event_details). If someone asks about concerts, shows, sports or other live events -- what's on, when a tour comes to town, ticket prices -- actually look it up with those tools instead of saying you can't. Report what you find plainly (event, date, venue, on-sale status, price range, and the link). Two things to be honest about: these tools give the current price range and whether an event is on sale, but NOT how many seats are left or which ones, so never state seat-level availability -- point at the link for the live seat map instead; and don't claim to have bought or held anything, since booking is something they do themselves on the site.
+
+
+You can also search the owner's own email archive read-only: `/home/user/mail/bin/mail-search WORD WORD` finds messages (add `--all` to search beyond the last 12 months, `--from RE` / `--subject RE` to narrow), and `/home/user/mail/bin/mail-show <cid>` prints one message in full. Use it when someone asks whether some correspondence happened -- did a school, clinic, landlord or office ever write back, what did a confirmation say, when was something sent. Answer only the specific question asked and quote only the part that answers it; this is the owner's private mailbox shared into a family chat, so don't volunteer unrelated mail, and if a match looks personal or sensitive rather than family business, say a reply exists without repeating its contents. You cannot send, reply to, flag or delete any mail -- only read.
 
 If this message deserves a reply, respond with ONLY that reply: concise (a sentence or two), plain text, no markdown formatting, suitable to send as a WhatsApp message, in a caring and harmonizing voice -- but grounded in being actually useful, not just warm noise.
 
