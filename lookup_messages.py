@@ -17,9 +17,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from wa_watcher_common import fetch_history, search_history
+from wa_watcher_common import fetch_history, require_chat_jid, search_history
 
-CHAT_JID = "000000000000000000@g.us"
+CHAT_JID = require_chat_jid("WHATSAPP_FAMILY_CHAT_JID")
 REPLY_PREFIX = "[ai] "
 
 

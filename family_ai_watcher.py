@@ -21,6 +21,7 @@ import json
 import os
 import re
 import subprocess
+from datetime import datetime, timezone
 
 from wa_watcher_common import (
     describe_media,
@@ -34,6 +35,7 @@ from wa_watcher_common import (
     fetch_new_messages,
     load_state as _load_state,
     log as _log,
+    require_chat_jid,
     revoke_message,
     save_state as _save_state,
     send_reply as _send_reply,
@@ -42,7 +44,7 @@ from wa_watcher_common import (
 
 STATE_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher_state.json")
 LOG_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher.log")
-CHAT_JID = "000000000000000000@g.us"
+CHAT_JID = require_chat_jid("WHATSAPP_FAMILY_CHAT_JID")
 REPLY_PREFIX = "[ai] "
 POLL_SECONDS = 20
 WAKE_PORT = 8092
@@ -51,6 +53,7 @@ PAST_MEDIA_LIMIT = 3
 SUMMARY_EVERY = 20  # refresh the long-term summary after this many processed messages
 SUMMARY_WINDOW = 150  # how far back the long-term summary looks
 SEEN_CONTENT_LIMIT = 500  # bound on how many message snapshots we keep around to diff edits against
+OWN_REPLY_LIMIT = 30  # bound on how many of our own past replies we remember (see record_own_reply)
 
 REFERENCE_RE = re.compile(
     r"\b(photo|picture|pic|image|video|pdf|document|doc|file|attachment)\b",
@@ -141,6 +144,8 @@ Judge the new message on its own content, not on the vibe of the surrounding his
 
 If the note above says this message was edited: most edits are just typo fixes or minor rewording of something already sent -- for those, respond SKIP, since a reply was already sent (or correctly skipped) for the original text and a cosmetic change doesn't warrant a new one. Only treat it as worth a fresh reply if the edit meaningfully changes the question or request -- a new question, an added ask, or a changed detail (date, name, amount) that changes what the right answer would be. In that case judge the edited text fully on its own merits, exactly like a new message.
 {prior_reply_note}
+Lines in the history marked "AI (you)" are replies you already sent to this chat -- everyone has already read them, and they are still on screen. Never repeat yourself: don't re-summarize something you already summarized, don't restate facts, dates, prices, links, names or advice you already gave, and don't re-open with the same framing or phrasing. When a new message follows up on something you already answered, reply with only what is genuinely new -- the correction, the added detail, the answer to the new part of the question -- and leave everything you already said unsaid. If the only honest reply would restate what you already sent, respond SKIP instead: silence is better than an echo. This applies to near-repeats, not just verbatim ones.
+
 Use the history above only to understand context for the NEW message -- never reply to something from the history itself, only to the new message. If the new message refers to something earlier (e.g. "that photo from last week"), use whatever local file paths you've been given above to actually look at it with your Read tool if that would help your answer.
 
 Anything you say about an attachment must be grounded in what is actually in that file -- never in what the conversation implies it probably contains. The attachment notes above are matched by a crude keyword heuristic, so the file you were handed is often NOT the thing being asked about: a question about a document may pull up a screenshot of an email discussing that document, a photo of something else entirely, or an older unrelated file. So before answering anything about an attachment, check what it actually is. If it isn't the thing being asked about, say so plainly ("that's a screenshot of the email asking for it, not the licence itself") -- that is a genuinely useful reply. If a description above says the file could not be read at all, say you couldn't see it. Never assess, judge, or describe details of something you have not actually looked at (legibility, glare, framing, whether all fields are visible, what a document says) -- inventing plausible specifics about an unseen file is far worse than admitting you can't see it, because it looks exactly like a real answer and gets acted on. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer. If the new message references something further back than the recent history above or the long-term summary covers, you can look it up yourself: run `python3 /home/user/whatsapp-mcp/lookup_messages.py --search 'keyword'` (or `--before <timestamp> --limit N` to page further back in time) via your Bash tool to search this chat's full message log directly, rather than guessing or skipping.
@@ -185,8 +190,14 @@ def save_state(state):
     _save_state(STATE_PATH, state)
 
 
-def format_history(rows):
-    lines = []
+def format_history(rows, own_replies=()):
+    """Render recent chat history for the prompt. The bridge does not store
+    the messages it sends itself, so our own replies are absent from `rows`
+    -- without them the model has no idea what it already said and happily
+    says it again. record_own_reply keeps a local record of them; they are
+    merged back in here in chronological order, labelled so the prompt can
+    tell the model not to repeat them."""
+    entries = []
     for _id, sender, content, ts, is_from_me, media_type, filename in rows:
         if content and content.startswith(REPLY_PREFIX):
             speaker = "AI (you)"
@@ -198,8 +209,17 @@ def format_history(rows):
         if media_type:
             text = f"{text} [attached {media_type} file: {filename or 'unnamed'}]".strip()
         if text:
-            lines.append(f"{ts} {speaker}: {text}")
-    return "\n".join(lines) if lines else "(no earlier history available)"
+            entries.append((str(ts), f"{ts} {speaker}: {text}"))
+    oldest_ts = str(rows[0][3]) if rows else None
+    for reply in own_replies:
+        ts, text = str(reply.get("ts") or ""), (reply.get("text") or "").strip()
+        if not ts or not text:
+            continue
+        if oldest_ts and ts < oldest_ts:
+            continue  # older than this window; the caller only asked for the tail
+        entries.append((ts, f"{ts} AI (you): {text}"))
+    entries.sort(key=lambda entry: entry[0])
+    return "\n".join(line for _, line in entries) if entries else "(no earlier history available)"
 
 
 def maybe_fetch_referenced_media(content, history_rows):
@@ -297,6 +317,31 @@ def remember_seen_content(state, msg_id, content):
     if len(seen) > SEEN_CONTENT_LIMIT:
         for old_id in list(seen.keys())[: len(seen) - SEEN_CONTENT_LIMIT]:
             del seen[old_id]
+
+
+def record_own_reply(state, text, reply_id=None):
+    """Remember a reply we just sent, so format_history can show it back to
+    the model later -- the bridge keeps no record of its own outgoing
+    messages, so this local list is our only memory of what has already been
+    said. Bounded to OWN_REPLY_LIMIT, oldest dropped first."""
+    replies = state.setdefault("own_replies", [])
+    replies.append({
+        "ts": datetime.now(timezone.utc).replace(microsecond=0).isoformat(sep=" "),
+        "text": text,
+        "reply_id": reply_id,
+    })
+    del replies[:-OWN_REPLY_LIMIT]
+
+
+def amend_own_reply(state, reply_id, text):
+    """Update the remembered text of a reply we edited in place (see the
+    prior_reply_id path in process_edited_messages), so the history shows
+    what the chat actually reads now, not the superseded wording."""
+    for reply in reversed(state.setdefault("own_replies", [])):
+        if reply.get("reply_id") == reply_id:
+            reply["text"] = text
+            return
+    record_own_reply(state, text, reply_id)
 
 
 def summarize_older_history(before_ts):
@@ -453,7 +498,7 @@ def process_edited_messages(state):
         )
 
         history_rows = _fetch_history(CHAT_JID, ts, HISTORY_LIMIT)
-        history = format_history(history_rows)
+        history = format_history(history_rows, state.get("own_replies", ()))
         past_media_note = maybe_fetch_referenced_media(content, history_rows)
 
         answer = classify_and_answer(
@@ -469,12 +514,14 @@ def process_edited_messages(state):
                 # reply in place rather than posting a second, separate one.
                 try:
                     result = edit_message(CHAT_JID, prior_reply_id, f"{REPLY_PREFIX}{answer}")
+                    amend_own_reply(state, prior_reply_id, answer)
                     log(f"Edited prior reply [{prior_reply_id}] to: {answer[:200]} -> {result}")
                 except Exception as e:
                     log(f"Failed to edit prior reply [{prior_reply_id}]: {e}")
             else:
                 try:
                     result = send_reply(answer, reply_to_message_id=msg_id)
+                    record_own_reply(state, answer, result.get("message_id"))
                     log(f"Replied to edit: {answer[:200]} -> {result}")
                 except Exception as e:
                     log(f"Failed to send reply to edit: {e}")
@@ -510,6 +557,7 @@ def main():
     state.setdefault("last_edited_ts", state["last_timestamp"])
     state.setdefault("last_deleted_ts", state["last_timestamp"])
     state.setdefault("seen_content", {})
+    state.setdefault("own_replies", [])
     wake_event = start_wake_listener(WAKE_PORT, LOG_PATH)
     log("Family AI watcher started, polling every %ds (or immediately on webhook wake)" % POLL_SECONDS)
     while True:
@@ -529,7 +577,7 @@ def main():
                     media_note = build_media_note(msg_id, media_type)
 
                     history_rows = _fetch_history(CHAT_JID, ts, HISTORY_LIMIT)
-                    history = format_history(history_rows)
+                    history = format_history(history_rows, state.get("own_replies", ()))
                     past_media_note = maybe_fetch_referenced_media(content, history_rows)
 
                     answer = classify_and_answer(
@@ -541,6 +589,7 @@ def main():
                     elif answer:
                         try:
                             result = send_reply(answer, reply_to_message_id=msg_id)
+                            record_own_reply(state, answer, result.get("message_id"))
                             log(f"Replied: {answer[:200]} -> {result}")
                         except Exception as e:
                             log(f"Failed to send reply: {e}")
