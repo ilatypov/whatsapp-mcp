@@ -12,7 +12,9 @@ Type=simple
 WorkingDirectory=%h/whatsapp-mcp
 EnvironmentFile=%h/whatsapp-mcp/.env
 ExecStartPre=%h/whatsapp-mcp/systemd/wait-for-bridge.sh
-ExecStart=/usr/bin/python3 %h/whatsapp-mcp/family_ai_watcher.py
+# The wrapper fetches the Claude token from the keyring; .env names
+# where it lives but never holds it. See systemd/with-claude-token.
+ExecStart=%h/whatsapp-mcp/systemd/with-claude-token /usr/bin/python3 %h/whatsapp-mcp/family_ai_watcher.py
 Restart=no
 
 [Install]

@@ -12,4 +12,6 @@ for pid in $(pgrep -f "python3 family_ai_watcher.py" 2>/dev/null); do
 done
 
 sleep 1
-exec python3 family_ai_watcher.py
+# Through the same wrapper systemd uses, so a hand relaunch and a
+# service start end up on the same credential.
+exec ./systemd/with-claude-token python3 family_ai_watcher.py
