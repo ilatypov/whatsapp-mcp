@@ -23,6 +23,7 @@ import re
 import subprocess
 from datetime import datetime, timezone
 
+import auth_alert
 from wa_watcher_common import (
     describe_media,
     download_media,
@@ -410,6 +411,8 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
             log(f"claude -p failed ({status}): {reason}")
         else:
             log(f"claude -p failed: {result.stderr.strip()[:300] or '(no stderr, no parseable stdout)'}")
+        auth_alert.report_failure_from_watcher(
+            f"{(payload or {}).get('result', '')}\n{result.stdout}\n{result.stderr}")
         return CLASSIFY_FAILED
     if payload is None:
         # Full output, untruncated -- a 300-char cutoff previously hid exactly
