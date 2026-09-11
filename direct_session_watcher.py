@@ -30,8 +30,10 @@ import time
 import uuid
 
 from wa_watcher_common import (
+    ATTACH_INSTRUCTIONS,
     describe_media,
     download_media,
+    extract_attachment,
     fetch_message_by_id,
     fetch_new_messages,
     load_state as _load_state,
@@ -62,8 +64,6 @@ AFFIRMATIVE_RE = re.compile(
     re.IGNORECASE,
 )
 
-ATTACH_RE = re.compile(r"^[ \t]*ATTACH:[ \t]*(.+?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
-
 # Hard technical block on privilege escalation, independent of any standing
 # Bash allowlist -- prompt-only restrictions proved unreliable earlier.
 SUDO_DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
@@ -89,11 +89,8 @@ SYSTEM_PROMPT = (
     "result. "
     "If the user's message has an attached file, its local path is given to "
     "you in a bracketed note prepended to their message -- read it with your "
-    "normal file tools if relevant. To send a file (image/video/document) "
-    "back to the user, put a line by itself anywhere in your reply: "
-    "'ATTACH: /absolute/path/to/file' -- that line is stripped before "
-    "sending and the file is attached to the WhatsApp message instead. Only "
-    "one file per reply, and it must be a local absolute path that exists."
+    "normal file tools if relevant. "
+    + ATTACH_INSTRUCTIONS
 )
 
 
@@ -250,15 +247,6 @@ def resolve_quoted_message(quoted_message_id):
         except Exception as e:
             note += f" (attached {media_type} file, download failed: {e})"
     return note + "]\n"
-
-
-def extract_attachment(text):
-    m = ATTACH_RE.search(text)
-    if not m:
-        return None, text
-    path = m.group(1).strip()
-    cleaned = ATTACH_RE.sub("", text, count=1).strip()
-    return path, cleaned
 
 
 def main():

@@ -6,6 +6,7 @@ session/safety model, which are deliberately different between the two."""
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -21,6 +22,22 @@ WEBHOOK_API_URL = "http://localhost:8080/api/webhooks"
 MEDIA_CACHE_PATH = os.path.expanduser("~/whatsapp-mcp/media_descriptions.json")
 WHISPER_VENV_PYTHON = os.path.expanduser("~/whatsapp-mcp/.whisper-venv/bin/python3")
 WHISPER_SCRIPT = os.path.expanduser("~/whatsapp-mcp/whisper_transcribe.py")
+
+# How a watcher's model asks for a file to be attached to its reply: a line
+# of its own, anywhere in the answer. Shared by both watchers so the prompt
+# wording, the parser, and the "only one file per reply" rule stay in sync
+# between them -- a model taught the syntax in one chat will use it in the
+# other.
+ATTACH_RE = re.compile(r"^[ \t]*ATTACH:[ \t]*(.+?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+
+ATTACH_INSTRUCTIONS = (
+    "To send a file (image/video/document) along with your reply, put a "
+    "line by itself anywhere in it: 'ATTACH: /absolute/path/to/file' -- "
+    "that line is stripped out before sending and the file is attached to "
+    "the WhatsApp message instead, with the rest of your reply as its "
+    "caption. Only one file per reply, and it must be a local absolute "
+    "path that exists."
+)
 
 DESCRIBE_MEDIA_PROMPT = (
     "Look at this {media_type} file: {path}\n\n"
@@ -241,3 +258,16 @@ def start_wake_listener(port, log_path):
         log(log_path, f"Failed to register wake webhook at {url} (falling back to plain polling): {e}")
 
     return event
+
+
+def extract_attachment(text):
+    """Split an ATTACH: line out of a model's reply, returning
+    (media_path, remaining_text). The path is not validated here -- callers
+    that pass a nonexistent path to send_reply get the bridge's error back,
+    which is the honest failure to log."""
+    m = ATTACH_RE.search(text)
+    if not m:
+        return None, text
+    path = m.group(1).strip()
+    cleaned = ATTACH_RE.sub("", text, count=1).strip()
+    return path, cleaned
