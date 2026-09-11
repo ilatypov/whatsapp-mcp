@@ -1,0 +1,333 @@
+#!/home/user/.venvs/pdf/bin/python
+"""make-drawing <spec.json> <output-name>
+
+Draw a picture from a list of shapes and write a PNG into the watcher
+attachment directory.
+
+This is the free-hand counterpart to make-chart: instead of "here are my
+numbers, pick a chart", it is "here is every ellipse, polygon and stroke,
+put them on a canvas". A cartoon face, a map of the back yard, a birthday
+card, a diagram nothing else can express -- things with no data behind them.
+
+The spec is *data*, never code: each shape is a dict with a `type` from a
+fixed list below, and every key is read by name. Nothing is splatted into
+matplotlib, nothing is eval'd, and LaTeX is off, so the worst a bad spec can
+do is draw an ugly picture.
+
+Coordinates are pixels with y measured DOWN from the top-left, the same
+convention as an image viewer and as make-morph's landmarks.
+
+Spec (JSON object):
+  size        canvas in pixels: 512, or [width, height]   (default 512)
+  background  canvas colour                               (default white)
+  title       optional caption drawn along the bottom
+  shapes      the list, drawn in order; `z` overrides the order if given
+
+Every shape takes, optionally:
+  fill / stroke   colours ("#e9bf98", "white", "none")
+  width           stroke width in points          (default 1.5)
+  alpha           0..1 opacity
+  z               drawing order (higher is nearer the front)
+
+Shape types and their own keys:
+  circle    xy, r
+  ellipse   xy, w, h, angle
+  rect      xy (centre), w, h, angle, radius (rounded corners)
+  polygon   points [[x, y], ...], smooth
+  path      points [[x, y], ...], smooth, closed
+            an open stroke; `smooth` curves it through the points
+  line      points [[x, y], ...], cap (round|butt|projecting), dash [on, off]
+  arc       xy, w, h, angle, start, end
+            0 degrees points right; because y runs down, increasing angles
+            sweep CLOCKWISE on screen (an arc from 200 to 340 is the top of
+            the oval, from 20 to 160 the bottom)
+  wedge     xy, r, start, end, inner         (a pie slice; same angles as arc,
+            `inner` hollows it into a ring segment)
+  text      xy, text, size, color, weight (normal|bold), align (left|center|
+            right), valign (top|center|bottom|baseline), angle
+
+`smooth` runs a Catmull-Rom curve through the points instead of joining them
+with straight lines -- what you want for a jaw, a lock of hair or a lip.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from attachkit import die, load_spec, output_path, report  # noqa: E402
+
+import matplotlib  # noqa: E402
+matplotlib.use("Agg")
+matplotlib.rcParams["text.usetex"] = False  # never shell out to a latex binary
+import matplotlib.colors as mcolors  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.patches import (  # noqa: E402
+    Arc, Circle, Ellipse, FancyBboxPatch, PathPatch, Polygon, Rectangle, Wedge,
+)
+from matplotlib.path import Path  # noqa: E402
+
+MAX_SIZE = 2048
+MAX_SHAPES = 500
+MAX_POINTS = 2000
+MAX_TEXT = 400
+CAPS = ("round", "butt", "projecting")
+ALIGN = ("left", "center", "right")
+VALIGN = ("top", "center", "bottom", "baseline")
+WEIGHTS = ("normal", "bold", "light", "heavy")
+
+
+def num(shape, key, default=None, i=0):
+    v = shape.get(key, default)
+    if v is None:
+        die(f"shapes[{i}] ({shape.get('type')}) needs '{key}'")
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        die(f"shapes[{i}]: '{key}' must be a number, got {v!r}")
+
+
+def point(shape, key, i=0):
+    v = shape.get(key)
+    if not (isinstance(v, (list, tuple)) and len(v) == 2):
+        die(f"shapes[{i}] ({shape.get('type')}) needs '{key}': [x, y]")
+    try:
+        return (float(v[0]), float(v[1]))
+    except (TypeError, ValueError):
+        die(f"shapes[{i}]: '{key}' must be two numbers")
+
+
+def points(shape, i=0, least=2):
+    v = shape.get("points")
+    if not isinstance(v, list) or len(v) < least:
+        die(f"shapes[{i}] ({shape.get('type')}) needs 'points': at least "
+            f"{least} [x, y] pairs")
+    if len(v) > MAX_POINTS:
+        die(f"shapes[{i}] has {len(v)} points; the limit is {MAX_POINTS}")
+    out = []
+    for j, p in enumerate(v):
+        if not (isinstance(p, (list, tuple)) and len(p) == 2):
+            die(f"shapes[{i}].points[{j}] must be [x, y]")
+        try:
+            out.append((float(p[0]), float(p[1])))
+        except (TypeError, ValueError):
+            die(f"shapes[{i}].points[{j}] must be two numbers")
+    return out
+
+
+def colour(shape, key, default, i=0):
+    v = shape.get(key, default)
+    if v is None:
+        return "none"
+    if not isinstance(v, str) or not (v == "none" or mcolors.is_color_like(v)):
+        die(f"shapes[{i}]: '{key}' must be a colour like \"#3a6ea5\" or "
+            f"\"steelblue\", got {v!r}")
+    return v
+
+
+def choice(shape, key, allowed, default, i=0):
+    v = shape.get(key, default)
+    if v not in allowed:
+        die(f"shapes[{i}]: '{key}' must be one of {', '.join(allowed)}")
+    return v
+
+
+def common(shape, i, fill_default="none", stroke_default="none"):
+    """The keys every shape shares. Returned by name rather than splatted, so
+    a spec can never reach a matplotlib argument this script didn't choose."""
+    alpha = num(shape, "alpha", 1.0, i)
+    if not 0.0 <= alpha <= 1.0:
+        die(f"shapes[{i}]: 'alpha' must be between 0 and 1")
+    return dict(
+        facecolor=colour(shape, "fill", fill_default, i),
+        edgecolor=colour(shape, "stroke", stroke_default, i),
+        linewidth=num(shape, "width", 1.5, i),
+        alpha=alpha,
+        zorder=num(shape, "z", float(i), i),
+    )
+
+
+def smooth_path(pts, closed):
+    """Catmull-Rom through the points, converted to the cubic beziers
+    matplotlib draws. Gives an organic outline from a handful of points."""
+    if len(pts) < 3:
+        verts = list(pts)
+        codes = [Path.MOVETO] + [Path.LINETO] * (len(pts) - 1)
+        return Path(verts, codes)
+    p = list(pts)
+    if closed:
+        ring = p + p[:1]
+        seq = [(p[(k - 1) % len(p)], ring[k], ring[k + 1], p[(k + 2) % len(p)])
+               for k in range(len(p))]
+    else:
+        ext = [p[0]] + p + [p[-1]]
+        seq = [(ext[k], ext[k + 1], ext[k + 2], ext[k + 3])
+               for k in range(len(ext) - 3)]
+    verts = [seq[0][1]]
+    codes = [Path.MOVETO]
+    for p0, p1, p2, p3 in seq:
+        verts.extend([
+            (p1[0] + (p2[0] - p0[0]) / 6.0, p1[1] + (p2[1] - p0[1]) / 6.0),
+            (p2[0] - (p3[0] - p1[0]) / 6.0, p2[1] - (p3[1] - p1[1]) / 6.0),
+            p2,
+        ])
+        codes.extend([Path.CURVE4] * 3)
+    if closed:
+        verts.append(seq[0][1])
+        codes.append(Path.CLOSEPOLY)
+    return Path(verts, codes)
+
+
+def straight_path(pts, closed):
+    verts = list(pts)
+    codes = [Path.MOVETO] + [Path.LINETO] * (len(pts) - 1)
+    if closed:
+        verts.append(pts[0])
+        codes.append(Path.CLOSEPOLY)
+    return Path(verts, codes)
+
+
+def draw(ax, shape, i):
+    kind = shape.get("type")
+    if kind == "circle":
+        ax.add_patch(Circle(point(shape, "xy", i), num(shape, "r", None, i),
+                            **common(shape, i)))
+    elif kind == "ellipse":
+        ax.add_patch(Ellipse(point(shape, "xy", i), num(shape, "w", None, i),
+                             num(shape, "h", None, i),
+                             angle=num(shape, "angle", 0.0, i),
+                             **common(shape, i)))
+    elif kind == "rect":
+        cx, cy = point(shape, "xy", i)
+        w, h = num(shape, "w", None, i), num(shape, "h", None, i)
+        radius = num(shape, "radius", 0.0, i)
+        style = dict(common(shape, i))
+        if radius > 0:
+            patch = FancyBboxPatch(
+                (cx - w / 2 + radius, cy - h / 2 + radius),
+                max(w - 2 * radius, 0.1), max(h - 2 * radius, 0.1),
+                boxstyle=matplotlib.patches.BoxStyle("Round", pad=radius),
+                **style)
+        else:
+            patch = Rectangle((cx - w / 2, cy - h / 2), w, h, **style)
+        angle = num(shape, "angle", 0.0, i)
+        if angle:
+            patch.set_transform(
+                matplotlib.transforms.Affine2D().rotate_deg_around(cx, cy, angle)
+                + ax.transData)
+        ax.add_patch(patch)
+    elif kind in ("polygon", "path"):
+        pts = points(shape, i, least=3 if kind == "polygon" else 2)
+        closed = kind == "polygon" or bool(shape.get("closed"))
+        style = common(shape, i)
+        if shape.get("smooth"):
+            ax.add_patch(PathPatch(smooth_path(pts, closed), **style))
+        elif kind == "polygon":
+            ax.add_patch(Polygon(pts, closed=True, **style))
+        else:
+            ax.add_patch(PathPatch(straight_path(pts, closed), **style))
+    elif kind == "line":
+        pts = points(shape, i)
+        dash = shape.get("dash")
+        if dash is not None and not (isinstance(dash, list) and len(dash) == 2):
+            die(f"shapes[{i}]: 'dash' must be [on, off] lengths")
+        extra = {"dashes": [float(d) for d in dash]} if dash else {}
+        ax.plot([p[0] for p in pts], [p[1] for p in pts],
+                color=colour(shape, "stroke", "#000000", i),
+                linewidth=num(shape, "width", 2.0, i),
+                alpha=num(shape, "alpha", 1.0, i),
+                zorder=num(shape, "z", float(i), i),
+                solid_capstyle=choice(shape, "cap", CAPS, "round", i),
+                **extra)
+    elif kind == "arc":
+        ax.add_patch(Arc(point(shape, "xy", i), num(shape, "w", None, i),
+                         num(shape, "h", None, i),
+                         angle=num(shape, "angle", 0.0, i),
+                         theta1=num(shape, "start", 0.0, i),
+                         theta2=num(shape, "end", 360.0, i),
+                         color=colour(shape, "stroke", "#000000", i),
+                         linewidth=num(shape, "width", 2.0, i),
+                         alpha=num(shape, "alpha", 1.0, i),
+                         zorder=num(shape, "z", float(i), i)))
+    elif kind == "wedge":
+        ax.add_patch(Wedge(point(shape, "xy", i), num(shape, "r", None, i),
+                           num(shape, "start", 0.0, i),
+                           num(shape, "end", 180.0, i),
+                           width=(num(shape, "r", None, i) - num(shape, "inner", 0.0, i)
+                                  if shape.get("inner") else None),
+                           **common(shape, i)))
+    elif kind == "text":
+        body = shape.get("text")
+        if not isinstance(body, str) or not body:
+            die(f"shapes[{i}] (text) needs a non-empty 'text'")
+        if len(body) > MAX_TEXT:
+            die(f"shapes[{i}]: 'text' is longer than {MAX_TEXT} characters")
+        x, y = point(shape, "xy", i)
+        ax.text(x, y, body,
+                fontsize=num(shape, "size", 16.0, i),
+                color=colour(shape, "color", "#000000", i),
+                fontweight=choice(shape, "weight", WEIGHTS, "normal", i),
+                ha=choice(shape, "align", ALIGN, "center", i),
+                va=choice(shape, "valign", VALIGN, "center", i),
+                rotation=num(shape, "angle", 0.0, i),
+                alpha=num(shape, "alpha", 1.0, i),
+                zorder=num(shape, "z", float(i), i))
+    else:
+        die(f"shapes[{i}]: unknown type {kind!r}; use one of circle, ellipse, "
+            "rect, polygon, path, line, arc, wedge, text")
+
+
+def canvas_size(spec):
+    raw = spec.get("size", 512)
+    if isinstance(raw, (int, float)):
+        w = h = float(raw)
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            w, h = float(raw[0]), float(raw[1])
+        except (TypeError, ValueError):
+            die("'size' must be a number or [width, height]")
+    else:
+        die("'size' must be a number or [width, height]")
+    if not (32 <= w <= MAX_SIZE and 32 <= h <= MAX_SIZE):
+        die(f"'size' must be between 32 and {MAX_SIZE} pixels")
+    return int(w), int(h)
+
+
+def main():
+    if len(sys.argv) != 3:
+        die("usage: make-drawing <spec.json> <output-name>")
+    spec = load_spec(sys.argv[1])
+    path = output_path(sys.argv[2], "png")
+
+    shapes = spec.get("shapes")
+    if not isinstance(shapes, list) or not shapes:
+        die("spec needs a non-empty 'shapes' list")
+    if len(shapes) > MAX_SHAPES:
+        die(f"spec has {len(shapes)} shapes; the limit is {MAX_SHAPES}")
+
+    w, h = canvas_size(spec)
+    bg = colour(spec, "background", "#ffffff")
+
+    fig = plt.figure(figsize=(w / 100.0, h / 100.0), dpi=100)
+    fig.patch.set_facecolor(bg)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, w)
+    ax.set_ylim(h, 0)  # y down, like an image
+    ax.set_facecolor(bg)
+    ax.axis("off")
+
+    for i, shape in enumerate(shapes):
+        if not isinstance(shape, dict):
+            die(f"shapes[{i}] must be a JSON object with a 'type'")
+        draw(ax, shape, i)
+
+    if spec.get("title"):
+        ax.text(w / 2.0, h - 14, str(spec["title"])[:MAX_TEXT], ha="center",
+                va="bottom", fontsize=15, color="#333333", zorder=10_000)
+
+    fig.savefig(path, facecolor=bg)
+    plt.close(fig)
+    report(path)
+
+
+if __name__ == "__main__":
+    main()

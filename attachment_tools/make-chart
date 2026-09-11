@@ -1,0 +1,126 @@
+#!/home/user/.venvs/pdf/bin/python
+"""make-chart <spec.json> <output-name>
+
+Render a chart PNG into the watcher attachment directory.
+
+Spec (JSON object):
+  type     bar | barh | line | scatter | pie      (default: bar)
+  title    chart title
+  xlabel   x axis label
+  ylabel   y axis label
+  labels   ["Jan", "Feb", ...]  category names, or pie slice names
+  x        [1, 2, 3]            numeric x values, for line/scatter
+  series   [{"name": "...", "values": [1, 2, 3]}, ...]
+           a bare list of numbers is accepted as a single unnamed series
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from attachkit import die, load_spec, output_path, report  # noqa: E402
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+CHART_TYPES = ("bar", "barh", "line", "scatter", "pie")
+
+
+def normalize_series(spec):
+    raw = spec.get("series")
+    if raw is None:
+        die("spec needs a 'series' key")
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw:
+        die("'series' must be a non-empty list")
+    out = []
+    for i, s in enumerate(raw):
+        if isinstance(s, list):
+            s = {"values": s}
+        if not isinstance(s, dict) or not isinstance(s.get("values"), list):
+            die(f"series[{i}] needs a 'values' list of numbers")
+        try:
+            values = [float(v) for v in s["values"]]
+        except (TypeError, ValueError):
+            die(f"series[{i}] has a value that is not a number")
+        out.append({"name": s.get("name") or "", "values": values})
+    return out
+
+
+def main():
+    if len(sys.argv) != 3:
+        die("usage: make-chart <spec.json> <output-name>")
+    spec = load_spec(sys.argv[1])
+    path = output_path(sys.argv[2], "png")
+
+    kind = str(spec.get("type", "bar")).lower()
+    if kind not in CHART_TYPES:
+        die(f"unknown chart type {kind!r}; use one of {', '.join(CHART_TYPES)}")
+    series = normalize_series(spec)
+    labels = spec.get("labels") or []
+    xs = spec.get("x")
+
+    fig, ax = plt.subplots(figsize=(9, 5.5), dpi=150)
+
+    if kind == "pie":
+        values = series[0]["values"]
+        names = [str(l) for l in labels] or [str(i + 1) for i in range(len(values))]
+        if len(names) != len(values):
+            die("'labels' and the pie series must have the same length")
+        ax.pie(values, labels=names, autopct="%1.1f%%", startangle=90)
+        ax.axis("equal")
+    elif kind in ("bar", "barh"):
+        n = len(series)
+        count = len(series[0]["values"])
+        names = [str(l) for l in labels] or [str(i + 1) for i in range(count)]
+        if any(len(s["values"]) != count for s in series):
+            die("every series must have the same number of values")
+        if len(names) != count:
+            die(f"'labels' has {len(names)} entries but the series have {count} values")
+        width = 0.8 / n
+        for i, s in enumerate(series):
+            offs = [j - 0.4 + width * (i + 0.5) for j in range(count)]
+            if kind == "bar":
+                ax.bar(offs, s["values"], width=width, label=s["name"] or None)
+            else:
+                ax.barh(offs, s["values"], height=width, label=s["name"] or None)
+        ticks = range(count)
+        if kind == "bar":
+            ax.set_xticks(list(ticks), names)
+        else:
+            ax.set_yticks(list(ticks), names)
+        ax.grid(axis="y" if kind == "bar" else "x", alpha=0.3)
+    else:
+        for s in series:
+            base_x = xs if xs is not None else list(range(1, len(s["values"]) + 1))
+            if len(base_x) != len(s["values"]):
+                die("'x' and each series must have the same number of values")
+            if kind == "line":
+                ax.plot(base_x, s["values"], marker="o", label=s["name"] or None)
+            else:
+                ax.scatter(base_x, s["values"], label=s["name"] or None)
+        if labels and xs is None:
+            ax.set_xticks(list(range(1, len(series[0]["values"]) + 1)),
+                          [str(l) for l in labels])
+        ax.grid(alpha=0.3)
+
+    if spec.get("title"):
+        ax.set_title(str(spec["title"]))
+    if kind != "pie":
+        if spec.get("xlabel"):
+            ax.set_xlabel(str(spec["xlabel"]))
+        if spec.get("ylabel"):
+            ax.set_ylabel(str(spec["ylabel"]))
+        if any(s["name"] for s in series):
+            ax.legend()
+
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+    report(path)
+
+
+if __name__ == "__main__":
+    main()

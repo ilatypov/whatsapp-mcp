@@ -1,0 +1,137 @@
+#!/home/user/.venvs/pdf/bin/python
+"""make-diagram <spec.json> <output-name>
+
+Render a boxes-and-arrows diagram PNG into the watcher attachment
+directory. Drawn with networkx + matplotlib rather than graphviz, so it
+needs no system package and no install step.
+
+Spec (JSON object):
+  title     diagram title
+  directed  true (default) draws arrowheads, false draws plain lines
+  layout    "layered" (default, left-to-right by dependency order),
+            "spring" (force-directed), or "circular"
+  nodes     ["a", "b"] or [{"id": "a", "label": "Step one"}, ...]
+            optional -- nodes mentioned only in edges are created implicitly
+  edges     [["a", "b"], ["b", "c", "then"]]  third item is an edge label,
+            or [{"from": "a", "to": "b", "label": "then"}, ...]
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from attachkit import die, load_spec, output_path, report  # noqa: E402
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import networkx as nx  # noqa: E402
+
+LAYOUTS = ("layered", "spring", "circular")
+
+
+def parse_edges(spec):
+    raw = spec.get("edges")
+    if not isinstance(raw, list) or not raw:
+        die("spec needs a non-empty 'edges' list")
+    edges = []
+    for i, e in enumerate(raw):
+        if isinstance(e, dict):
+            src, dst, label = e.get("from"), e.get("to"), e.get("label", "")
+        elif isinstance(e, list) and len(e) in (2, 3):
+            src, dst = e[0], e[1]
+            label = e[2] if len(e) == 3 else ""
+        else:
+            die(f"edges[{i}] must be [from, to] or [from, to, label]")
+        if not src or not dst:
+            die(f"edges[{i}] needs both a from and a to")
+        edges.append((str(src), str(dst), str(label or "")))
+    return edges
+
+
+def layered_positions(g):
+    """Left-to-right layering by longest path from a source. Falls back to
+    a spring layout when the graph has a cycle, which has no layering."""
+    try:
+        order = list(nx.topological_sort(g))
+    except (nx.NetworkXUnfeasible, nx.NetworkXError):
+        return None
+    depth = {}
+    for n in order:
+        preds = list(g.predecessors(n)) if g.is_directed() else []
+        depth[n] = 1 + max((depth[p] for p in preds), default=-1)
+    columns = {}
+    for n, d in depth.items():
+        columns.setdefault(d, []).append(n)
+    pos = {}
+    tallest = max(len(c) for c in columns.values())
+    for d, nodes in columns.items():
+        for i, n in enumerate(nodes):
+            # centre each column vertically against the tallest one
+            offset = (tallest - len(nodes)) / 2.0
+            pos[n] = (float(d), -(i + offset))
+    return pos
+
+
+def main():
+    if len(sys.argv) != 3:
+        die("usage: make-diagram <spec.json> <output-name>")
+    spec = load_spec(sys.argv[1])
+    path = output_path(sys.argv[2], "png")
+
+    layout = str(spec.get("layout", "layered")).lower()
+    if layout not in LAYOUTS:
+        die(f"unknown layout {layout!r}; use one of {', '.join(LAYOUTS)}")
+    directed = spec.get("directed", True)
+    edges = parse_edges(spec)
+
+    g = nx.DiGraph() if directed else nx.Graph()
+    labels = {}
+    for n in spec.get("nodes") or []:
+        if isinstance(n, dict):
+            if not n.get("id"):
+                die("every node object needs an 'id'")
+            g.add_node(str(n["id"]))
+            labels[str(n["id"])] = str(n.get("label") or n["id"])
+        else:
+            g.add_node(str(n))
+    for src, dst, label in edges:
+        g.add_edge(src, dst, label=label)
+    for n in g.nodes:
+        labels.setdefault(n, n)
+
+    pos = layered_positions(g) if layout == "layered" else None
+    if pos is None:
+        pos = (nx.circular_layout(g) if layout == "circular"
+               else nx.spring_layout(g, seed=1, k=1.4))
+
+    # Size the canvas to the graph rather than the other way round, so a
+    # flat four-box chain doesn't come out as a stripe in a sea of white.
+    spread_x = max(x for x, _ in pos.values()) - min(x for x, _ in pos.values())
+    spread_y = max(y for _, y in pos.values()) - min(y for _, y in pos.values())
+    width = min(20.0, max(7.0, 2.4 * (spread_x + 1)))
+    height = min(14.0, max(2.6, 1.5 * (spread_y + 1)))
+    fig, ax = plt.subplots(figsize=(width, height), dpi=150)
+
+    nx.draw_networkx_nodes(g, pos, ax=ax, node_color="#dce6f5",
+                           edgecolors="#3b5b87", node_size=4200, node_shape="s")
+    nx.draw_networkx_labels(g, pos, labels, ax=ax, font_size=9)
+    nx.draw_networkx_edges(g, pos, ax=ax, edge_color="#3b5b87",
+                           arrows=bool(directed), arrowstyle="-|>", arrowsize=16,
+                           node_size=4200, min_source_margin=18, min_target_margin=18)
+    edge_labels = {(s, d): l for s, d, l in edges if l}
+    if edge_labels:
+        nx.draw_networkx_edge_labels(g, pos, edge_labels, ax=ax, font_size=8)
+
+    if spec.get("title"):
+        ax.set_title(str(spec["title"]))
+    ax.axis("off")
+    ax.margins(x=0.08, y=0.18)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+    report(path)
+
+
+if __name__ == "__main__":
+    main()

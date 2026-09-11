@@ -1,0 +1,244 @@
+#!/home/user/.venvs/pdf/bin/python
+"""make-morph <spec.json> <output-name>
+
+Morph one face (or any two pictures) into the other and write a short video
+into the watcher attachment directory.
+
+This is a real warp, not a cross-fade: matching points you mark on the two
+pictures are Delaunay-triangulated, and every frame affine-warps each
+triangle toward the in-between shape while dissolving the colour. So the
+jaw actually travels; it doesn't just dim out and back in.
+
+Spec (JSON object):
+  from      path of the starting image   (under the attachment dir or chat media)
+  to        path of the ending image
+  points    [{"from": [x, y], "to": [x, y]}, ...]
+            matching landmarks, in each image's OWN pixel coordinates,
+            y measured down from the top. At least 3; 15-30 gives a good
+            face morph (eye corners, brows, nose bridge/tip/base, mouth
+            corners, jawline, chin, ears, hairline). Order does not matter,
+            only that entry i on the left is the same feature as entry i on
+            the right.
+  crop      {"from": [x0, y0, x1, y1], "to": [...]} -- optional, to cut each
+            image down to the face before morphing. Landmarks stay in
+            original-image coordinates either way.
+  size      output square size in pixels (default 512, max 1024)
+  frames    frames in a one-way pass (default 25, max 60)
+  pingpong  play forward then back (default true)
+  hold      frames to pause on each end (default 8)
+  fps       default 16
+  loops     times the mp4 repeats itself (default 1, max 10). Leave it at 1
+            and attach the file with an ATTACH-GIF: line: WhatsApp then
+            loops it forever by itself, which is both smoother and smaller
+            than baking repeats into the file. Raise it only for a plain
+            ATTACH:, where the clip plays through once and stops.
+  format    mp4 (default) or gif. Prefer mp4 for WhatsApp: a real .gif
+            uploads fine but arrives as a single still frame, because the
+            app has no animated-image type. The gif output is for elsewhere.
+"""
+
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from attachkit import die, input_path, load_spec, output_path, report  # noqa: E402
+
+import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
+from matplotlib.tri import Triangulation  # noqa: E402
+
+MAX_SIZE = 1024
+MAX_FRAMES = 60
+
+
+def load_square(spec, side, size):
+    """Read one image, optionally crop it, fit it into a size x size canvas,
+    and return it with the transform needed to move landmarks along with it."""
+    path = spec.get(side)
+    if not isinstance(path, str) or not path:
+        die(f"spec needs a '{side}' image path")
+    img = Image.open(input_path(path, f"'{side}' image")).convert("RGB")
+
+    ox, oy = 0.0, 0.0
+    crop = (spec.get("crop") or {}).get(side)
+    if crop is not None:
+        if not (isinstance(crop, (list, tuple)) and len(crop) == 4):
+            die(f"crop.{side} must be [x0, y0, x1, y1]")
+        x0, y0, x1, y1 = (float(v) for v in crop)
+        if x1 <= x0 or y1 <= y0:
+            die(f"crop.{side} must have x1 > x0 and y1 > y0")
+        box = (int(x0), int(y0), int(min(x1, img.width)), int(min(y1, img.height)))
+        img = img.crop(box)
+        ox, oy = float(box[0]), float(box[1])
+
+    # Letterbox rather than stretch, so a portrait photo and a square drawing
+    # can be morphed together without either face going oblong.
+    scale = min(size / img.width, size / img.height)
+    new = (max(int(round(img.width * scale)), 1), max(int(round(img.height * scale)), 1))
+    img = img.resize(new, Image.LANCZOS)
+    pad_x = (size - new[0]) / 2.0
+    pad_y = (size - new[1]) / 2.0
+    canvas = Image.new("RGB", (size, size), _edge_colour(img))
+    canvas.paste(img, (int(pad_x), int(pad_y)))
+
+    def place(x, y):
+        return ((float(x) - ox) * scale + pad_x, (float(y) - oy) * scale + pad_y)
+
+    return np.asarray(canvas, dtype=float), place
+
+
+def _edge_colour(img):
+    a = np.asarray(img.resize((8, 8), Image.LANCZOS), dtype=float)
+    edge = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
+    return tuple(int(v) for v in edge.mean(axis=0))
+
+
+def landmarks(spec, place_from, place_to, size):
+    pts = spec.get("points")
+    if not isinstance(pts, list) or len(pts) < 3:
+        die("spec needs a 'points' list of at least 3 matching landmarks")
+    a, b = [], []
+    for i, p in enumerate(pts):
+        if isinstance(p, (list, tuple)) and len(p) == 2:
+            p = {"from": p[0], "to": p[1]}
+        if not isinstance(p, dict) or "from" not in p or "to" not in p:
+            die(f"points[{i}] must be {{\"from\": [x, y], \"to\": [x, y]}}")
+        try:
+            a.append(place_from(*p["from"]))
+            b.append(place_to(*p["to"]))
+        except (TypeError, ValueError):
+            die(f"points[{i}] has a coordinate that is not a number")
+
+    # The frame edge is pinned identically in both, so the background does not
+    # slide off-canvas while the face moves.
+    border = sorted({
+        c
+        for i in range(6)
+        for v in [i * (size - 1) / 5.0]
+        for c in ((v, 0.0), (v, float(size - 1)), (0.0, v), (float(size - 1), v))
+    })
+    a.extend(border)
+    b.extend(border)
+    return np.array(a, dtype=float), np.array(b, dtype=float)
+
+
+def warp(img, src, dst, tris):
+    """Pull `img` into the shape `dst`, given that its own landmarks are `src`."""
+    h, w, _ = img.shape
+    out = np.zeros_like(img)
+    for t in tris:
+        d, s = dst[t], src[t]
+        x0 = max(int(np.floor(d[:, 0].min())), 0)
+        x1 = min(int(np.ceil(d[:, 0].max())), w - 1)
+        y0 = max(int(np.floor(d[:, 1].min())), 0)
+        y1 = min(int(np.ceil(d[:, 1].max())), h - 1)
+        if x1 < x0 or y1 < y0:
+            continue
+        xs, ys = np.meshgrid(np.arange(x0, x1 + 1), np.arange(y0, y1 + 1))
+        (ax, ay), (bx, by), (cx, cy) = d
+        det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        if abs(det) < 1e-9:
+            continue
+        l1 = ((by - cy) * (xs - cx) + (cx - bx) * (ys - cy)) / det
+        l2 = ((cy - ay) * (xs - cx) + (ax - cx) * (ys - cy)) / det
+        l3 = 1.0 - l1 - l2
+        inside = (l1 >= -0.003) & (l2 >= -0.003) & (l3 >= -0.003)
+        if not inside.any():
+            continue
+        sx = np.clip(l1 * s[0, 0] + l2 * s[1, 0] + l3 * s[2, 0], 0, w - 1)
+        sy = np.clip(l1 * s[0, 1] + l2 * s[1, 1] + l3 * s[2, 1], 0, h - 1)
+        xi = np.floor(sx).astype(int)
+        yi = np.floor(sy).astype(int)
+        xj = np.minimum(xi + 1, w - 1)
+        yj = np.minimum(yi + 1, h - 1)
+        fx = (sx - xi)[..., None]
+        fy = (sy - yi)[..., None]
+        v = (img[yi, xi] * (1 - fx) * (1 - fy) + img[yi, xj] * fx * (1 - fy)
+             + img[yj, xi] * (1 - fx) * fy + img[yj, xj] * fx * fy)
+        out[ys[inside], xs[inside]] = v[inside]
+    return out
+
+
+def clamp(spec, key, default, lo, hi):
+    try:
+        v = int(spec.get(key, default))
+    except (TypeError, ValueError):
+        die(f"'{key}' must be a number")
+    if not lo <= v <= hi:
+        die(f"'{key}' must be between {lo} and {hi}")
+    return v
+
+
+def write_mp4(frames, path, size, fps, loops):
+    import imageio_ffmpeg
+    proc = subprocess.Popen(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-y",
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size}x{size}",
+         "-r", str(fps), "-i", "-",
+         # baseline/yuv420p is what makes it play inline on a phone rather
+         # than arriving as a file nothing will open.
+         "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0",
+         "-pix_fmt", "yuv420p", "-movflags", "+faststart", path],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    for _ in range(loops):
+        for f in frames:
+            proc.stdin.write(np.asarray(f).tobytes())
+    proc.stdin.close()
+    err = proc.stderr.read().decode("utf-8", "replace")
+    if proc.wait() != 0:
+        die(f"ffmpeg failed: {err.strip().splitlines()[-1] if err.strip() else '?'}")
+
+
+def main():
+    if len(sys.argv) != 3:
+        die("usage: make-morph <spec.json> <output-name>")
+    spec = load_spec(sys.argv[1])
+
+    fmt = str(spec.get("format", "mp4")).lower()
+    if fmt not in ("mp4", "gif"):
+        die("'format' must be mp4 or gif")
+    size = clamp(spec, "size", 512, 64, MAX_SIZE) // 2 * 2  # even dims for h264
+    count = clamp(spec, "frames", 25, 2, MAX_FRAMES)
+    hold = clamp(spec, "hold", 8, 0, 40)
+    fps = clamp(spec, "fps", 16, 2, 30)
+    # One pass is the right default now that a reply can ask WhatsApp to
+    # loop the clip itself (ATTACH-GIF:); repeating frames into the file was
+    # only ever a way to fake that.
+    loops = clamp(spec, "loops", 1, 1, 10)
+    pingpong = bool(spec.get("pingpong", True))
+    path = output_path(sys.argv[2], fmt)
+
+    src_img, place_from = load_square(spec, "from", size)
+    dst_img, place_to = load_square(spec, "to", size)
+    a, b = landmarks(spec, place_from, place_to, size)
+
+    mid = (a + b) / 2.0
+    tris = Triangulation(mid[:, 0], mid[:, 1]).triangles
+
+    frames = []
+    for i in range(count):
+        t = i / (count - 1)
+        e = t * t * (3 - 2 * t)  # smoothstep: ease in and out of the morph
+        shape = (1 - e) * a + e * b
+        blend = (1 - e) * warp(src_img, a, shape, tris) + e * warp(dst_img, b, shape, tris)
+        frames.append(Image.fromarray(np.clip(blend, 0, 255).astype(np.uint8)))
+
+    order = [0] * hold + list(range(count)) + [count - 1] * hold
+    if pingpong:
+        order += list(range(count - 1, -1, -1)) + [0] * (hold // 2)
+    seq = [frames[i] for i in order]
+
+    if fmt == "gif":
+        side = min(size, 400)
+        small = [f.resize((side, side), Image.LANCZOS) for f in seq]
+        small[0].save(path, save_all=True, append_images=small[1:],
+                      duration=int(1000 / fps), loop=0, optimize=True)
+    else:
+        write_mp4(seq, path, size, fps, loops)
+    report(path)
+
+
+if __name__ == "__main__":
+    main()

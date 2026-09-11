@@ -4,3 +4,4 @@ whatsapp.log
 .whisper-venv/
 media_descriptions.json
 whatsapp-bridge/store/
+attachments/

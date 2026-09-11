@@ -51,6 +51,45 @@ ATTACH_INSTRUCTIONS = (
     "needs an .mp4; an actual .gif file arrives as a single still frame."
 )
 
+# Where a bot writes anything it generates to attach (a chart, a rendered
+# PDF, a morph). Kept out of the repo's tracked files and out of the user's
+# own directories, so a generated file can never quietly overwrite something
+# that matters, and so the directory can be handed to a bot as its entire
+# write scope.
+#
+# Kept unexpanded as well: a file permission rule has to be written with a
+# leading ~ to match (an expanded /home/... path is read as relative to the
+# working directory and silently matches nothing).
+ATTACH_DIR_RULE = "~/whatsapp-mcp/attachments"
+ATTACH_DIR = os.path.expanduser(ATTACH_DIR_RULE)
+
+# Making an attachment (plotting a chart, rendering a PDF, drawing a diagram,
+# morphing one face into another) needs more than reading: the bot has to
+# write a file and run something to turn it into a picture. This grants that
+# as five fixed scripts, not as a shell.
+#
+# The distinction matters more than it looks, for any watcher whose chat has
+# people in it other than the machine's owner. Allowing an interpreter with a
+# free-form argument -- Bash(.../python *), or plain Bash -- would be
+# arbitrary code execution for anyone who can post in that chat, since the
+# argument *is* the program. These scripts take a JSON or Markdown spec file
+# and nothing else: they choose their own output path inside ATTACH_DIR, and
+# refuse input from outside the two directories a bot is meant to read (see
+# attachment_tools/attachkit.py). Edit is scoped to the same directory, so
+# the bot can author a spec but cannot touch anything else.
+#
+# A watcher whose chat is trusted does not need this list at all --
+# direct_session_watcher runs under bypassPermissions and can call the same
+# scripts with a real shell. It is here rather than in one watcher because it
+# describes the scripts in attachment_tools/, which any watcher may use.
+ATTACH_BIN = "/home/user/.venvs/pdf/bin"
+ATTACH_MAKERS = ("make-chart", "make-diagram", "make-pdf", "make-morph", "make-drawing")
+AUTHORING_TOOLS = [
+    # Edit(...), not Write(...): file permission checks only consult Edit
+    # rules, and one Edit rule covers every file-editing tool.
+    f"Edit({ATTACH_DIR_RULE}/**)",
+] + [f"Bash({ATTACH_BIN}/{maker} *)" for maker in ATTACH_MAKERS]
+
 DESCRIBE_MEDIA_PROMPT = (
     "Look at this {media_type} file: {path}\n\n"
     "Describe it in plain text so the description can stand in for the file "
