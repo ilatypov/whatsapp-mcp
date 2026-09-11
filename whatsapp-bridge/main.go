@@ -312,7 +312,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			mediaType = whatsmeow.MediaVideo
 			mimeType = "video/quicktime"
 
-		// Document types (for any other file type)
+		// Document types
+		case "pdf":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/pdf"
+
+		// Anything else still goes as a document, just untyped
 		default:
 			mediaType = whatsmeow.MediaDocument
 			mimeType = "application/octet-stream"
