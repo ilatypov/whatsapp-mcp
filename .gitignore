@@ -12,7 +12,6 @@ __pycache__/
 .claude/
 whatsapp-bridge/whatsapp-client
 .env
-family_ai_attachments/
 
 # The face landmark model attachment_tools fetches once at install time
 # (69 MB, too big to commit -- see attachment_tools/README.md).

@@ -25,7 +25,10 @@ from datetime import datetime, timezone
 
 import auth_alert
 from wa_watcher_common import (
+    ATTACH_BIN,
+    ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
+    AUTHORING_TOOLS,
     describe_media,
     download_media,
     edit_message,
@@ -49,14 +52,6 @@ STATE_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher_state.json")
 LOG_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher.log")
 CHAT_JID = require_chat_jid("WHATSAPP_FAMILY_CHAT_JID")
 REPLY_PREFIX = "[ai] "
-# Where the bot writes anything it generates to attach (a chart, a rendered
-# PDF). Kept out of the repo and out of the user's own directories so a
-# generated file can never quietly overwrite something that matters.
-# Kept unexpanded as well: a file permission rule has to be written with a
-# leading ~ to match (an expanded /home/... path is read as relative to the
-# working directory and silently matches nothing).
-ATTACH_DIR_RULE = "~/whatsapp-mcp/family_ai_attachments"
-ATTACH_DIR = os.path.expanduser(ATTACH_DIR_RULE)
 POLL_SECONDS = 20
 WAKE_PORT = 8092
 HISTORY_LIMIT = 40
@@ -126,31 +121,13 @@ MAIL_TOOLS = [
     "Bash(/home/user/mail/bin/mail-search *)",
     "Bash(/home/user/mail/bin/mail-show *)",
 ]
-# Making an attachment (plotting a chart, rendering a PDF, drawing a
-# diagram, morphing one face into another) needs more than reading: the bot
-# has to write a file and run something to turn it into a picture. That is
-# granted as five fixed scripts, not as a shell.
-#
-# The distinction matters more than it looks. Allowing an interpreter with a
-# free-form argument -- Bash(.../python *), or plain Bash -- would be
-# arbitrary code execution on the owner's machine for anyone who can post in
-# the family group, since the argument *is* the program. These scripts take
-# a JSON or Markdown spec file and nothing else: they choose their own
-# output path inside ATTACH_DIR, and refuse input from outside the two
-# directories this bot is meant to read (see attachment_tools/attachkit.py).
-# Write is scoped to the same directory, so the bot can author a spec but
-# cannot touch anything of the owner's.
-ATTACH_BIN = "/home/user/.venvs/pdf/bin"
-AUTHORING_TOOLS = [
-    # Edit(...), not Write(...): file permission checks only consult Edit
-    # rules, and one Edit rule covers every file-editing tool.
-    f"Edit({ATTACH_DIR_RULE}/**)",
-    f"Bash({ATTACH_BIN}/make-chart *)",
-    f"Bash({ATTACH_BIN}/make-diagram *)",
-    f"Bash({ATTACH_BIN}/make-pdf *)",
-    f"Bash({ATTACH_BIN}/make-morph *)",
-    f"Bash({ATTACH_BIN}/make-drawing *)",
-]
+# Making an attachment (a chart, a rendered PDF, a diagram, a morph, a
+# drawing) is granted as the five fixed maker scripts in attachment_tools/,
+# plus write access to the one directory they read and write -- never as a
+# shell. That list is AUTHORING_TOOLS in wa_watcher_common, which also
+# explains why an allowlisted interpreter would have been no narrower than
+# plain Bash. It matters most here: this is the chat where the people who
+# can type are not the person who owns the machine.
 # Hard block on privilege escalation, independent of the allowlist above --
 # same technical guard direct_session_watcher uses, for the same reason:
 # prompt-level restrictions proved unreliable.
