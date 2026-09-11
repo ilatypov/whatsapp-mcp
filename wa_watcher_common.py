@@ -1,8 +1,8 @@
-"""Shared helpers for the WhatsApp watcher scripts (direct_session_watcher.py,
-family_ai_watcher.py). Both poll the same local messages.db and talk to the
-same whatsapp-bridge REST API; this factors out that boilerplate so each
-watcher's main loop can stay focused on its own reply logic and its own
-session/safety model, which are deliberately different between the two."""
+"""Shared helpers for the WhatsApp watcher scripts. Every watcher polls the
+same local messages.db and talks to the same whatsapp-bridge REST API; this
+factors out that boilerplate so each watcher's main loop can stay focused on
+its own reply logic and its own session/safety model, which are deliberately
+different from one watcher to the next."""
 
 import json
 import os
@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 DB_PATH = os.path.expanduser("~/whatsapp-mcp/whatsapp-bridge/store/messages.db")
 API_URL = "http://localhost:8080/api/send"
 EDIT_API_URL = "http://localhost:8080/api/edit"
+REVOKE_API_URL = "http://localhost:8080/api/revoke"
 DOWNLOAD_API_URL = "http://localhost:8080/api/download"
 WEBHOOK_API_URL = "http://localhost:8080/api/webhooks"
 MEDIA_CACHE_PATH = os.path.expanduser("~/whatsapp-mcp/media_descriptions.json")
@@ -101,6 +102,20 @@ DESCRIBE_MEDIA_PROMPT = (
 )
 
 
+def require_chat_jid(var_name):
+    """Read a watcher's target chat JID out of the environment.
+
+    Each watcher drives one specific chat, but a JID names a real person or
+    group, so it stays out of the tracked source -- see .env.example."""
+    jid = os.environ.get(var_name)
+    if not jid:
+        raise SystemExit(
+            f"{var_name} is not set. Copy .env.example to .env, fill in the "
+            "chat JIDs, and start the watcher via its relaunch script."
+        )
+    return jid
+
+
 def log(log_path, msg):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
     print(line, flush=True)
@@ -109,18 +124,54 @@ def log(log_path, msg):
     return line
 
 
-def send_reply(chat_jid, prefix, text, media_path=None, gif=False):
+def send_reply(chat_jid, prefix, text, media_path=None, gif=False,
+               reply_to_message_id=None):
     body = {"recipient": chat_jid, "message": f"{prefix}{text}"}
     if media_path:
         body["media_path"] = media_path
     if gif:
         # Send the video as a GIF: autoplaying, silent, looping forever.
         body["gif_playback"] = True
+    if reply_to_message_id:
+        # Lets the bridge record reply -> question in its ai_reply_links
+        # table (see whatsapp-bridge/main.go), so that if the question later
+        # gets deleted, fetch_deleted_messages + revoke_message below can
+        # find and retract this reply in turn.
+        body["reply_to_message_id"] = reply_to_message_id
     payload = json.dumps(body).encode()
     req = urllib.request.Request(
         API_URL, data=payload, headers={"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req, timeout=(120 if media_path else 30)) as resp:
+        return json.loads(resp.read().decode())
+
+
+def edit_message(chat_jid, message_id, new_text):
+    """Replace a previously sent message's content in place (WhatsApp edit),
+    via the bridge's /api/edit endpoint. Only works on messages the bridge's
+    own account sent -- used to update an AI reply's text when the question
+    it answered gets edited into something that changes the answer, instead
+    of posting a second, separate reply."""
+    payload = json.dumps(
+        {"recipient": chat_jid, "message_id": message_id, "message": new_text}
+    ).encode()
+    req = urllib.request.Request(
+        EDIT_API_URL, data=payload, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+
+def revoke_message(chat_jid, message_id):
+    """Delete a previously sent message for everyone (WhatsApp "delete for
+    everyone"), via the bridge's /api/revoke endpoint. Used to retract an AI
+    reply once the question it answered has itself been deleted -- see
+    fetch_deleted_messages below for how a watcher discovers that."""
+    payload = json.dumps({"recipient": chat_jid, "message_id": message_id}).encode()
+    req = urllib.request.Request(
+        REVOKE_API_URL, data=payload, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode())
 
 
@@ -218,9 +269,44 @@ def load_state(state_path, chat_jid, defaults, log_path):
         (chat_jid,),
     )
     row = cur.fetchone()
-    con.close()
     last_ts = row[0] if row else "1970-01-01 00:00:00+00:00"
     state = {"last_timestamp": last_ts, **defaults}
+    if "last_edited_ts" in defaults:
+        # Same "don't replay the backlog" reasoning as last_timestamp above,
+        # applied to edits: start the edited_at cursor at the newest edit
+        # already on record (or last_ts if there are none yet), so a fresh
+        # install doesn't immediately re-evaluate every historical edit.
+        # Requires the `edited_at` column added by the message-edit-tracking
+        # bridge change; on a DB that predates it, fall back to last_ts --
+        # fetch_edited_messages degrades to a no-op the same way until that
+        # migration is deployed.
+        try:
+            cur.execute(
+                "select max(edited_at) from messages where chat_jid=?",
+                (chat_jid,),
+            )
+            erow = cur.fetchone()
+            state["last_edited_ts"] = erow[0] if erow and erow[0] else last_ts
+        except sqlite3.OperationalError:
+            state["last_edited_ts"] = last_ts
+    if "last_deleted_ts" in defaults:
+        # Same reasoning as last_edited_ts above, applied to deletes: start
+        # the deleted_at cursor at the newest deletion already on record (or
+        # last_ts if none), so a fresh install doesn't immediately try to
+        # revoke replies to every historical deletion. Requires the
+        # `deleted_at` column added alongside ai_reply_links in main.go; on a
+        # DB that predates it, fall back to last_ts -- fetch_deleted_messages
+        # degrades to a no-op the same way until that migration is deployed.
+        try:
+            cur.execute(
+                "select max(deleted_at) from messages where chat_jid=?",
+                (chat_jid,),
+            )
+            drow = cur.fetchone()
+            state["last_deleted_ts"] = drow[0] if drow and drow[0] else last_ts
+        except sqlite3.OperationalError:
+            state["last_deleted_ts"] = last_ts
+    con.close()
     save_state(state_path, state)
     log(log_path, f"Initialized watermark at {last_ts} (only messages after this will be answered)")
     return state
@@ -243,6 +329,110 @@ def fetch_new_messages(chat_jid, since_ts):
     rows = cur.fetchall()
     con.close()
     return rows
+
+
+def fetch_edited_messages(chat_jid, since_edited_ts):
+    """Look up messages in chat_jid that were edited (edited_at set) more
+    recently than since_edited_ts -- mirrors fetch_new_messages above, but
+    keyed on the edited_at cursor instead of the original send timestamp.
+
+    This depends on the `edited_at` column added by the message-edit-tracking
+    bridge change (see whatsapp-bridge/main.go's UpdateMessageContent): that
+    change makes the bridge update a message's row in place when WhatsApp
+    reports it was edited, rather than inserting a duplicate row, so a
+    watcher whose cursor is keyed on the original `timestamp` (like
+    fetch_new_messages) would otherwise never see the edit at all -- the
+    row's timestamp never changes, so it never again matches `timestamp>?`.
+
+    WhatsApp edits overwrite `content` in place, so only the current
+    (post-edit) text is recoverable here -- there is no old-content column.
+    Callers that want an old-vs-new diff need to have snapshotted the
+    original content themselves (e.g. when the message first passed through
+    fetch_new_messages) and compare it against what's returned here.
+
+    On a DB that predates the edited_at column, this is a harmless no-op
+    (returns []) rather than an error, so callers can poll it unconditionally
+    ahead of that bridge change actually being deployed.
+    """
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    try:
+        cur.execute(
+            "select id, content, timestamp, is_from_me, media_type, filename, quoted_message_id, edited_at "
+            "from messages "
+            "where chat_jid=? and edited_at is not null and edited_at>? "
+            "order by edited_at asc",
+            (chat_jid, since_edited_ts),
+        )
+        rows = cur.fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    return rows
+
+
+def fetch_deleted_messages(chat_jid, since_deleted_ts):
+    """Look up messages in chat_jid that were deleted (deleted_at set) more
+    recently than since_deleted_ts -- mirrors fetch_edited_messages above,
+    but keyed on the deleted_at cursor (set by the bridge's MarkMessageDeleted
+    when it sees a "delete for everyone" event) instead of edited_at.
+
+    Callers typically use this to find out whether a just-deleted message was
+    a question they had answered (via ai_reply_links, looked up through the
+    bridge -- see revoke_message) so they can retract their own reply too.
+
+    On a DB that predates the deleted_at column, this is a harmless no-op
+    (returns []) rather than an error, so callers can poll it unconditionally
+    ahead of that bridge change actually being deployed.
+    """
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    try:
+        cur.execute(
+            "select id, content, timestamp, is_from_me, chat_jid, deleted_at "
+            "from messages "
+            "where chat_jid=? and deleted_at is not null and deleted_at>? "
+            "order by deleted_at asc",
+            (chat_jid, since_deleted_ts),
+        )
+        rows = cur.fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    return rows
+
+
+def fetch_ai_reply_for_question(chat_jid, question_id):
+    """Look up whether an AI reply was ever recorded as answering question_id
+    in chat_jid (see the bridge's ai_reply_links table, populated by
+    /api/send when called with reply_to_message_id -- see send_reply above).
+    Returns the reply's own message ID, or None if no link is on record (e.g.
+    the question was never answered, or was answered before this tracking
+    existed). Used together with fetch_deleted_messages: when a question
+    shows up there, this is how a watcher finds out whether -- and what --
+    of its own messages to revoke_message() in response.
+
+    On a DB that predates the ai_reply_links table, this is a harmless no-op
+    (returns None) rather than an error, same defensive pattern as
+    fetch_edited_messages/fetch_deleted_messages above.
+    """
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    try:
+        cur.execute(
+            "select reply_id from ai_reply_links "
+            "where question_id=? and chat_jid=? "
+            "order by created_at desc limit 1",
+            (question_id, chat_jid),
+        )
+        row = cur.fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        con.close()
+    return row[0] if row else None
 
 
 def fetch_message_by_id(chat_jid, message_id):
@@ -269,6 +459,23 @@ def fetch_history(chat_jid, before_ts, limit):
         "where chat_jid=? and timestamp<? "
         "order by timestamp desc limit ?",
         (chat_jid, before_ts, limit),
+    )
+    rows = cur.fetchall()
+    con.close()
+    return list(reversed(rows))
+
+
+def search_history(chat_jid, query, limit=20):
+    """Read-only substring search over past messages in chat_jid, most recent
+    match first -- backs the on-demand message-lookup tool so watchers can
+    pull specific older context without paying for it in every prompt."""
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute(
+        "select id, sender, content, timestamp, is_from_me, media_type, filename from messages "
+        "where chat_jid=? and content like ? "
+        "order by timestamp desc limit ?",
+        (chat_jid, f"%{query}%", limit),
     )
     rows = cur.fetchall()
     con.close()

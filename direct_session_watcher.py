@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Turns the user's own WhatsApp self-chat into a live Claude Code session.
-Every message sent there is treated as a prompt to a persistent `claude`
-session (same session ID reused via -r, so context carries across turns).
+Every message sent there is treated as a prompt to a fresh, one-off `claude
+-p` call -- no session is ever resumed. Cross-turn continuity instead comes
+from a lightweight, text-only log (state["history"]: the verbatim user
+message and final reply text for each past turn, nothing about tool calls)
+that gets rendered as plain text and prepended to each new message. This
+avoids Claude Code replaying the full internal transcript (every past
+Bash/Edit/Write/NotebookEdit call and its output) on every single turn,
+which is what session-resume (`-r`) would otherwise do.
 
 No plan-mode gate: every message runs with --permission-mode bypassPermissions,
 so normal work (bash, edits, writes) executes immediately, no confirmation
@@ -17,27 +23,31 @@ so that flag alone can't distinguish prompt from reply).
 
 Attached/quoted media is downloaded and kept, but described via a throwaway
 one-off classification call (wa_watcher_common.describe_media, cached by
-message ID and shared with family_ai_watcher.py) rather than fed directly
-into this persistent session -- since -r replays full history each turn,
-raw image tokens would otherwise get re-spent on every turn until the
-session resets, not just once."""
+message ID and shared with every other watcher) rather than fed directly
+into the conversation -- the text-only history above still gets resent every
+turn, so raw image tokens would otherwise get re-spent turn after turn
+instead of being paid for once."""
 
 import json
 import os
 import re
 import subprocess
 import time
-import uuid
 
+import auth_alert
 from wa_watcher_common import (
     ATTACH_INSTRUCTIONS,
     describe_media,
     download_media,
     extract_attachment,
+    fetch_ai_reply_for_question,
+    fetch_deleted_messages,
     fetch_message_by_id,
     fetch_new_messages,
     load_state as _load_state,
     log as _log,
+    require_chat_jid,
+    revoke_message,
     save_state as _save_state,
     send_reply as _send_reply,
     start_wake_listener,
@@ -45,18 +55,25 @@ from wa_watcher_common import (
 
 STATE_PATH = os.path.expanduser("~/whatsapp-mcp/direct_session_watcher_state.json")
 LOG_PATH = os.path.expanduser("~/whatsapp-mcp/direct_session_watcher.log")
-CHAT_JID = "000000000000000@lid"
+CHAT_JID = require_chat_jid("WHATSAPP_DIRECT_CHAT_JID")
 POLL_SECONDS = 10
 WAKE_PORT = 8091
 REPLY_PREFIX = "[claude] "
 CLAUDE_TIMEOUT = 900
-SUMMARY_TURNS = 25  # reset the session (with a carried-over summary) after this many turns
+# Reset the lightweight history (with a carried-over summary) after this many
+# turns. Under the old -r-resumed design this had to stay low (25) because
+# every turn re-sent the *entire* tool-call transcript, so cost grew fast.
+# Now each turn only re-sends plain user/assistant text, no tool calls or
+# their output, so the same turn count costs far less -- raised to 60 to
+# reset less often, while still bounding how large the plain-text history
+# (and the one-off summarization call) can grow.
+SUMMARY_TURNS = 60
 
 SUMMARIZE_PROMPT = (
-    "Summarize this entire conversation so far in a concise brief (under 200 "
+    "Summarize this conversation so far in a concise brief (under 200 "
     "words): key facts, decisions made, ongoing tasks/state, anything you'd "
     "be expected to still remember going forward. Plain text, no markdown, "
-    "no preamble."
+    "no preamble.\n\n{history}"
 )
 
 AFFIRMATIVE_RE = re.compile(
@@ -91,6 +108,16 @@ SYSTEM_PROMPT = (
     "you in a bracketed note prepended to their message -- read it with your "
     "normal file tools if relevant. "
     + ATTACH_INSTRUCTIONS
+    + " "
+    "You already have Bash access to query the shared WhatsApp message "
+    "database directly at ~/whatsapp-mcp/whatsapp-bridge/store/messages.db "
+    "(sqlite3, use Python's sqlite3 module -- the sqlite3 CLI binary isn't "
+    "installed) -- its `messages` table has columns id, chat_jid, sender, "
+    "content, timestamp, is_from_me, media_type, filename, "
+    "quoted_message_id, edited_at. This is useful for looking up past "
+    "messages in any chat, including this one. For debugging a watcher "
+    "bot, each one logs to ~/whatsapp-mcp/<watcher-name>.log; this "
+    "session's is ~/whatsapp-mcp/direct_session_watcher.log."
 )
 
 
@@ -98,16 +125,47 @@ def log(msg):
     return _log(LOG_PATH, msg)
 
 
-def send_reply(text, media_path=None, gif=False):
-    return _send_reply(CHAT_JID, REPLY_PREFIX, text, media_path=media_path, gif=gif)
+def send_reply(text, media_path=None, gif=False, reply_to_message_id=None):
+    return _send_reply(
+        CHAT_JID, REPLY_PREFIX, text, media_path=media_path, gif=gif,
+        reply_to_message_id=reply_to_message_id,
+    )
 
 
 def load_state():
-    return _load_state(
+    # `last_deleted_ts` present in defaults tells wa_watcher_common to derive
+    # an initial deleted_at watermark (mirroring last_timestamp) instead of
+    # replaying every historical deletion on a fresh install.
+    state = _load_state(
         STATE_PATH, CHAT_JID,
-        {"session_id": None, "pending_sudo_confirmation": False},
+        {"pending_sudo_confirmation": False, "last_deleted_ts": None},
         LOG_PATH,
     )
+    # Backward compat: a state file from before this change may have
+    # `session_id` (no longer used -- every turn is a fresh `claude -p` call
+    # now) and no `history` at all. Degrade gracefully instead of crashing:
+    # drop the former, default the latter to an empty log.
+    state.pop("session_id", None)
+    state.setdefault("history", [])
+    return state
+
+
+def process_deleted_messages(state):
+    """Poll for messages that were deleted (WhatsApp "delete for everyone")
+    since the last time we checked, and if we ever answered one, revoke our
+    own reply too -- see fetch_ai_reply_for_question/revoke_message in
+    wa_watcher_common.py."""
+    deleted_rows = fetch_deleted_messages(CHAT_JID, state["last_deleted_ts"])
+    for msg_id, content, ts, is_from_me, chat_jid, deleted_at in deleted_rows:
+        reply_id = fetch_ai_reply_for_question(CHAT_JID, msg_id)
+        if reply_id:
+            try:
+                result = revoke_message(CHAT_JID, reply_id)
+                log(f"Deleted message [{msg_id}] had our reply [{reply_id}] -- revoked it -> {result}")
+            except Exception as e:
+                log(f"Deleted message [{msg_id}] had our reply [{reply_id}], but revoking it failed: {e}")
+        state["last_deleted_ts"] = deleted_at
+        save_state(state)
 
 
 def save_state(state):
@@ -130,15 +188,42 @@ def describe_tool_use(item):
     return f"→ {name}: {detail}" if detail else f"→ {name}"
 
 
+def render_turns(history):
+    """Plain user/assistant text for each past turn -- no tool calls, no tool
+    output, just what was actually said. This is the whole point: it's the
+    cheap stand-in for a resumed session's full transcript."""
+    lines = []
+    for turn in history:
+        lines.append(f"User: {turn['user']}")
+        lines.append(f"Assistant: {turn['assistant']}")
+    return "\n".join(lines)
+
+
+def format_history_for_prompt(history):
+    """Render past turns with a header/footer so the model can tell them
+    apart from the actual new message that follows -- returns "" if there's
+    no history yet, so callers can just prepend the result unconditionally."""
+    rendered = render_turns(history)
+    if not rendered:
+        return ""
+    return (
+        "Earlier turns in this conversation, carried forward as plain text "
+        "context only -- they're already handled, don't redo anything from "
+        "them:\n" + rendered + "\n\n---\nNew message:\n"
+    )
+
+
 def summarize_session(state):
-    """Ask the current (about-to-be-retired) session to summarize itself, so
-    the next session can carry forward what matters without dragging along
-    the full transcript -- that's what was inflating token usage."""
-    if not state.get("session_id"):
+    """Build a carry-forward summary straight from the lightweight text-only
+    history (state["history"]) via a fresh one-off `claude -p` call -- no
+    session to resume, so this doesn't pay to replay any tool-call transcript
+    either (which resuming the retiring session for this would have)."""
+    history = state.get("history") or []
+    if not history:
         return None
+    prompt = SUMMARIZE_PROMPT.format(history=render_turns(history))
     args = [
-        "claude", "-p", SUMMARIZE_PROMPT,
-        "-r", state["session_id"],
+        "claude", "-p", prompt,
         "--disallowedTools", "Bash Edit Write NotebookEdit",
     ]
     try:
@@ -153,15 +238,17 @@ def summarize_session(state):
 
 
 def run_claude(message, state, allow_sudo_this_turn, on_progress):
-    if not state.get("session_id") and state.get("summary"):
+    if state.get("summary"):
         message = (
             f"(Context was reset earlier to save tokens. Summary of the "
             f"conversation before the reset: {state['summary']})\n\n{message}"
         )
         state["summary"] = None
 
+    full_message = format_history_for_prompt(state.get("history") or []) + message
+
     args = [
-        "claude", "-p", message,
+        "claude", "-p", full_message,
         "--permission-mode", "bypassPermissions",
         "--output-format", "stream-json",
         "--verbose",
@@ -169,16 +256,16 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
     ]
     if not allow_sudo_this_turn:
         args += ["--disallowedTools", SUDO_DISALLOWED_TOOLS]
-    if state["session_id"]:
-        args += ["-r", state["session_id"]]
-    else:
-        state["session_id"] = str(uuid.uuid4())
-        args += ["--session-id", state["session_id"]]
+    # No -r/--session-id: every turn is a fresh, stateless `claude -p`
+    # invocation. Only this turn's own internal tool-use loop (whatever it
+    # does to answer `message`) runs inside it -- none of that carries into
+    # the next turn's context, only the plain-text history above does.
 
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     deadline = time.time() + CLAUDE_TIMEOUT
     final_text = None
     last_text = None
+    cost_usd = None
     try:
         for line in proc.stdout:
             if time.time() > deadline:
@@ -187,12 +274,12 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
                     return (
                         f"{last_text}\n\n(turn exceeded {CLAUDE_TIMEOUT}s and was "
                         f"stopped there -- above is the last partial output; "
-                        f"session context is preserved for the next message)"
+                        f"this exchange is still recorded in history for the next message)"
                     )
                 return (
                     f"(turn exceeded {CLAUDE_TIMEOUT}s and was stopped before "
-                    f"producing any reply text -- session context is preserved "
-                    f"for the next message)"
+                    f"producing any reply text -- this exchange is still recorded "
+                    f"in history for the next message)"
                 )
             line = line.strip()
             if not line:
@@ -211,13 +298,25 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
                         last_text = item["text"].strip()
             elif etype == "result":
                 final_text = (event.get("result") or "").strip()
+                cost_usd = event.get("total_cost_usd")
     finally:
         proc.wait(timeout=10)
+
+    if cost_usd is not None:
+        log(f"turn cost: ${cost_usd:.4f}")
 
     if proc.returncode != 0 and not final_text:
         stderr = proc.stderr.read().strip()
         log(f"claude -p failed (sudo_allowed={allow_sudo_this_turn}): {stderr[:500]}")
+        auth_alert.report_failure_from_watcher(stderr)
         return f"(error running claude: {stderr[:200]})"
+    # The reply text is checked too, not just a non-zero exit. On 2026-09-06
+    # the CLI exited cleanly and returned "Failed to authenticate: OAuth
+    # session expired and could not be refreshed" AS the answer, which this
+    # watcher then relayed to WhatsApp as though it were one -- so the only
+    # place the failure was visible was the text we were about to send.
+    if final_text:
+        auth_alert.report_failure_from_watcher(final_text)
     return final_text or "(no response)"
 
 
@@ -249,14 +348,36 @@ def resolve_quoted_message(quoted_message_id):
     return note + "]\n"
 
 
+def send_startup_greeting(timeout=60, interval=3):
+    """Say hello once the bridge is reachable.
+
+    On a cold boot the watcher usually wins the race against the bridge, so
+    the first send fails with "Connection refused" and the greeting is lost.
+    Keep retrying for up to `timeout` seconds instead of dropping it."""
+    deadline = time.time() + timeout
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            send_reply("sup?")
+            if attempt > 1:
+                log(f"Startup greeting sent after {attempt} attempts")
+            return True
+        except Exception as e:
+            if time.time() + interval >= deadline:
+                log(f"Failed to send startup greeting after {attempt} attempts: {e}")
+                return False
+            if attempt == 1:
+                log(f"Startup greeting failed ({e}); retrying until bridge is up")
+            time.sleep(interval)
+
+
 def main():
     state = load_state()
+    state.setdefault("last_deleted_ts", state["last_timestamp"])
     wake_event = start_wake_listener(WAKE_PORT, LOG_PATH)
     log("Direct Claude session watcher started, polling every %ds (or immediately on webhook wake)" % POLL_SECONDS)
-    try:
-        send_reply("sup?")
-    except Exception as e:
-        log(f"Failed to send startup greeting: {e}")
+    send_startup_greeting()
     while True:
         try:
             rows = fetch_new_messages(CHAT_JID, state["last_timestamp"])
@@ -312,8 +433,16 @@ def main():
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)
                     state["pending_sudo_confirmation"] = "reply go to allow this command" in reply_text.lower()
 
+                    # Record this turn in the lightweight, text-only history
+                    # used for cross-turn context -- just what was said, none
+                    # of the tool calls/output that happened along the way.
+                    state.setdefault("history", []).append({"user": prompt, "assistant": reply_text})
+
                     try:
-                        result = send_reply(reply_text, media_path=attach_path, gif=attach_gif)
+                        result = send_reply(
+                            reply_text, media_path=attach_path, gif=attach_gif,
+                            reply_to_message_id=msg_id,
+                        )
                         log(f"[sudo_allowed={allow_sudo}] Replied: {reply_text[:200]} "
                             f"attach={attach_path} -> {result}")
                     except Exception as e:
@@ -324,14 +453,16 @@ def main():
                         summary = summarize_session(state)
                         if summary:
                             state["summary"] = summary
-                            log(f"Session reset after {state['turn_count']} turns, summary: {summary[:200]}")
+                            log(f"History reset after {state['turn_count']} turns, summary: {summary[:200]}")
                         else:
-                            log(f"Session reset after {state['turn_count']} turns (summarization failed, no carry-over)")
-                        state["session_id"] = None
+                            log(f"History reset after {state['turn_count']} turns (summarization failed, no carry-over)")
+                        state["history"] = []
                         state["turn_count"] = 0
 
                 state["last_timestamp"] = ts
                 save_state(state)
+
+            process_deleted_messages(state)
         except Exception as e:
             log(f"Watcher loop error: {e}")
 

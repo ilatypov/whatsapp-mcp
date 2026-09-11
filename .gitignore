@@ -5,3 +5,10 @@ whatsapp.log
 media_descriptions.json
 whatsapp-bridge/store/
 attachments/
+*.log
+*.out
+*_state.json
+__pycache__/
+.claude/
+whatsapp-bridge/whatsapp-client
+.env
