@@ -1,0 +1,15 @@
+#!/bin/bash
+# Ask for a fresh auth alert right now, rate limit ignored.
+#
+# This is the command the alert email tells you to run, so keep the name and
+# the path stable -- an instruction in an already-sent email cannot be edited
+# after the fact.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+# Same environment the watchers get: chat JID to shout into, address to mail.
+set -a
+. ./.env
+set +a
+
+exec python3 auth_alert.py --nudge
