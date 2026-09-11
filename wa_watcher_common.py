@@ -260,14 +260,20 @@ def start_wake_listener(port, log_path):
     return event
 
 
-def extract_attachment(text):
+def extract_attachment(text, log=None):
     """Split an ATTACH: line out of a model's reply, returning
-    (media_path, remaining_text). The path is not validated here -- callers
-    that pass a nonexistent path to send_reply get the bridge's error back,
-    which is the honest failure to log."""
+    (media_path, remaining_text). A path that does not name an existing file
+    is dropped, with a line through `log` if one is given: the model
+    sometimes announces a file it meant to create and did not, and the reply
+    text on its own is a better outcome than the bridge rejecting the send
+    and the whole answer being lost."""
     m = ATTACH_RE.search(text)
     if not m:
         return None, text
     path = m.group(1).strip()
     cleaned = ATTACH_RE.sub("", text, count=1).strip()
+    if not os.path.isfile(path):
+        if log:
+            log(f"Ignoring ATTACH: {path} -- no such file")
+        return None, cleaned
     return path, cleaned

@@ -309,7 +309,7 @@ def main():
                             log(f"Failed to send progress note: {e}")
 
                     reply = run_claude(prompt, state, allow_sudo, on_progress)
-                    attach_path, reply_text = extract_attachment(reply)
+                    attach_path, reply_text = extract_attachment(reply, log)
                     state["pending_sudo_confirmation"] = "reply go to allow this command" in reply_text.lower()
 
                     try:
