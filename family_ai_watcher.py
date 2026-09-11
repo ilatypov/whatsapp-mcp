@@ -52,7 +52,11 @@ REPLY_PREFIX = "[ai] "
 # Where the bot writes anything it generates to attach (a chart, a rendered
 # PDF). Kept out of the repo and out of the user's own directories so a
 # generated file can never quietly overwrite something that matters.
-ATTACH_DIR = os.path.expanduser("~/whatsapp-mcp/family_ai_attachments")
+# Kept unexpanded as well: a file permission rule has to be written with a
+# leading ~ to match (an expanded /home/... path is read as relative to the
+# working directory and silently matches nothing).
+ATTACH_DIR_RULE = "~/whatsapp-mcp/family_ai_attachments"
+ATTACH_DIR = os.path.expanduser(ATTACH_DIR_RULE)
 POLL_SECONDS = 20
 WAKE_PORT = 8092
 HISTORY_LIMIT = 40
@@ -122,14 +126,29 @@ MAIL_TOOLS = [
     "Bash(/home/user/mail/bin/mail-search *)",
     "Bash(/home/user/mail/bin/mail-show *)",
 ]
-# Making an attachment (plotting a chart, rendering a PDF) needs more than
-# reading: the bot has to write a file and run something to produce it.
-# the owner enabled this deliberately, knowing what it widens -- anyone who can
-# post in the family group can now, in effect, get arbitrary code run on his
-# machine by talking this bot into it. Two things keep that bounded: writes
-# are pointed at ATTACH_DIR by the prompt, and privilege escalation is
-# blocked technically below rather than by asking nicely.
-AUTHORING_TOOLS = ["Write", "Bash"]
+# Making an attachment (plotting a chart, rendering a PDF, drawing a
+# diagram) needs more than reading: the bot has to write a file and run
+# something to turn it into a picture. That is granted as three fixed
+# scripts, not as a shell.
+#
+# The distinction matters more than it looks. Allowing an interpreter with a
+# free-form argument -- Bash(.../python *), or plain Bash -- would be
+# arbitrary code execution on the owner's machine for anyone who can post in
+# the family group, since the argument *is* the program. These scripts take
+# a JSON or Markdown spec file and nothing else: they choose their own
+# output path inside ATTACH_DIR, and refuse input from outside the two
+# directories this bot is meant to read (see attachment_tools/attachkit.py).
+# Write is scoped to the same directory, so the bot can author a spec but
+# cannot touch anything of the owner's.
+ATTACH_BIN = "/home/user/.venvs/pdf/bin"
+AUTHORING_TOOLS = [
+    # Edit(...), not Write(...): file permission checks only consult Edit
+    # rules, and one Edit rule covers every file-editing tool.
+    f"Edit({ATTACH_DIR_RULE}/**)",
+    f"Bash({ATTACH_BIN}/make-chart *)",
+    f"Bash({ATTACH_BIN}/make-diagram *)",
+    f"Bash({ATTACH_BIN}/make-pdf *)",
+]
 # Hard block on privilege escalation, independent of the allowlist above --
 # same technical guard direct_session_watcher uses, for the same reason:
 # prompt-level restrictions proved unreliable.
@@ -176,7 +195,14 @@ You also have Ticketmaster event lookup (search_events / event_details). If some
 
 You can also search the owner's own email archive read-only: `/home/user/mail/bin/mail-search WORD WORD` finds messages (add `--all` to search beyond the last 12 months, `--from RE` / `--subject RE` to narrow), and `/home/user/mail/bin/mail-show <cid>` prints one message in full. Use it when someone asks whether some correspondence happened -- did a school, clinic, landlord or office ever write back, what did a confirmation say, when was something sent. Answer only the specific question asked and quote only the part that answers it; this is the owner's private mailbox shared into a family chat, so don't volunteer unrelated mail, and if a match looks personal or sensitive rather than family business, say a reply exists without repeating its contents. You cannot send, reply to, flag or delete any mail -- only read.
 
-You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence -- a chart of numbers being discussed, a rendered PDF, a diagram. You have Write and Bash for that: create the file under {attach_dir} (that directory only -- never write anywhere else on the machine, never modify an existing file, and never run anything that changes the system, installs software, or touches anyone's data), check it actually got written, then point the ATTACH: line at it. Don't attach decoration: a reply that reads fine as text should stay text.
+You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence. Don't attach decoration: a reply that reads fine as text should stay text.
+
+To make one, write a spec file under {attach_dir} with your Write tool (that directory is the only place you can write), then run one of these three, which put the finished file in that directory and print its path -- point the ATTACH: line at what it printed. Nothing else on this machine is runnable to you, so build the attachment out of these:
+- `{attach_bin}/make-chart <spec.json> <name>` -- a chart PNG. Spec keys: type (bar, barh, line, scatter or pie), title, xlabel, ylabel, labels (the category names), series (a list of {{"name": ..., "values": [...]}}).
+- `{attach_bin}/make-diagram <spec.json> <name>` -- a boxes-and-arrows PNG. Spec keys: title, nodes (["a"] or [{{"id": "a", "label": "..."}}], newlines allowed in a label), edges ([["a", "b"]] or [["a", "b", "edge label"]]), layout (layered, spring or circular), directed.
+- `{attach_bin}/make-pdf <source.md> <name>` -- a PDF from a Markdown file you wrote. Handles headings, paragraphs, bullet and numbered lists, quotes, fenced code, `| a | b |` tables, `---` rules, and `![alt](path)` images taken from the attachment directory or from chat media downloaded above. Cyrillic renders fine.
+
+If one of them prints an error, read it and fix the spec rather than trying to work around the tooling -- and if the attachment doesn't come together, just send the text answer.
 
 If this message deserves a reply, respond with ONLY that reply: concise (a sentence or two), plain text, no markdown formatting, suitable to send as a WhatsApp message, in a caring and harmonizing voice -- but grounded in being actually useful, not just warm noise.
 
@@ -411,6 +437,7 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         prior_reply_note=prior_reply_note,
         attach_instructions=ATTACH_INSTRUCTIONS,
         attach_dir=ATTACH_DIR,
+        attach_bin=ATTACH_BIN,
     )
     result = subprocess.run(
         ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS,
