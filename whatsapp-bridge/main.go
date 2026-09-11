@@ -25,6 +25,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -84,9 +85,27 @@ func NewMessageStore() (*MessageStore, error) {
 			file_length INTEGER,
 			quoted_message_id TEXT,
 			direct_path TEXT,
+			edited_at TIMESTAMP,
+			deleted_at TIMESTAMP,
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
+
+		-- Tracks "AI reply X answered question Y", populated when /api/send is
+		-- called with reply_to_message_id set. Lets a watcher that just saw
+		-- question Y's deleted_at get set look up whether it ever answered it,
+		-- and with which of its own message IDs, so it can revoke that reply
+		-- in turn. Survives watcher restarts since it lives in this DB, not
+		-- watcher-process memory.
+		CREATE TABLE IF NOT EXISTS ai_reply_links (
+			reply_id TEXT,
+			chat_jid TEXT,
+			question_id TEXT,
+			created_at TIMESTAMP,
+			PRIMARY KEY (reply_id, chat_jid)
+		);
+		CREATE INDEX IF NOT EXISTS idx_ai_reply_links_question
+			ON ai_reply_links (question_id, chat_jid);
 	`)
 	if err != nil {
 		db.Close()
@@ -97,6 +116,8 @@ func NewMessageStore() (*MessageStore, error) {
 	for _, stmt := range []string{
 		`ALTER TABLE messages ADD COLUMN quoted_message_id TEXT`,
 		`ALTER TABLE messages ADD COLUMN direct_path TEXT`,
+		`ALTER TABLE messages ADD COLUMN edited_at TIMESTAMP`,
+		`ALTER TABLE messages ADD COLUMN deleted_at TIMESTAMP`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			if !strings.Contains(err.Error(), "duplicate column") {
@@ -138,6 +159,107 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, quotedMessageID, directPath,
 	)
 	return err
+}
+
+// Get the current content of a message, if it exists. Used to detect live
+// edits: whatsmeow unwraps MESSAGE_EDIT protocol messages before dispatching
+// events.Message, reusing the original message's ID and presenting the new
+// text as if it were an ordinary message, so callers can't detect an edit by
+// inspecting the message itself and must instead check whether an entry with
+// this ID already exists.
+func (store *MessageStore) GetMessageContent(id, chatJID string) (content string, found bool, err error) {
+	err = store.db.QueryRow(
+		"SELECT content FROM messages WHERE id = ? AND chat_jid = ?",
+		id, chatJID,
+	).Scan(&content)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return content, true, nil
+}
+
+// Update the content of an existing message in place. WhatsApp delivers an
+// edit as a new event wrapping a ProtocolMessage that references the
+// original message's ID rather than as an update to the original message, so
+// callers that detect an edit should call this instead of StoreMessage to
+// avoid inserting a duplicate row. The edited_at timestamp is recorded so
+// readers can tell the content was changed after it was first sent.
+func (store *MessageStore) UpdateMessageContent(id, chatJID, newContent string, editedAt time.Time) error {
+	result, err := store.db.Exec(
+		"UPDATE messages SET content = ?, edited_at = ? WHERE id = ? AND chat_jid = ?",
+		newContent, editedAt, id, chatJID,
+	)
+	if err != nil {
+		return err
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("no message found with id %s in chat %s to update", id, chatJID)
+	}
+
+	return nil
+}
+
+// Mark a message as deleted (WhatsApp "delete for everyone", delivered as a
+// ProtocolMessage of type REVOKE -- see extractRevokeInfo). The row is kept
+// rather than removed so callers -- e.g. a watcher that already replied to
+// this message -- can still look up what deleted_at is set to know a reply
+// is now stale and act on it (such as revoking their own reply in turn).
+func (store *MessageStore) MarkMessageDeleted(id, chatJID string, deletedAt time.Time) error {
+	result, err := store.db.Exec(
+		"UPDATE messages SET deleted_at = ? WHERE id = ? AND chat_jid = ?",
+		deletedAt, id, chatJID,
+	)
+	if err != nil {
+		return err
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("no message found with id %s in chat %s to mark deleted", id, chatJID)
+	}
+
+	return nil
+}
+
+// Record that an AI-sent reply answered a given question message, so that if
+// the question later gets deleted (see MarkMessageDeleted) a watcher can look
+// up its own reply and revoke it in turn. Called from the /api/send handler
+// when the request includes reply_to_message_id.
+func (store *MessageStore) RecordAIReplyLink(replyID, questionID, chatJID string, createdAt time.Time) error {
+	_, err := store.db.Exec(
+		"INSERT OR REPLACE INTO ai_reply_links (reply_id, chat_jid, question_id, created_at) VALUES (?, ?, ?, ?)",
+		replyID, chatJID, questionID, createdAt,
+	)
+	return err
+}
+
+// Look up whether an AI reply was ever recorded for the given question
+// message in the given chat, and if so, its message ID. There can in theory
+// be more than one (e.g. a watcher replying more than once to the same
+// question); the most recently recorded one is returned.
+func (store *MessageStore) GetAIReplyForQuestion(questionID, chatJID string) (replyID string, found bool, err error) {
+	err = store.db.QueryRow(
+		"SELECT reply_id FROM ai_reply_links WHERE question_id = ? AND chat_jid = ? ORDER BY created_at DESC LIMIT 1",
+		questionID, chatJID,
+	).Scan(&replyID)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return replyID, true, nil
 }
 
 // Get messages from a chat
@@ -227,8 +349,9 @@ func extractMediaCaption(msg *waProto.Message) string {
 
 // SendMessageResponse represents the response for the send message API
 type SendMessageResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
+	Success   bool   `json:"success"`
+	Message   string `json:"message"`
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // SendMessageRequest represents the request body for the send message API
@@ -242,12 +365,46 @@ type SendMessageRequest struct {
 	// video rather than anything to do with the .gif format; an actual .gif
 	// file arrives as a still image however it is flagged.
 	GifPlayback bool `json:"gif_playback,omitempty"`
+	// Optional: the message ID of the question this message answers. When
+	// set, the bridge records reply -> question in ai_reply_links so that if
+	// the question later gets deleted, a watcher can look up and revoke its
+	// own reply (see MessageStore.RecordAIReplyLink / GetAIReplyForQuestion).
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
+}
+
+// RevokeMessageRequest represents the request body for the revoke (delete
+// for everyone) API.
+type RevokeMessageRequest struct {
+	Recipient string `json:"recipient"`
+	MessageID string `json:"message_id"`
+}
+
+// RevokeMessageResponse represents the response for the revoke API.
+type RevokeMessageResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+// EditMessageRequest represents the request body for the edit API -- used to
+// replace the content of a message we previously sent (e.g. an AI reply,
+// when the question it answered was itself edited to something different).
+// WhatsApp edits only work on messages the sending account itself sent.
+type EditMessageRequest struct {
+	Recipient string `json:"recipient"`
+	MessageID string `json:"message_id"`
+	Message   string `json:"message"`
+}
+
+// EditMessageResponse represents the response for the edit API.
+type EditMessageResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, gifPlayback bool) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, gifPlayback bool) (bool, string, string) {
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return false, "Not connected to WhatsApp", ""
 	}
 
 	// Create JID for recipient
@@ -261,7 +418,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
+			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
 		}
 	} else {
 		// Create JID from phone number
@@ -278,7 +435,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
+			return false, fmt.Sprintf("Error reading media file: %v", err), ""
 		}
 
 		// Determine media type and mime type based on file extension
@@ -332,7 +489,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return false, fmt.Sprintf("Error uploading media: %v", err), ""
 		}
 
 		fmt.Println("Media uploaded", resp)
@@ -362,7 +519,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), ""
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -413,13 +570,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	sendResp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	return true, fmt.Sprintf("Message sent to %s", recipient), string(sendResp.ID)
 }
 
 // Extract media info from a message. directPath comes straight from
@@ -498,11 +655,66 @@ func extractQuotedMessageID(msg *waProto.Message) string {
 	return ""
 }
 
+// Check whether an incoming message is actually an edit of a previously sent
+// message. WhatsApp delivers edits as a new message event wrapping a
+// ProtocolMessage of type MESSAGE_EDIT rather than mutating the original
+// message in place. The ProtocolMessage's key references the ID of the
+// message being edited, and its EditedMessage field carries the corrected
+// content. Returns ok=false if msg is not an edit.
+func extractEditInfo(msg *waProto.Message) (originalMessageID string, newContent string, ok bool) {
+	if msg == nil {
+		return "", "", false
+	}
+
+	protocolMsg := msg.GetProtocolMessage()
+	if protocolMsg == nil || protocolMsg.GetType() != waProto.ProtocolMessage_MESSAGE_EDIT {
+		return "", "", false
+	}
+
+	originalMessageID = protocolMsg.GetKey().GetID()
+	if originalMessageID == "" {
+		return "", "", false
+	}
+
+	newContent = extractTextContent(protocolMsg.GetEditedMessage())
+	return originalMessageID, newContent, true
+}
+
+// Check whether an incoming message is actually a "delete for everyone" of a
+// previously sent message. Unlike edits, whatsmeow does NOT unwrap this --
+// it arrives as an ordinary events.Message whose Message is itself a
+// ProtocolMessage of type REVOKE, referencing the deleted message's ID via
+// its key. Returns ok=false if msg is not a revoke.
+func extractRevokeInfo(msg *waProto.Message) (deletedMessageID string, ok bool) {
+	if msg == nil {
+		return "", false
+	}
+
+	protocolMsg := msg.GetProtocolMessage()
+	if protocolMsg == nil || protocolMsg.GetType() != waProto.ProtocolMessage_REVOKE {
+		return "", false
+	}
+
+	deletedMessageID = protocolMsg.GetKey().GetID()
+	if deletedMessageID == "" {
+		return "", false
+	}
+
+	return deletedMessageID, true
+}
+
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, webhookManager *WebhookManager, msg *events.Message, logger waLog.Logger) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
+
+	// Diagnostics: edit/delete detection has been a recurring source of
+	// silent no-ops (an edit or revoke that never got logged at all made it
+	// impossible to tell "the event didn't arrive" from "the event arrived
+	// but detection missed it"). Log one line per live message event with
+	// the signals both detectors key off of, before either detector runs.
+	logger.Infof("Received message event: id=%s chat=%s isFromMe=%v isEdit=%v", msg.Info.ID, chatJID, msg.Info.IsFromMe, msg.IsEdit)
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
 	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
@@ -513,8 +725,117 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, webhook
 		logger.Warnf("Failed to store chat: %v", err)
 	}
 
+	if deletedMessageID, isRevoke := extractRevokeInfo(msg.Message); isRevoke {
+		logger.Infof("Message %s matched revoke path (deletes %s)", msg.Info.ID, deletedMessageID)
+		if err := messageStore.MarkMessageDeleted(deletedMessageID, chatJID, msg.Info.Timestamp); err != nil {
+			logger.Warnf("Failed to mark message %s deleted: %v", deletedMessageID, err)
+		} else {
+			logger.Infof("Marked message %s in chat %s as deleted", deletedMessageID, chatJID)
+		}
+		return
+	}
+
 	// Extract text content
 	content := extractTextContent(msg.Message)
+
+	// whatsmeow sets IsEdit directly (events.Message.UnwrapRaw unwraps the
+	// top-level EditedMessage/FutureProofMessage wrapper and sets this flag)
+	// whenever this event is a live edit notification -- this is a more
+	// direct signal than inferring an edit from content differing at an
+	// existing ID. It's also safe to key the actual DB update on msg.Info.ID:
+	// per whatsmeow's own send path (Client.SendMessage sets req.ID from the
+	// edited message's ProtocolMessage.Key when message.EditedMessage != nil,
+	// see send.go), WhatsApp reuses the *original* message's stanza ID for
+	// edit notifications, so msg.Info.ID here already equals the row to
+	// update. The old content is still looked up, but only for logging.
+	if msg.IsEdit {
+		oldContent, hadOldRow, lookupErr := messageStore.GetMessageContent(msg.Info.ID, chatJID)
+		if lookupErr != nil {
+			logger.Warnf("IsEdit=true for message %s but failed to look up its previous content: %v", msg.Info.ID, lookupErr)
+		}
+		if err := messageStore.UpdateMessageContent(msg.Info.ID, chatJID, content, msg.Info.Timestamp); err != nil {
+			logger.Warnf("IsEdit=true for message %s but failed to update it: %v", msg.Info.ID, err)
+		} else if hadOldRow {
+			logger.Infof("Updated message %s in chat %s with edited content: %q -> %q", msg.Info.ID, chatJID, oldContent, content)
+		} else {
+			logger.Infof("Updated message %s in chat %s with edited content (no prior local row found)", msg.Info.ID, chatJID)
+		}
+		return
+	}
+
+	// Fallback: whatsmeow's IsEdit flag isn't set for every live edit event
+	// (observed live: a group-chat edit arrived as a still-wrapped
+	// ProtocolMessage that UnwrapRaw didn't catch, leaving IsEdit=false and
+	// content empty -- that silently hit "skip, no content" below and the
+	// edit was dropped entirely). extractEditInfo already parses this exact
+	// raw-wrapper shape correctly for the history-sync path; reuse it here
+	// for live events whatsmeow's own flag misses.
+	if originalMessageID, newContent, isEdit := extractEditInfo(msg.Message); isEdit {
+		oldContent, hadOldRow, lookupErr := messageStore.GetMessageContent(originalMessageID, chatJID)
+		if lookupErr != nil {
+			logger.Warnf("Raw-wrapper edit for message %s but failed to look up its previous content: %v", originalMessageID, lookupErr)
+		}
+		if err := messageStore.UpdateMessageContent(originalMessageID, chatJID, newContent, msg.Info.Timestamp); err != nil {
+			logger.Warnf("Raw-wrapper edit for message %s but failed to update it: %v", originalMessageID, err)
+		} else if hadOldRow {
+			logger.Infof("Updated message %s in chat %s with edited content (raw-wrapper fallback): %q -> %q", originalMessageID, chatJID, oldContent, newContent)
+		} else {
+			logger.Infof("Updated message %s in chat %s with edited content (raw-wrapper fallback, no prior local row found)", originalMessageID, chatJID)
+		}
+		return
+	}
+
+	// Third fallback: WhatsApp's newer "message secret" encryption scheme
+	// (also used for reactions and poll votes) wraps some edits in a
+	// SecretEncryptedMessage with SecretEncType=MESSAGE_EDIT, rather than
+	// either shape the two detectors above handle -- confirmed via
+	// diagnostic logging on a live edit that both missed: msg.IsEdit was
+	// false, extractEditInfo found no plain ProtocolMessage wrapper, but the
+	// raw proto was secretEncryptedMessage{...secretEncType:MESSAGE_EDIT}
+	// with the real content AES-encrypted inside encPayload. whatsmeow ships
+	// a decryptor for exactly this shape (used elsewhere for reactions/poll
+	// votes); it just wasn't wired into live edit handling until now.
+	if encMsg := msg.Message.GetSecretEncryptedMessage(); encMsg != nil && encMsg.GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+		originalMessageID := encMsg.GetTargetMessageKey().GetID()
+		decrypted, err := client.DecryptSecretEncryptedMessage(context.Background(), msg)
+		if err != nil {
+			logger.Warnf("Failed to decrypt secret-encrypted edit for message %s (target %s): %v", msg.Info.ID, originalMessageID, err)
+			return
+		}
+		// The decrypted message isn't the final text message directly -- it
+		// wraps it one level deeper as EditedMessage (a FutureProofMessage)
+		// containing the real Message. The msg.IsEdit=true path above gets
+		// this unwrapping for free from whatsmeow's own UnwrapRaw; manual
+		// decryption here bypasses that, so unwrap it explicitly. (Confirmed
+		// live: without this, extractTextContent(decrypted) came back "".)
+		// Diagnostic dump (from the previous deploy) showed the decrypted
+		// message is itself a ProtocolMessage{type:MESSAGE_EDIT,
+		// editedMessage:{conversation:"..."}} -- exactly the shape
+		// extractEditInfo already parses (it's the same wrapper the plain,
+		// non-encrypted edit fallback above handles), not a FutureProofMessage
+		// as guessed before. Reuse it directly instead of re-deriving.
+		newContent := extractTextContent(decrypted)
+		if newContent == "" {
+			if _, editedContent, isEdit := extractEditInfo(decrypted); isEdit {
+				newContent = editedContent
+			}
+		}
+		if newContent == "" {
+			logger.Infof("Secret-encrypted edit for %s decrypted but content still empty -- raw decrypted proto: %s", originalMessageID, decrypted.String())
+		}
+		oldContent, hadOldRow, lookupErr := messageStore.GetMessageContent(originalMessageID, chatJID)
+		if lookupErr != nil {
+			logger.Warnf("Secret-encrypted edit for message %s but failed to look up its previous content: %v", originalMessageID, lookupErr)
+		}
+		if err := messageStore.UpdateMessageContent(originalMessageID, chatJID, newContent, msg.Info.Timestamp); err != nil {
+			logger.Warnf("Secret-encrypted edit for message %s but failed to update it: %v", originalMessageID, err)
+		} else if hadOldRow {
+			logger.Infof("Updated message %s in chat %s with edited content (secret-encrypted fallback): %q -> %q", originalMessageID, chatJID, oldContent, newContent)
+		} else {
+			logger.Infof("Updated message %s in chat %s with edited content (secret-encrypted fallback, no prior local row found)", originalMessageID, chatJID)
+		}
+		return
+	}
 
 	// Extract media info
 	mediaType, filename, url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
@@ -524,6 +845,13 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, webhook
 
 	// Skip if there's no content and no media
 	if content == "" && mediaType == "" {
+		// Diagnostic: this is the exact dead-end edit detection has hit
+		// twice now (msg.IsEdit=false AND extractEditInfo doesn't recognize
+		// the wrapper shape either, for reasons unknown -- both prior fixes
+		// were guesses based on log lines that don't show the actual
+		// message structure). Dump it in full so the next occurrence is
+		// diagnosable instead of another guess.
+		logger.Infof("Skipping message %s (no content, no media) -- raw proto: %s", msg.Info.ID, msg.Message.String())
 		return
 	}
 
@@ -927,7 +1255,7 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webhookManager *WebhookManager, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webhookManager *WebhookManager, port int, logger waLog.Logger) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -957,8 +1285,21 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.GifPlayback)
-		fmt.Println("Message sent", success, message)
+		success, message, messageID := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.GifPlayback)
+		fmt.Println("Message sent", success, message, messageID)
+
+		// If the caller told us which question this message answers, record
+		// the link so a watcher can later revoke this reply if the question
+		// gets deleted. Best-effort: a failure here shouldn't fail the send,
+		// which already succeeded on the WhatsApp side.
+		if success && req.ReplyToMessageID != "" && messageID != "" {
+			if err := messageStore.RecordAIReplyLink(messageID, req.ReplyToMessageID, req.Recipient, time.Now()); err != nil {
+				logger.Warnf("Failed to record AI reply link (reply=%s question=%s chat=%s): %v", messageID, req.ReplyToMessageID, req.Recipient, err)
+			} else {
+				logger.Infof("Recorded AI reply link: reply=%s answers question=%s in chat=%s", messageID, req.ReplyToMessageID, req.Recipient)
+			}
+		}
+
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -969,9 +1310,118 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 
 		// Send response
 		json.NewEncoder(w).Encode(SendMessageResponse{
-			Success: success,
-			Message: message,
+			Success:   success,
+			Message:   message,
+			MessageID: messageID,
 		})
+	})
+
+	// Handler for revoking (deleting for everyone) a previously sent message.
+	// Mirrors the /api/send handler's style. Used by watchers to delete their
+	// own AI-generated reply when the question it answered gets deleted.
+	http.HandleFunc("/api/revoke", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow POST requests
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Parse the request body
+		var req RevokeMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		// Validate request
+		if req.Recipient == "" || req.MessageID == "" {
+			http.Error(w, "Recipient and message_id are required", http.StatusBadRequest)
+			return
+		}
+
+		fmt.Println("Received request to revoke message", req.MessageID, "in", req.Recipient)
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if !client.IsConnected() {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(RevokeMessageResponse{Success: false, Message: "Not connected to WhatsApp"})
+			return
+		}
+
+		chatJID, err := types.ParseJID(req.Recipient)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(RevokeMessageResponse{Success: false, Message: fmt.Sprintf("Error parsing JID: %v", err)})
+			return
+		}
+
+		_, err = client.RevokeMessage(context.Background(), chatJID, types.MessageID(req.MessageID))
+		if err != nil {
+			logger.Warnf("Failed to revoke message %s in chat %s: %v", req.MessageID, req.Recipient, err)
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(RevokeMessageResponse{Success: false, Message: fmt.Sprintf("Error revoking message: %v", err)})
+			return
+		}
+
+		logger.Infof("Revoked message %s in chat %s", req.MessageID, req.Recipient)
+		json.NewEncoder(w).Encode(RevokeMessageResponse{Success: true, Message: fmt.Sprintf("Revoked message %s", req.MessageID)})
+	})
+
+	// Handler for editing a previously sent message in place. Mirrors
+	// /api/revoke's style. Used by watchers to update their own AI reply's
+	// text when the question it answered gets edited into something that
+	// changes the answer, instead of posting a second, separate reply.
+	http.HandleFunc("/api/edit", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow POST requests
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Parse the request body
+		var req EditMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		// Validate request
+		if req.Recipient == "" || req.MessageID == "" || req.Message == "" {
+			http.Error(w, "Recipient, message_id, and message are required", http.StatusBadRequest)
+			return
+		}
+
+		fmt.Println("Received request to edit message", req.MessageID, "in", req.Recipient)
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if !client.IsConnected() {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(EditMessageResponse{Success: false, Message: "Not connected to WhatsApp"})
+			return
+		}
+
+		chatJID, err := types.ParseJID(req.Recipient)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(EditMessageResponse{Success: false, Message: fmt.Sprintf("Error parsing JID: %v", err)})
+			return
+		}
+
+		editMsg := client.BuildEdit(chatJID, types.MessageID(req.MessageID), &waE2E.Message{
+			Conversation: proto.String(req.Message),
+		})
+		_, err = client.SendMessage(context.Background(), chatJID, editMsg)
+		if err != nil {
+			logger.Warnf("Failed to edit message %s in chat %s: %v", req.MessageID, req.Recipient, err)
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(EditMessageResponse{Success: false, Message: fmt.Sprintf("Error editing message: %v", err)})
+			return
+		}
+
+		logger.Infof("Edited message %s in chat %s", req.MessageID, req.Recipient)
+		json.NewEncoder(w).Encode(EditMessageResponse{Success: true, Message: fmt.Sprintf("Edited message %s", req.MessageID)})
 	})
 
 	// Handler for downloading media
@@ -1222,7 +1672,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, webhookManager, 8080)
+	startRESTServer(client, messageStore, webhookManager, 8080, logger)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1367,6 +1817,22 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			for _, msg := range messages {
 				if msg == nil || msg.Message == nil {
 					continue
+				}
+
+				// If this history entry is an edit of a previously synced
+				// message, update the existing row in place instead of
+				// inserting a new one for the wrapping protocol message.
+				if msg.Message.Message != nil {
+					if originalMessageID, newContent, isEdit := extractEditInfo(msg.Message.Message); isEdit {
+						editedAt := time.Time{}
+						if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
+							editedAt = time.Unix(int64(ts), 0)
+						}
+						if err := messageStore.UpdateMessageContent(originalMessageID, chatJID, newContent, editedAt); err != nil {
+							logger.Warnf("Failed to update edited message %s from history sync: %v", originalMessageID, err)
+						}
+						continue
+					}
 				}
 
 				// Extract text content
