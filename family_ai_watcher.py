@@ -204,7 +204,7 @@ To make one, write a spec file under {attach_dir} with your Write tool (that dir
 - `{attach_bin}/make-diagram <spec.json> <name>` -- a boxes-and-arrows PNG. Spec keys: title, nodes (["a"] or [{{"id": "a", "label": "..."}}], newlines allowed in a label), edges ([["a", "b"]] or [["a", "b", "edge label"]]), layout (layered, spring or circular), directed.
 - `{attach_bin}/make-pdf <source.md> <name>` -- a PDF from a Markdown file you wrote. Handles headings, paragraphs, bullet and numbered lists, quotes, fenced code, `| a | b |` tables, `---` rules, and `![alt](path)` images taken from the attachment directory or from chat media downloaded above. Cyrillic renders fine.
 - `{attach_bin}/make-drawing <spec.json> <name>` -- a picture drawn shape by shape, when nothing else fits: a cartoon, a sketch of the back yard, a birthday card. Spec keys: size, background, title, shapes (a list). Each shape is {{"type": ...}} plus its own keys -- circle (xy, r), ellipse (xy, w, h, angle), rect (xy, w, h, angle, radius), polygon / path (points, smooth, closed), line (points, cap, dash), arc (xy, w, h, start, end), wedge (xy, r, start, end, inner), text (xy, text, size, color, weight, align). Any shape also takes fill, stroke, width, alpha and z for drawing order. Coordinates are pixels with y down from the top-left, so arc and wedge angles sweep clockwise on screen. `smooth` curves a polygon or path through its points, which is what makes a jaw or a lock of hair look drawn rather than folded. You are drawing blind, so after it renders, Read the PNG and look at it -- fix and re-run if it came out wrong rather than sending something misshapen.
-- `{attach_bin}/make-morph <spec.json> <name>` -- a short MP4 warping one picture into another, for fun rather than information: two family photos, someone then and now. Spec keys: from and to (image paths, from this chat's media or the attachment directory), points (a list of {{"from": [x, y], "to": [x, y]}} matching landmarks), optional crop, frames, size. It does no face detection, so Read both images first and type out 15-30 landmarks yourself -- eye corners, brows, nose bridge/tip/base, mouth corners, jawline, chin, ears, hairline -- in each image's own pixel coordinates, y down from the top, entry i on the left being the same feature as entry i on the right. Fewer or sloppier points give a smeary morph, and a morph of someone who didn't ask to be morphed can land badly, so use this when it's clearly wanted and welcome.
+- `{attach_bin}/make-morph <spec.json> <name>` -- a short MP4 warping one picture into another, for fun rather than information: two family photos, someone then and now. Spec keys: from and to (image paths, from this chat's media or the attachment directory), points (a list of {{"from": [x, y], "to": [x, y]}} matching landmarks), optional crop, frames, size, loops. Attach the result with ATTACH-GIF: rather than ATTACH: -- a morph is a silent few seconds, so WhatsApp should play it as a GIF that starts on its own and repeats, instead of a video someone has to tap. It does no face detection, so Read both images first and type out 15-30 landmarks yourself -- eye corners, brows, nose bridge/tip/base, mouth corners, jawline, chin, ears, hairline -- in each image's own pixel coordinates, y down from the top, entry i on the left being the same feature as entry i on the right. Fewer or sloppier points give a smeary morph, and a morph of someone who didn't ask to be morphed can land badly, so use this when it's clearly wanted and welcome.
 
 If one of them prints an error, read it and fix the spec rather than trying to work around the tooling -- and if the attachment doesn't come together, just send the text answer.
 
@@ -221,9 +221,9 @@ def log(msg):
     return _log(LOG_PATH, msg)
 
 
-def send_reply(text, media_path=None, reply_to_message_id=None):
+def send_reply(text, media_path=None, gif=False, reply_to_message_id=None):
     return _send_reply(
-        CHAT_JID, REPLY_PREFIX, text, media_path=media_path,
+        CHAT_JID, REPLY_PREFIX, text, media_path=media_path, gif=gif,
         reply_to_message_id=reply_to_message_id,
     )
 
@@ -573,7 +573,7 @@ def process_edited_messages(state):
         if answer is CLASSIFY_FAILED:
             log("Classify call failed for edit -- see error above, treating as no-reply this turn")
         elif answer:
-            attach_path, answer = extract_attachment(answer, log)
+            attach_path, attach_gif, answer = extract_attachment(answer, log)
             if prior_reply_id:
                 # We already answered this question once -- update that same
                 # reply in place rather than posting a second, separate one.
@@ -592,7 +592,8 @@ def process_edited_messages(state):
             else:
                 try:
                     result = send_reply(
-                        answer, media_path=attach_path, reply_to_message_id=msg_id
+                        answer, media_path=attach_path, gif=attach_gif,
+                        reply_to_message_id=msg_id,
                     )
                     record_own_reply(state, answer, result.get("message_id"))
                     log(f"Replied to edit: {answer[:200]} -> {result}")
@@ -661,10 +662,11 @@ def main():
                     if answer is CLASSIFY_FAILED:
                         log("Classify call failed -- see error above, treating as no-reply this turn")
                     elif answer:
-                        attach_path, answer = extract_attachment(answer, log)
+                        attach_path, attach_gif, answer = extract_attachment(answer, log)
                         try:
                             result = send_reply(
-                                answer, media_path=attach_path, reply_to_message_id=msg_id
+                                answer, media_path=attach_path, gif=attach_gif,
+                                reply_to_message_id=msg_id,
                             )
                             record_own_reply(state, answer, result.get("message_id"))
                             log(f"Replied{f' with {attach_path}' if attach_path else ''}: {answer[:200]} -> {result}")
