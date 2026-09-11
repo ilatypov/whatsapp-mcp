@@ -129,7 +129,7 @@ MAIL_TOOLS = [
 # Making an attachment (plotting a chart, rendering a PDF, drawing a
 # diagram, morphing one face into another) needs more than reading: the bot
 # has to write a file and run something to turn it into a picture. That is
-# granted as four fixed scripts, not as a shell.
+# granted as five fixed scripts, not as a shell.
 #
 # The distinction matters more than it looks. Allowing an interpreter with a
 # free-form argument -- Bash(.../python *), or plain Bash -- would be
@@ -149,6 +149,7 @@ AUTHORING_TOOLS = [
     f"Bash({ATTACH_BIN}/make-diagram *)",
     f"Bash({ATTACH_BIN}/make-pdf *)",
     f"Bash({ATTACH_BIN}/make-morph *)",
+    f"Bash({ATTACH_BIN}/make-drawing *)",
 ]
 # Hard block on privilege escalation, independent of the allowlist above --
 # same technical guard direct_session_watcher uses, for the same reason:
@@ -202,6 +203,7 @@ To make one, write a spec file under {attach_dir} with your Write tool (that dir
 - `{attach_bin}/make-chart <spec.json> <name>` -- a chart PNG. Spec keys: type (bar, barh, line, scatter or pie), title, xlabel, ylabel, labels (the category names), series (a list of {{"name": ..., "values": [...]}}).
 - `{attach_bin}/make-diagram <spec.json> <name>` -- a boxes-and-arrows PNG. Spec keys: title, nodes (["a"] or [{{"id": "a", "label": "..."}}], newlines allowed in a label), edges ([["a", "b"]] or [["a", "b", "edge label"]]), layout (layered, spring or circular), directed.
 - `{attach_bin}/make-pdf <source.md> <name>` -- a PDF from a Markdown file you wrote. Handles headings, paragraphs, bullet and numbered lists, quotes, fenced code, `| a | b |` tables, `---` rules, and `![alt](path)` images taken from the attachment directory or from chat media downloaded above. Cyrillic renders fine.
+- `{attach_bin}/make-drawing <spec.json> <name>` -- a picture drawn shape by shape, when nothing else fits: a cartoon, a sketch of the back yard, a birthday card. Spec keys: size, background, title, shapes (a list). Each shape is {{"type": ...}} plus its own keys -- circle (xy, r), ellipse (xy, w, h, angle), rect (xy, w, h, angle, radius), polygon / path (points, smooth, closed), line (points, cap, dash), arc (xy, w, h, start, end), wedge (xy, r, start, end, inner), text (xy, text, size, color, weight, align). Any shape also takes fill, stroke, width, alpha and z for drawing order. Coordinates are pixels with y down from the top-left, so arc and wedge angles sweep clockwise on screen. `smooth` curves a polygon or path through its points, which is what makes a jaw or a lock of hair look drawn rather than folded. You are drawing blind, so after it renders, Read the PNG and look at it -- fix and re-run if it came out wrong rather than sending something misshapen.
 - `{attach_bin}/make-morph <spec.json> <name>` -- a short MP4 warping one picture into another, for fun rather than information: two family photos, someone then and now. Spec keys: from and to (image paths, from this chat's media or the attachment directory), points (a list of {{"from": [x, y], "to": [x, y]}} matching landmarks), optional crop, frames, size. It does no face detection, so Read both images first and type out 15-30 landmarks yourself -- eye corners, brows, nose bridge/tip/base, mouth corners, jawline, chin, ears, hairline -- in each image's own pixel coordinates, y down from the top, entry i on the left being the same feature as entry i on the right. Fewer or sloppier points give a smeary morph, and a morph of someone who didn't ask to be morphed can land badly, so use this when it's clearly wanted and welcome.
 
 If one of them prints an error, read it and fix the spec rather than trying to work around the tooling -- and if the attachment doesn't come together, just send the text answer.
