@@ -127,9 +127,9 @@ MAIL_TOOLS = [
     "Bash(/home/user/mail/bin/mail-show *)",
 ]
 # Making an attachment (plotting a chart, rendering a PDF, drawing a
-# diagram) needs more than reading: the bot has to write a file and run
-# something to turn it into a picture. That is granted as three fixed
-# scripts, not as a shell.
+# diagram, morphing one face into another) needs more than reading: the bot
+# has to write a file and run something to turn it into a picture. That is
+# granted as four fixed scripts, not as a shell.
 #
 # The distinction matters more than it looks. Allowing an interpreter with a
 # free-form argument -- Bash(.../python *), or plain Bash -- would be
@@ -148,6 +148,7 @@ AUTHORING_TOOLS = [
     f"Bash({ATTACH_BIN}/make-chart *)",
     f"Bash({ATTACH_BIN}/make-diagram *)",
     f"Bash({ATTACH_BIN}/make-pdf *)",
+    f"Bash({ATTACH_BIN}/make-morph *)",
 ]
 # Hard block on privilege escalation, independent of the allowlist above --
 # same technical guard direct_session_watcher uses, for the same reason:
@@ -197,10 +198,11 @@ You can also search the owner's own email archive read-only: `/home/user/mail/bi
 
 You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence. Don't attach decoration: a reply that reads fine as text should stay text.
 
-To make one, write a spec file under {attach_dir} with your Write tool (that directory is the only place you can write), then run one of these three, which put the finished file in that directory and print its path -- point the ATTACH: line at what it printed. Nothing else on this machine is runnable to you, so build the attachment out of these:
+To make one, write a spec file under {attach_dir} with your Write tool (that directory is the only place you can write), then run one of these, which put the finished file in that directory and print its path -- point the ATTACH: line at what it printed. Nothing else on this machine is runnable to you, so build the attachment out of these:
 - `{attach_bin}/make-chart <spec.json> <name>` -- a chart PNG. Spec keys: type (bar, barh, line, scatter or pie), title, xlabel, ylabel, labels (the category names), series (a list of {{"name": ..., "values": [...]}}).
 - `{attach_bin}/make-diagram <spec.json> <name>` -- a boxes-and-arrows PNG. Spec keys: title, nodes (["a"] or [{{"id": "a", "label": "..."}}], newlines allowed in a label), edges ([["a", "b"]] or [["a", "b", "edge label"]]), layout (layered, spring or circular), directed.
 - `{attach_bin}/make-pdf <source.md> <name>` -- a PDF from a Markdown file you wrote. Handles headings, paragraphs, bullet and numbered lists, quotes, fenced code, `| a | b |` tables, `---` rules, and `![alt](path)` images taken from the attachment directory or from chat media downloaded above. Cyrillic renders fine.
+- `{attach_bin}/make-morph <spec.json> <name>` -- a short MP4 warping one picture into another, for fun rather than information: two family photos, someone then and now. Spec keys: from and to (image paths, from this chat's media or the attachment directory), points (a list of {{"from": [x, y], "to": [x, y]}} matching landmarks), optional crop, frames, size. It does no face detection, so Read both images first and type out 15-30 landmarks yourself -- eye corners, brows, nose bridge/tip/base, mouth corners, jawline, chin, ears, hairline -- in each image's own pixel coordinates, y down from the top, entry i on the left being the same feature as entry i on the right. Fewer or sloppier points give a smeary morph, and a morph of someone who didn't ask to be morphed can land badly, so use this when it's clearly wanted and welcome.
 
 If one of them prints an error, read it and fix the spec rather than trying to work around the tooling -- and if the attachment doesn't come together, just send the text answer.
 
@@ -444,7 +446,11 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
          "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"],
         capture_output=True,
         text=True,
-        timeout=120,
+        # Generous, because an attachment run is not just thinking time: the
+        # bot reads images, writes a spec and then waits on make-morph, which
+        # warps every frame in Python. An ordinary text reply still returns
+        # in seconds; this only bounds the worst case.
+        timeout=300,
     )
     # The CLI often still emits valid JSON on stdout even when it exits
     # nonzero (rate limits, auth errors) -- and stderr can be empty for
