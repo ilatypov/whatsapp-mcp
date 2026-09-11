@@ -11,6 +11,7 @@ attachments/
 __pycache__/
 .claude/
 whatsapp-bridge/whatsapp-client
+ticketmaster-mcp/.venv/
 .env
 
 # The face landmark model attachment_tools fetches once at install time
