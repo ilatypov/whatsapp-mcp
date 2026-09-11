@@ -1,0 +1,19 @@
+[Unit]
+Description=Periodic Claude/WhatsApp auth health check
+
+[Timer]
+# An absolute schedule, not OnUnitActiveSec: the relative form computes its
+# next elapse from the last activation, so a timer that has never run (or was
+# last run by hand) can end up with no next elapse at all -- which is silently
+# no monitoring, the one failure this must not have.
+#
+# Four times a day is well inside the three-day warn-ahead window, so an expiry
+# cannot slip past unannounced. How often mail actually goes out is decided by
+# the rate limit, not by this.
+OnCalendar=*-*-* 00,06,12,18:00:00
+# Spread the load off the hour; also avoids racing the hourly mail-sync.
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

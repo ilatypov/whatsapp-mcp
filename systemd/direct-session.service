@@ -1,0 +1,21 @@
+[Unit]
+Description=WhatsApp direct self-chat Claude session watcher
+After=whatsapp-mcp.service
+Requires=whatsapp-mcp.service
+PartOf=whatsapp-mcp.service
+OnFailure=whatsapp-restart-all.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/whatsapp-mcp
+EnvironmentFile=%h/whatsapp-mcp/.env
+ExecStartPre=%h/whatsapp-mcp/systemd/wait-for-bridge.sh
+# The wrapper fetches the Claude token from the keyring; .env names
+# where it lives but never holds it. See systemd/with-claude-token.
+ExecStart=%h/whatsapp-mcp/systemd/with-claude-token /usr/bin/python3 %h/whatsapp-mcp/direct_session_watcher.py
+Restart=no
+
+[Install]
+WantedBy=default.target

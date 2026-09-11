@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Claude/WhatsApp auth health and signal if it is failing
+After=whatsapp-mcp.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/whatsapp-mcp
+EnvironmentFile=%h/whatsapp-mcp/.env
+ExecStart=/usr/bin/python3 %h/whatsapp-mcp/auth_alert.py --check

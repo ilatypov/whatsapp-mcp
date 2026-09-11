@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart the WhatsApp bridge and its watchers together after any one fails
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStart=%h/whatsapp-mcp/systemd/restart-all.sh

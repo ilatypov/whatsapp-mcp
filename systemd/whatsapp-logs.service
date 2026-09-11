@@ -1,0 +1,12 @@
+[Unit]
+Description=WhatsApp service logs (tmux window)
+After=tmux.service
+Requires=tmux.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/whatsapp-mcp/systemd/whatsapp-logs.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target

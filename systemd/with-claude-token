@@ -1,0 +1,50 @@
+#!/bin/bash
+# Fetch the Claude token from the login keyring, then exec the real command.
+#
+# WHY A WRAPPER AND NOT A LINE IN .env
+#
+# .env is read two ways, and only one of them can run a command. The relaunch
+# scripts source it with `set -a; . ./.env`, where $(...) would expand -- but
+# systemd's EnvironmentFile= is a literal KEY=value parser, and a keyring
+# lookup written there would reach the watcher as the eleven characters
+# "$(keyring)" rather than a token. systemd is the path that actually starts
+# these services, so the fetch has to happen in something systemd executes.
+#
+# The token therefore never touches disk: .env names WHERE it lives
+# (CLAUDE_TOKEN_KEYRING_SERVICE, not a secret), this fetches it at start, and
+# it exists only in the service's environment block -- readable by this user
+# alone via /proc, gone when the process ends. It is never passed as an
+# argument, because argv is world-readable through ps.
+#
+# Usage: with-claude-token /usr/bin/python3 .../direct_session_watcher.py
+set -uo pipefail
+
+SERVICE="${CLAUDE_TOKEN_KEYRING_SERVICE:-}"
+
+if [ -n "$SERVICE" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+  # A failure here is deliberately not fatal. If the keyring is locked or the
+  # entry is gone, the right outcome is a watcher running on whatever
+  # credentials it can find -- which auth_alert.py will then notice and report
+  # -- rather than a service that refuses to start and takes the alerting with
+  # it. Silence on stdout either way; the token must never be logged.
+  token=$(
+    python3 -c "
+import keyring, os, sys
+try:
+    t = keyring.get_password(os.environ['CLAUDE_TOKEN_KEYRING_SERVICE'],
+                             os.environ.get('USER', ''))
+except Exception:
+    sys.exit(1)
+sys.stdout.write(t or '')
+" 2>/dev/null
+  )
+  if [ -n "$token" ]; then
+    export CLAUDE_CODE_OAUTH_TOKEN="$token"
+    echo "with-claude-token: using the long-lived token from keyring $SERVICE" >&2
+  else
+    echo "with-claude-token: no token at keyring $SERVICE; falling back to the /login session" >&2
+  fi
+  unset token
+fi
+
+exec "$@"

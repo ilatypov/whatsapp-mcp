@@ -1,0 +1,17 @@
+[Unit]
+Description=WhatsApp MCP bridge
+After=network.target
+OnFailure=whatsapp-restart-all.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/whatsapp-mcp/whatsapp-bridge
+Environment=HOME=%h
+ExecStartPre=/usr/bin/go build -o whatsapp-client .
+ExecStart=%h/whatsapp-mcp/whatsapp-bridge/whatsapp-client
+Restart=no
+
+[Install]
+WantedBy=default.target
