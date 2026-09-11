@@ -98,8 +98,8 @@ def log(msg):
     return _log(LOG_PATH, msg)
 
 
-def send_reply(text, media_path=None):
-    return _send_reply(CHAT_JID, REPLY_PREFIX, text, media_path=media_path)
+def send_reply(text, media_path=None, gif=False):
+    return _send_reply(CHAT_JID, REPLY_PREFIX, text, media_path=media_path, gif=gif)
 
 
 def load_state():
@@ -309,11 +309,11 @@ def main():
                             log(f"Failed to send progress note: {e}")
 
                     reply = run_claude(prompt, state, allow_sudo, on_progress)
-                    attach_path, reply_text = extract_attachment(reply, log)
+                    attach_path, attach_gif, reply_text = extract_attachment(reply, log)
                     state["pending_sudo_confirmation"] = "reply go to allow this command" in reply_text.lower()
 
                     try:
-                        result = send_reply(reply_text, media_path=attach_path)
+                        result = send_reply(reply_text, media_path=attach_path, gif=attach_gif)
                         log(f"[sudo_allowed={allow_sudo}] Replied: {reply_text[:200]} "
                             f"attach={attach_path} -> {result}")
                     except Exception as e:

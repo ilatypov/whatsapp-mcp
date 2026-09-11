@@ -28,7 +28,16 @@ WHISPER_SCRIPT = os.path.expanduser("~/whatsapp-mcp/whisper_transcribe.py")
 # wording, the parser, and the "only one file per reply" rule stay in sync
 # between them -- a model taught the syntax in one chat will use it in the
 # other.
-ATTACH_RE = re.compile(r"^[ \t]*ATTACH:[ \t]*(.+?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+ATTACH_RE = re.compile(
+    r"^[ \t]*ATTACH(?P<gif>-GIF)?:[ \t]*(?P<path>.+?)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# WhatsApp has no animated-image message type: an actual .gif arrives as a
+# still frame no matter how it is flagged. What the app calls a GIF is a
+# short silent video it autoplays and repeats forever, so ATTACH-GIF: only
+# means anything for a real video container.
+GIF_PLAYBACK_EXTS = (".mp4", ".mov")
 
 ATTACH_INSTRUCTIONS = (
     "To send a file (image/video/document) along with your reply, put a "
@@ -36,7 +45,10 @@ ATTACH_INSTRUCTIONS = (
     "that line is stripped out before sending and the file is attached to "
     "the WhatsApp message instead, with the rest of your reply as its "
     "caption. Only one file per reply, and it must be a local absolute "
-    "path that exists."
+    "path that exists. For a short silent animation, write 'ATTACH-GIF: "
+    "/absolute/path/to/clip.mp4' instead: WhatsApp then plays it as a GIF "
+    "-- starting on its own and looping forever, with no tap to play. That "
+    "needs an .mp4; an actual .gif file arrives as a single still frame."
 )
 
 DESCRIBE_MEDIA_PROMPT = (
@@ -58,10 +70,13 @@ def log(log_path, msg):
     return line
 
 
-def send_reply(chat_jid, prefix, text, media_path=None):
+def send_reply(chat_jid, prefix, text, media_path=None, gif=False):
     body = {"recipient": chat_jid, "message": f"{prefix}{text}"}
     if media_path:
         body["media_path"] = media_path
+    if gif:
+        # Send the video as a GIF: autoplaying, silent, looping forever.
+        body["gif_playback"] = True
     payload = json.dumps(body).encode()
     req = urllib.request.Request(
         API_URL, data=payload, headers={"Content-Type": "application/json"}
@@ -261,19 +276,26 @@ def start_wake_listener(port, log_path):
 
 
 def extract_attachment(text, log=None):
-    """Split an ATTACH: line out of a model's reply, returning
-    (media_path, remaining_text). A path that does not name an existing file
-    is dropped, with a line through `log` if one is given: the model
-    sometimes announces a file it meant to create and did not, and the reply
-    text on its own is a better outcome than the bridge rejecting the send
-    and the whole answer being lost."""
+    """Split an ATTACH: / ATTACH-GIF: line out of a model's reply, returning
+    (media_path, gif_playback, remaining_text). A path that does not name an
+    existing file is dropped, with a line through `log` if one is given: the
+    model sometimes announces a file it meant to create and did not, and the
+    reply text on its own is a better outcome than the bridge rejecting the
+    send and the whole answer being lost."""
     m = ATTACH_RE.search(text)
     if not m:
-        return None, text
-    path = m.group(1).strip()
+        return None, False, text
+    path = m.group("path").strip()
+    gif = bool(m.group("gif"))
     cleaned = ATTACH_RE.sub("", text, count=1).strip()
     if not os.path.isfile(path):
         if log:
             log(f"Ignoring ATTACH: {path} -- no such file")
-        return None, cleaned
-    return path, cleaned
+        return None, False, cleaned
+    if gif and not path.lower().endswith(GIF_PLAYBACK_EXTS):
+        # Same principle as the missing-file case: the file is still worth
+        # sending, just not as a GIF, so drop the flag rather than the file.
+        if log:
+            log(f"ATTACH-GIF: {path} is not a video -- attaching it normally")
+        gif = False
+    return path, gif, cleaned

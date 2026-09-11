@@ -236,10 +236,16 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// Optional: send the video at MediaPath the way WhatsApp sends a GIF --
+	// autoplaying, silent, looping forever, with no tap to start. WhatsApp
+	// has no animated-image message type, so this is a flag on a short
+	// video rather than anything to do with the .gif format; an actual .gif
+	// file arrives as a still image however it is flagged.
+	GifPlayback bool `json:"gif_playback,omitempty"`
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, gifPlayback bool) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -376,8 +382,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaVideo:
 			msg.VideoMessage = &waProto.VideoMessage{
-				Caption:       proto.String(message),
-				Mimetype:      proto.String(mimeType),
+				Caption:  proto.String(message),
+				Mimetype: proto.String(mimeType),
+				// Only ever true when the caller asked: this is what makes
+				// the receiving app label the message GIF, start it without
+				// a tap and repeat it, so an ordinary video must not get it.
+				GifPlayback:   proto.Bool(gifPlayback),
 				URL:           &resp.URL,
 				DirectPath:    &resp.DirectPath,
 				MediaKey:      resp.MediaKey,
@@ -947,7 +957,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.GifPlayback)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
