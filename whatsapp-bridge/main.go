@@ -201,7 +201,27 @@ func extractTextContent(msg *waProto.Message) string {
 		return extendedText.GetText()
 	}
 
-	// For now, we're ignoring non-text messages
+	// A photo/video/document sent with a caption carries the user's words in
+	// the caption field, not in Conversation -- without this, "look at this,
+	// what is it?" attached to a screenshot arrives as an empty message and
+	// anything reading the store sees media with no question attached.
+	return extractMediaCaption(msg)
+}
+
+// Extract the caption attached to a media message, if any.
+func extractMediaCaption(msg *waProto.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		return img.GetCaption()
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		return vid.GetCaption()
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		return doc.GetCaption()
+	}
 	return ""
 }
 
@@ -1341,6 +1361,8 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 						content = conv
 					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
 						content = ext.GetText()
+					} else {
+						content = extractMediaCaption(msg.Message.Message)
 					}
 				}
 
