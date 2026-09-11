@@ -25,9 +25,11 @@ from datetime import datetime, timezone
 
 import auth_alert
 from wa_watcher_common import (
+    ATTACH_INSTRUCTIONS,
     describe_media,
     download_media,
     edit_message,
+    extract_attachment,
     fetch_ai_reply_for_question,
     fetch_deleted_messages,
     fetch_edited_messages,
@@ -47,6 +49,10 @@ STATE_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher_state.json")
 LOG_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher.log")
 CHAT_JID = require_chat_jid("WHATSAPP_FAMILY_CHAT_JID")
 REPLY_PREFIX = "[ai] "
+# Where the bot writes anything it generates to attach (a chart, a rendered
+# PDF). Kept out of the repo and out of the user's own directories so a
+# generated file can never quietly overwrite something that matters.
+ATTACH_DIR = os.path.expanduser("~/whatsapp-mcp/family_ai_attachments")
 POLL_SECONDS = 20
 WAKE_PORT = 8092
 HISTORY_LIMIT = 40
@@ -116,9 +122,21 @@ MAIL_TOOLS = [
     "Bash(/home/user/mail/bin/mail-search *)",
     "Bash(/home/user/mail/bin/mail-show *)",
 ]
+# Making an attachment (plotting a chart, rendering a PDF) needs more than
+# reading: the bot has to write a file and run something to produce it.
+# the owner enabled this deliberately, knowing what it widens -- anyone who can
+# post in the family group can now, in effect, get arbitrary code run on his
+# machine by talking this bot into it. Two things keep that bounded: writes
+# are pointed at ATTACH_DIR by the prompt, and privilege escalation is
+# blocked technically below rather than by asking nicely.
+AUTHORING_TOOLS = ["Write", "Bash"]
+# Hard block on privilege escalation, independent of the allowlist above --
+# same technical guard direct_session_watcher uses, for the same reason:
+# prompt-level restrictions proved unreliable.
+DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 ALLOWED_TOOLS = (
     "Read WebFetch Bash(python3 /home/user/whatsapp-mcp/lookup_messages.py *) "
-    + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS)
+    + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS + AUTHORING_TOOLS)
 )
 
 SUMMARIZE_PROMPT = (
@@ -158,6 +176,8 @@ You also have Ticketmaster event lookup (search_events / event_details). If some
 
 You can also search the owner's own email archive read-only: `/home/user/mail/bin/mail-search WORD WORD` finds messages (add `--all` to search beyond the last 12 months, `--from RE` / `--subject RE` to narrow), and `/home/user/mail/bin/mail-show <cid>` prints one message in full. Use it when someone asks whether some correspondence happened -- did a school, clinic, landlord or office ever write back, what did a confirmation say, when was something sent. Answer only the specific question asked and quote only the part that answers it; this is the owner's private mailbox shared into a family chat, so don't volunteer unrelated mail, and if a match looks personal or sensitive rather than family business, say a reply exists without repeating its contents. You cannot send, reply to, flag or delete any mail -- only read.
 
+You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence -- a chart of numbers being discussed, a rendered PDF, a diagram. You have Write and Bash for that: create the file under {attach_dir} (that directory only -- never write anywhere else on the machine, never modify an existing file, and never run anything that changes the system, installs software, or touches anyone's data), check it actually got written, then point the ATTACH: line at it. Don't attach decoration: a reply that reads fine as text should stay text.
+
 If this message deserves a reply, respond with ONLY that reply: concise (a sentence or two), plain text, no markdown formatting, suitable to send as a WhatsApp message, in a caring and harmonizing voice -- but grounded in being actually useful, not just warm noise.
 
 If a reply wouldn't be genuinely useful to {who}, respond with exactly: SKIP
@@ -171,8 +191,11 @@ def log(msg):
     return _log(LOG_PATH, msg)
 
 
-def send_reply(text, reply_to_message_id=None):
-    return _send_reply(CHAT_JID, REPLY_PREFIX, text, reply_to_message_id=reply_to_message_id)
+def send_reply(text, media_path=None, reply_to_message_id=None):
+    return _send_reply(
+        CHAT_JID, REPLY_PREFIX, text, media_path=media_path,
+        reply_to_message_id=reply_to_message_id,
+    )
 
 
 def load_state():
@@ -386,9 +409,12 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         edit_note=edit_note,
         direct_address_note=direct_address_note,
         prior_reply_note=prior_reply_note,
+        attach_instructions=ATTACH_INSTRUCTIONS,
+        attach_dir=ATTACH_DIR,
     )
     result = subprocess.run(
-        ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS, "--output-format", "json"],
+        ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS,
+         "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -512,9 +538,16 @@ def process_edited_messages(state):
         if answer is CLASSIFY_FAILED:
             log("Classify call failed for edit -- see error above, treating as no-reply this turn")
         elif answer:
+            attach_path, answer = extract_attachment(answer, log)
             if prior_reply_id:
                 # We already answered this question once -- update that same
                 # reply in place rather than posting a second, separate one.
+                if attach_path:
+                    # WhatsApp edits replace text only -- there is no way to
+                    # add media to a message already sent. Keep the amended
+                    # text (the point of the edit) and drop the file rather
+                    # than post a second, near-duplicate reply for it.
+                    log(f"Dropping ATTACH: {attach_path} -- cannot attach a file when amending a sent reply")
                 try:
                     result = edit_message(CHAT_JID, prior_reply_id, f"{REPLY_PREFIX}{answer}")
                     amend_own_reply(state, prior_reply_id, answer)
@@ -523,7 +556,9 @@ def process_edited_messages(state):
                     log(f"Failed to edit prior reply [{prior_reply_id}]: {e}")
             else:
                 try:
-                    result = send_reply(answer, reply_to_message_id=msg_id)
+                    result = send_reply(
+                        answer, media_path=attach_path, reply_to_message_id=msg_id
+                    )
                     record_own_reply(state, answer, result.get("message_id"))
                     log(f"Replied to edit: {answer[:200]} -> {result}")
                 except Exception as e:
@@ -556,6 +591,7 @@ def process_deleted_messages(state):
 
 
 def main():
+    os.makedirs(ATTACH_DIR, exist_ok=True)
     state = load_state()
     state.setdefault("last_edited_ts", state["last_timestamp"])
     state.setdefault("last_deleted_ts", state["last_timestamp"])
@@ -590,10 +626,13 @@ def main():
                     if answer is CLASSIFY_FAILED:
                         log("Classify call failed -- see error above, treating as no-reply this turn")
                     elif answer:
+                        attach_path, answer = extract_attachment(answer, log)
                         try:
-                            result = send_reply(answer, reply_to_message_id=msg_id)
+                            result = send_reply(
+                                answer, media_path=attach_path, reply_to_message_id=msg_id
+                            )
                             record_own_reply(state, answer, result.get("message_id"))
-                            log(f"Replied: {answer[:200]} -> {result}")
+                            log(f"Replied{f' with {attach_path}' if attach_path else ''}: {answer[:200]} -> {result}")
                         except Exception as e:
                             log(f"Failed to send reply: {e}")
                     else:
