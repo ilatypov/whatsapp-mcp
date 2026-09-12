@@ -90,8 +90,9 @@ ATTACH_DIR = os.path.expanduser(ATTACH_DIR_RULE)
 ATTACH_BIN = "/home/user/.venvs/pdf/bin"
 ATTACH_MAKERS = ("make-chart", "make-diagram", "make-pdf", "make-morph", "make-drawing")
 # find-eyes makes nothing -- it reads a picture already inside those same two
-# directories and prints where the faces are, so make-morph's `align` block
-# can be filled in with measurements instead of guesses. Grouped with the
+# directories and prints where the faces are and what shape they are, which
+# is what make-morph's own `auto` measures for itself; running it by hand is
+# for looking at the answer rather than acting on it. Grouped with the
 # makers because it is the same sandbox and the same question ("can this bot
 # produce an attachment"), not a wider one.
 ATTACH_HELPERS = ("find-eyes",)
@@ -141,29 +142,33 @@ AUTHORING_INSTRUCTIONS = (
     f"are drawing blind, so after it renders, Read the PNG and look at it -- "
     f"fix and re-run if it came out wrong rather than sending something "
     f"misshapen.\n"
-    f"- `{ATTACH_BIN}/find-eyes <image>` -- prints JSON saying where the "
-    f"faces in a picture are: a box, a score, and five landmarks per face "
-    f"including right_eye and left_eye (the subject's own left and right). "
-    f"Run it on each picture before a morph. It refuses instead of guessing "
-    f"-- no face, several faces (re-run with `--face N`), or a weak "
-    f"detection all come back as an error, and then you fall back to Reading "
-    f"the picture and typing the positions yourself. `--check <name>` also "
+    f"- `{ATTACH_BIN}/make-morph <spec.json> <name>` -- a short MP4 warping "
+    f"one picture into another: someone then and now. Usually the whole "
+    f'spec is three keys: {{"from": "a.jpg", "to": "b.jpg", "auto": true}} '
+    f"-- the image paths come from chat media or the attachment directory, "
+    f"and `auto` measures both faces itself and fills in where they sit and "
+    f"what shape they are. Do not type landmark coordinates out of a "
+    f"picture unless auto has refused: it places 68 points per face in "
+    f"sixty milliseconds and pairs them correctly, which eyeballing does "
+    f"not. Optional: frames, size, loops. If a picture has several faces "
+    f'auto stops and lists them, so re-run with "auto": {{"face": '
+    f'{{"from": 0, "to": 1}}}}; if it finds none it stops too, and then you '
+    f"fall back to Reading both images and writing align (the two eye "
+    f'positions: {{"from": {{"right_eye": [x, y], "left_eye": [x, y]}}, '
+    f'"to": {{...}}}}) and points (15-30 matching landmarks {{"from": '
+    f'[x, y], "to": [x, y]}} for brows, nose, mouth corners, jawline, chin, '
+    f"hairline, in each image's own pixel coordinates, y down from the top, "
+    f"entry i on the left being the same feature as entry i on the right). "
+    f"Anything you write yourself wins over auto; align alone, with no "
+    f"points, dissolves one face into the other without warping it.\n"
+    f"- `{ATTACH_BIN}/find-eyes <image>` -- the same measuring, printed as "
+    f"JSON instead of used: a box, a score, and five landmarks per face "
+    f"including right_eye and left_eye (the subject's own left and right), "
+    f"plus the full 68-point outline with `--points`. make-morph's auto "
+    f"does this for you, so run it by hand only to look at what is being "
+    f"found. `--face N` picks between several faces and `--check <name>` "
     f"writes a copy with the landmarks drawn on, which you can Read to see "
     f"whether it found the right face.\n"
-    f"- `{ATTACH_BIN}/make-morph <spec.json> <name>` -- a short MP4 warping "
-    f"one picture into another: someone then and now. Spec keys: from and "
-    f"to (image paths, from chat media or the attachment directory), align, "
-    f"points, and optional frames, size, loops. Put the two eye positions "
-    f'find-eyes printed into align ({{"from": {{"right_eye": [x, y], '
-    f'"left_eye": [x, y]}}, "to": {{...}}}}) -- that lines both faces up at '
-    f"the same size, place and tilt, and is the single biggest thing between "
-    f"a morph that works and a smear. Then Read both images and add points: "
-    f'15-30 matching landmarks ({{"from": [x, y], "to": [x, y]}}) for brows, '
-    f"nose, mouth corners, jawline, chin, hairline, in each image's own "
-    f"pixel coordinates, y down from the top, entry i on the left being the "
-    f"same feature as entry i on the right. With align in place you may "
-    f"leave points out, which dissolves one face into the other without "
-    f"warping it.\n"
     f"If one of them prints an error, read it and fix the spec rather than "
     f"trying to work around the tooling."
 )
