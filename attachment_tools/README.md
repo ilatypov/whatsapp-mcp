@@ -19,6 +19,13 @@ The bot writes a spec with its Write tool -- scoped to `attachments/` by the
 `Edit(~/whatsapp-mcp/attachments/**)` rule in the same list -- then runs one
 of these to turn it into a file.
 
+The prompt text that teaches a bot to do that -- what each script makes, what
+its spec holds, and how the finished path gets into a reply -- sits next to
+the list as `AUTHORING_INSTRUCTIONS`, the same pairing as `MAIL_TOOLS` and
+`MAIL_INSTRUCTIONS`. It is mechanics only: when a picture is worth sending,
+and whose face may be in one, depends on who can read the chat, so a granting
+watcher says that part in its own prompt.
+
 A watcher whose chat is trusted does not need any of that: `direct_session_watcher.py`
 runs its turns under `--permission-mode bypassPermissions` (the self-chat is
 the user talking to their own machine), so it has a real shell and can call

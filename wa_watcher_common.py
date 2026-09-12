@@ -101,6 +101,73 @@ AUTHORING_TOOLS = [
     f"Edit({ATTACH_DIR_RULE}/**)",
 ] + [f"Bash({ATTACH_BIN}/{s} *)" for s in ATTACH_MAKERS + ATTACH_HELPERS]
 
+# The mechanics of those scripts, for a prompt to drop in: what each one
+# makes, what its spec holds, and how the finished file gets back into a
+# reply. Written for a bot with no shell, which is the case these scripts
+# exist for -- it says nothing about when a picture is worth sending, or to
+# whom, since that depends entirely on who can read the chat (a morph of
+# someone who never asked for one is the obvious example). A granting
+# watcher's own prompt says that part.
+AUTHORING_INSTRUCTIONS = (
+    f"Write a spec file under {ATTACH_DIR} -- the one directory these tools "
+    f"read a spec from and write a result to -- then run one of them. Each "
+    f"puts the finished file in that same directory and prints its path, so "
+    f"point the ATTACH: line at what it printed.\n"
+    f"- `{ATTACH_BIN}/make-chart <spec.json> <name>` -- a chart PNG. Spec "
+    f"keys: type (bar, barh, line, scatter or pie), title, xlabel, ylabel, "
+    f'labels (the category names), series (a list of {{"name": ..., '
+    f'"values": [...]}}).\n'
+    f"- `{ATTACH_BIN}/make-diagram <spec.json> <name>` -- a boxes-and-arrows "
+    f'PNG. Spec keys: title, nodes (["a"] or [{{"id": "a", "label": "..."}}], '
+    f'newlines allowed in a label), edges ([["a", "b"]] or [["a", "b", "edge '
+    f'label"]]), layout (layered, spring or circular), directed.\n'
+    f"- `{ATTACH_BIN}/make-pdf <source.md> <name>` -- a PDF from a Markdown "
+    f"file you wrote. Handles headings, paragraphs, bullet and numbered "
+    f"lists, quotes, fenced code, `| a | b |` tables, `---` rules, and "
+    f"`![alt](path)` images taken from the attachment directory or from chat "
+    f"media already downloaded. Cyrillic renders fine.\n"
+    f"- `{ATTACH_BIN}/make-drawing <spec.json> <name>` -- a picture drawn "
+    f"shape by shape, when nothing else fits: a cartoon, a sketch of the "
+    f"back yard, a birthday card. Spec keys: size, background, title, shapes "
+    f'(a list). Each shape is {{"type": ...}} plus its own keys -- circle '
+    f"(xy, r), ellipse (xy, w, h, angle), rect (xy, w, h, angle, radius), "
+    f"polygon / path (points, smooth, closed), line (points, cap, dash), arc "
+    f"(xy, w, h, start, end), wedge (xy, r, start, end, inner), text (xy, "
+    f"text, size, color, weight, align). Any shape also takes fill, stroke, "
+    f"width, alpha and z for drawing order. Coordinates are pixels with y "
+    f"down from the top-left, so arc and wedge angles sweep clockwise on "
+    f"screen. `smooth` curves a polygon or path through its points, which is "
+    f"what makes a jaw or a lock of hair look drawn rather than folded. You "
+    f"are drawing blind, so after it renders, Read the PNG and look at it -- "
+    f"fix and re-run if it came out wrong rather than sending something "
+    f"misshapen.\n"
+    f"- `{ATTACH_BIN}/find-eyes <image>` -- prints JSON saying where the "
+    f"faces in a picture are: a box, a score, and five landmarks per face "
+    f"including right_eye and left_eye (the subject's own left and right). "
+    f"Run it on each picture before a morph. It refuses instead of guessing "
+    f"-- no face, several faces (re-run with `--face N`), or a weak "
+    f"detection all come back as an error, and then you fall back to Reading "
+    f"the picture and typing the positions yourself. `--check <name>` also "
+    f"writes a copy with the landmarks drawn on, which you can Read to see "
+    f"whether it found the right face.\n"
+    f"- `{ATTACH_BIN}/make-morph <spec.json> <name>` -- a short MP4 warping "
+    f"one picture into another: someone then and now. Spec keys: from and "
+    f"to (image paths, from chat media or the attachment directory), align, "
+    f"points, and optional frames, size, loops. Put the two eye positions "
+    f'find-eyes printed into align ({{"from": {{"right_eye": [x, y], '
+    f'"left_eye": [x, y]}}, "to": {{...}}}}) -- that lines both faces up at '
+    f"the same size, place and tilt, and is the single biggest thing between "
+    f"a morph that works and a smear. Then Read both images and add points: "
+    f'15-30 matching landmarks ({{"from": [x, y], "to": [x, y]}}) for brows, '
+    f"nose, mouth corners, jawline, chin, hairline, in each image's own "
+    f"pixel coordinates, y down from the top, entry i on the left being the "
+    f"same feature as entry i on the right. With align in place you may "
+    f"leave points out, which dissolves one face into the other without "
+    f"warping it.\n"
+    f"If one of them prints an error, read it and fix the spec rather than "
+    f"trying to work around the tooling."
+)
+
 # Reading the machine owner's mail archive (~/mail), so a chat can be told
 # whether some correspondence actually happened -- did the school write
 # back, what did that confirmation say -- instead of being guessed at. Three
