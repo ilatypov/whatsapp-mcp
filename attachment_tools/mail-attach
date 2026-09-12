@@ -1,0 +1,212 @@
+#!/home/user/.venvs/pdf/bin/python
+"""mail-attach <sha256|cid> [output-name]
+
+Copy an attachment out of the mail archive (~/mail) into the watcher
+attachment directory, so a reply can attach the actual file instead of only
+saying that it exists.
+
+The archive packs every attachment into per-year zstd bundles
+(store/attachments/<YYYY>/blobs.*.zst), addressed by the sha256 of its
+decoded bytes. `mail-show` prints those sha256s but never the bytes, and a
+bundle is not something the Read tool can see into -- so without this script
+a bot can find a photo in the archive and still have no way to send it.
+
+Two ways to name what to copy, auto-detected from the reference:
+
+  mail-attach <sha256>          one attachment, by the sha256 mail-show
+                                printed for it (a prefix of 8+ hex is enough)
+  mail-attach <cid>             every attachment of one message, by the cid
+                                mail-search printed for it
+
+If a prefix happens to match both a blob and a message, say which with
+--sha or --cid. `--list` prints what a message holds without writing
+anything.
+
+The output name is optional and only meaningful for a single attachment;
+by default each file keeps the name it was sent under. As with every script
+here the name is sanitized and placed inside the attachment directory --
+there is no argument that writes anywhere else.
+
+Reading is all this does: it opens the archive's blob bundles and writes
+copies. Nothing here can send, alter or delete mail.
+"""
+
+import argparse
+import mimetypes
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from attachkit import die, output_path, report  # noqa: E402
+
+# Where the mail archive lives. Unlike attachkit's two sandbox roots this one
+# genuinely varies by machine, and it is not reachable by anything the bot
+# can type: an allowlist entry names this script's path, so a caller that
+# cannot spawn a shell cannot set an environment variable for it either.
+MAIL_ROOT = os.path.realpath(os.path.expanduser(os.environ.get("MAIL_ROOT") or "~/mail"))
+if not os.path.isdir(os.path.join(MAIL_ROOT, "lib")):
+    die(f"no mail archive at {MAIL_ROOT} (set MAIL_ROOT if it lives elsewhere)")
+sys.path.insert(0, MAIL_ROOT)
+
+from lib import blobs  # noqa: E402
+from lib.config import STORE  # noqa: E402
+
+# WhatsApp re-encodes photos above this and refuses videos above it; a
+# document goes through untouched up to 100 MB. Worth a word to the caller
+# rather than a refusal -- the file is still useful, it may just arrive as a
+# document instead of an inline picture.
+INLINE_LIMIT = 16 * 1024 * 1024
+
+
+def is_hex_ref(value):
+    return len(value) >= 8 and all(c in "0123456789abcdef" for c in value.lower())
+
+
+def find_blobs(prefix):
+    """Every distinct blob whose sha256 starts with `prefix`.
+
+    Scans each year's blobs.tsv the same way the archive's own dedup check
+    does; a sha256 can legitimately appear in several years (same file sent
+    twice), so results are deduplicated by sha.
+    """
+    root = STORE / "attachments"
+    if not root.is_dir():
+        return []
+    seen = {}
+    for year_dir in sorted(root.iterdir()):
+        tsv = year_dir / "blobs.tsv"
+        if not tsv.is_file():
+            continue
+        with open(tsv, encoding="utf-8") as f:
+            for line in f:
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) >= 7 and fields[0].startswith(prefix):
+                    seen.setdefault(fields[0], {
+                        "sha256": fields[0], "size": int(fields[3]),
+                        "mime": fields[4], "date": fields[5], "name": fields[6],
+                    })
+    return list(seen.values())
+
+
+def find_messages(prefix):
+    """{cid: index row} for every stored message whose cid starts with
+    `prefix`."""
+    from lib import index
+
+    return {r["cid"]: r for r in index.read_headers_tsv() if r["cid"].startswith(prefix)}
+
+
+def message_attachments(cid, row):
+    """The message's attachments, read from its X-Store-Attach headers."""
+    import email
+    import email.policy
+
+    from lib import index, mbox, mimeutil
+
+    year = int(row["date"][:4]) if row["date"][:4].isdigit() else None
+    if year is None:
+        die(f"cid {cid[:16]} has no usable date in the index")
+    origins = index.compact_membership().get(cid, set())
+    accts = sorted({o.split(":", 1)[0] for o in origins if ":" in o}) or ["yahoo", "gmail"]
+
+    for acct in accts:
+        for from_l, msg_bytes in mimeutil.split_records(mbox.load_period_bytes(acct, year)):
+            if cid.encode() not in from_l:
+                continue
+            msg = email.message_from_bytes(msg_bytes, policy=email.policy.default)
+            out = []
+            for header in msg.get_all("X-Store-Attach", []):
+                # "<sha256> <size> <mime> <name>", the name being the only
+                # field that can contain spaces.
+                parts = header.split(None, 3)
+                if len(parts) < 4:
+                    continue
+                out.append({"sha256": parts[0], "size": int(parts[1]),
+                            "mime": parts[2], "name": parts[3]})
+            return out
+    die(f"cid {cid[:16]} is in the index but its record could not be located")
+
+
+def extension_for(item):
+    ext = os.path.splitext(item["name"])[1].lstrip(".")
+    if ext and ext.isalnum() and len(ext) <= 5:
+        return ext.lower()
+    guessed = mimetypes.guess_extension((item["mime"] or "").split(";", 1)[0].strip())
+    return guessed.lstrip(".") if guessed else "bin"
+
+
+def extract(item, name=None):
+    data = blobs.read_attachment(item["sha256"])
+    if data is None:
+        die(f"no attachment stored under sha256 {item['sha256'][:16]}")
+    # The archive knows the one kind of damage it can positively identify: a
+    # blob holding an undecoded MIME sub-part rather than a payload. Writing
+    # that out would hand someone a file that opens in nothing, so stop.
+    status, reason = blobs.wellformed(item["mime"], data)
+    if status == "bad":
+        die(f"{item['name']}: {reason}")
+    if status == "mislabeled":
+        print(f"note: {item['name']}: {reason}", file=sys.stderr)
+    path = output_path(name or item["name"], extension_for(item))
+    with open(path, "wb") as f:
+        f.write(data)
+    if len(data) > INLINE_LIMIT:
+        print(f"note: {os.path.basename(path)} is {len(data) // (1024 * 1024)} MB; "
+              "WhatsApp will send it as a document rather than an inline photo",
+              file=sys.stderr)
+    return path
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True, description=__doc__.splitlines()[0])
+    ap.add_argument("ref", help="sha256 of one attachment, or cid of a message")
+    ap.add_argument("name", nargs="?", help="output name (single attachment only)")
+    ap.add_argument("--sha", action="store_true", help="read ref as an attachment sha256")
+    ap.add_argument("--cid", action="store_true", help="read ref as a message cid")
+    ap.add_argument("--list", action="store_true",
+                    help="print a message's attachments without writing them")
+    args = ap.parse_args()
+
+    ref = args.ref.strip().lower()
+    if not is_hex_ref(ref):
+        die("ref must be at least 8 hex characters of a sha256 or a cid")
+    if args.sha and args.cid:
+        die("--sha and --cid are mutually exclusive")
+
+    # A cid and an attachment sha256 are both hex, so a short enough prefix
+    # could name either. Look the reference up both ways and let what exists
+    # decide, rather than making the caller remember which kind it holds.
+    blobs_found = [] if args.cid else find_blobs(ref)
+    messages = {} if args.sha else find_messages(ref)
+    if blobs_found and messages:
+        die(f"{ref} matches both an attachment and a message; say which with --sha or --cid")
+
+    if messages:
+        if len(messages) > 1:
+            die(f"ambiguous cid prefix {ref!r}, matches {len(messages)} messages")
+        cid, row = next(iter(messages.items()))
+        items = message_attachments(cid, row)
+        if not items:
+            die(f"message {cid[:16]} has no attachments")
+        if args.list:
+            for it in items:
+                print(f"{it['sha256']}  {it['size']}  {it['mime']}  {it['name']}")
+            return
+        if args.name and len(items) > 1:
+            die(f"message {cid[:16]} has {len(items)} attachments; an output name "
+                "only makes sense for one (extract that one by its sha256)")
+        for it in items:
+            report(extract(it, args.name))
+        return
+
+    if args.list:
+        die("--list takes a message cid")
+    if not blobs_found:
+        die(f"nothing in the mail archive matches {ref}")
+    if len(blobs_found) > 1:
+        die(f"ambiguous sha256 prefix {ref!r}, matches {len(blobs_found)} attachments")
+    report(extract(blobs_found[0], args.name))
+
+
+if __name__ == "__main__":
+    main()

@@ -2,7 +2,7 @@
 
 Five scripts a watcher's bot can run so it can *produce* a file to attach to a
 WhatsApp reply -- a chart, a diagram, a PDF, a face morph, a free-hand
-drawing.
+drawing -- and one, `mail-attach`, that *fetches* one out of the mail archive.
 
 They exist so that making a file does not have to mean handing out a shell.
 The allowlist for that is `AUTHORING_TOOLS` in `wa_watcher_common.py`: it
@@ -32,6 +32,7 @@ chat are not the person who owns the machine.
     make-pdf     <source.md> <output-name>    # PDF, DejaVu-set so Cyrillic works
     make-morph   <spec.json> <output-name>    # one face warped into another, MP4
     make-drawing <spec.json> <output-name>    # a picture drawn shape by shape
+    mail-attach  <sha256|cid> [output-name]   # a file out of the mail archive
 
 Each prints the path of the finished file. The spec format for each is in
 that script's docstring.
@@ -42,7 +43,7 @@ The scripts run out of `~/.venvs/pdf`, which is not in the repo:
 
     python3 -m venv ~/.venvs/pdf
     ~/.venvs/pdf/bin/python -m pip install -r attachment_tools/requirements.txt
-    for s in make-chart make-diagram make-pdf make-morph make-drawing; do
+    for s in make-chart make-diagram make-pdf make-morph make-drawing mail-attach; do
         ln -sf "$PWD/attachment_tools/$s" ~/.venvs/pdf/bin/$s
     done
 
@@ -80,3 +81,19 @@ a loop the player can do for free.
 the landmarks in its spec are typed out by whoever writes the spec, since
 nothing here does face detection. It encodes with the ffmpeg binary that
 ships inside the `imageio-ffmpeg` wheel, so no system ffmpeg is required.
+
+`mail-attach` is the odd one out: it makes nothing, it copies. The mail
+archive at `~/mail` (`MAIL_ROOT` if it lives elsewhere) packs attachments
+into per-year zstd bundles addressed by sha256, so `mail-show` can list a
+photo -- name, size, sha -- while the bytes stay somewhere no Read tool can
+reach. Without this script a bot answers "yes, those pictures exist" and
+stops there. Given the sha256 it writes one file into `attachments/`; given
+a message's cid it writes all of that message's attachments. It refuses to
+write a blob the archive's own `wellformed()` check identifies as an
+undecoded MIME part, since that file would open in nothing.
+
+It is deliberately not part of `AUTHORING_TOOLS`: drawing a chart and
+reaching into a personal mail archive are different grants, and a watcher
+that wants the second should have to say so. Granting it widens a bot's
+reach from the chat it is in to any attachment anyone ever mailed you, which
+is worth a sentence in that watcher's prompt about what it may re-send.
