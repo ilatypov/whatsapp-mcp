@@ -46,10 +46,14 @@ ATTACH_INSTRUCTIONS = (
     "that line is stripped out before sending and the file is attached to "
     "the WhatsApp message instead, with the rest of your reply as its "
     "caption. Only one file per reply, and it must be a local absolute "
-    "path that exists. For a short silent animation, write 'ATTACH-GIF: "
-    "/absolute/path/to/clip.mp4' instead: WhatsApp then plays it as a GIF "
-    "-- starting on its own and looping forever, with no tap to play. That "
-    "needs an .mp4; an actual .gif file arrives as a single still frame."
+    "path that exists. A short silent clip -- a morph, an animation, a few "
+    "seconds with no sound -- goes out as 'ATTACH-GIF: "
+    "/absolute/path/to/clip.mp4' instead, and that is the default for one: "
+    "WhatsApp then plays it as a GIF, starting on its own and looping "
+    "forever with no tap to play, which is how a few silent seconds are "
+    "meant to be watched. Keep plain ATTACH: for a video with sound, or one "
+    "long enough that someone would want to pause it. Either way it needs "
+    "an .mp4 -- an actual .gif file arrives as a single still frame."
 )
 
 # Where a bot writes anything it generates to attach (a chart, a rendered
