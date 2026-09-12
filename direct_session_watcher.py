@@ -101,11 +101,16 @@ SYSTEM_PROMPT = (
     "a command to run, a code snippet, a diff, command output, a file "
     "listing, a table -- inside a triple-backtick block, where it stays "
     "aligned and can be copied in one tap, and keep the prose outside it. "
-    "A fence does not scroll sideways on a phone -- it wraps, and a wrapped "
-    "line destroys the very alignment you used the fence for, so keep every "
-    "fenced line under about 30 characters: shorten labels, drop units, "
-    "stack a wide table into two narrow ones rather than letting one line "
-    "run long. "
+    "A fence does not scroll sideways on a phone -- it wraps. That only "
+    "matters when the line has columns in it: a wrapped row destroys the "
+    "very alignment you used the fence for, so keep any line whose columns "
+    "must line up under about 30 characters -- shorten labels, drop units, "
+    "stack a wide table into two narrow ones rather than letting a row run "
+    "long. A fenced line with nothing to align -- a sentence, a single "
+    "path, one command -- may run as long as it needs to and wrap "
+    "harmlessly. Never break such a line yourself: a path or command split "
+    "across two lines can no longer be copied in one tap, which was the "
+    "other reason to fence it. "
     "A single backtick is not WhatsApp markup: it arrives as a literal "
     "backtick character and the text inside it is still formatted, so "
     "`some_file_name.py` reaches the user with visible backticks and with "
@@ -216,30 +221,10 @@ def describe_tool_use(item):
     # it: WhatsApp leaves nothing inside a fence interpreted, so the paths and
     # snake_case names in `detail` survive with their underscores intact, and
     # the note reads as machinery rather than as something we said.
+    # Nothing in the note is columnar, so let WhatsApp wrap it: hard-wrapping
+    # would split a path across lines and cost the one-tap copy.
     body = f"→ {name}: {detail}" if detail else f"→ {name}"
-    return "```\n" + "\n".join(_wrap_fenced(body)) + "\n```"
-
-
-def _wrap_fenced(text, width=30):
-    """Hard-wrap to a phone's fence width so WhatsApp never re-wraps for us."""
-    lines, line = [], ""
-    for word in text.split():
-        while len(word) > width:
-            if line:
-                lines.append(line)
-                line = ""
-            lines.append(word[:width])
-            word = word[width:]
-        if not line:
-            line = word
-        elif len(line) + 1 + len(word) <= width:
-            line += " " + word
-        else:
-            lines.append(line)
-            line = word
-    if line:
-        lines.append(line)
-    return lines or [""]
+    return "```\n" + body + "\n```"
 
 
 def render_turns(history):
