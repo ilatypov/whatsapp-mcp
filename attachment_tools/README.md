@@ -94,6 +94,9 @@ undecoded MIME part, since that file would open in nothing.
 
 It is deliberately not part of `AUTHORING_TOOLS`: drawing a chart and
 reaching into a personal mail archive are different grants, and a watcher
-that wants the second should have to say so. Granting it widens a bot's
-reach from the chat it is in to any attachment anyone ever mailed you, which
-is worth a sentence in that watcher's prompt about what it may re-send.
+that wants the second should have to say so. It sits in `MAIL_TOOLS`
+instead, alongside `mail-search` and `mail-show`, with `MAIL_INSTRUCTIONS`
+next to it for a prompt to drop in. Granting that list widens a bot's reach
+from the chat it is in to any attachment anyone ever mailed you, which is
+worth a sentence in that watcher's own prompt about what it may re-send --
+the shared text stops at the mechanics on purpose.

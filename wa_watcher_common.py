@@ -95,6 +95,52 @@ AUTHORING_TOOLS = [
     f"Edit({ATTACH_DIR_RULE}/**)",
 ] + [f"Bash({ATTACH_BIN}/{maker} *)" for maker in ATTACH_MAKERS]
 
+# Reading the machine owner's mail archive (~/mail), so a chat can be told
+# whether some correspondence actually happened -- did the school write
+# back, what did that confirmation say -- instead of being guessed at. Three
+# fixed commands, all read-only: mail-send, mail-reply, mail-flag, mail-trim
+# and the rest of ~/mail/bin stay out of reach, since a watcher posts its
+# answer with no human review step in between.
+#
+# mail-attach reaches further than the other two. The archive packs
+# attachments into zstd bundles addressed by sha256, so mail-show can name a
+# photo but never produce it; granting the fetch widens a chat's reach from
+# the archive's text to its files, which is to say from "did they write
+# back" to anything anyone ever mailed this machine's owner. That is a
+# decision about a particular chat, not about the tooling, so it belongs in
+# the granting watcher's prompt -- see the caution MAIL_INSTRUCTIONS stops
+# short of giving.
+#
+# Kept out of AUTHORING_TOOLS for the same reason: drawing a picture and
+# reading a private archive are different grants, and a watcher that wants
+# the second should have to say so.
+MAIL_BIN = "/home/user/mail/bin"
+MAIL_TOOLS = [
+    f"Bash({MAIL_BIN}/mail-search *)",
+    f"Bash({MAIL_BIN}/mail-show *)",
+    f"Bash({ATTACH_BIN}/mail-attach *)",
+]
+
+# The mechanics of those three, for a prompt to drop in. Says what each
+# command does and where an extracted file lands; says nothing about whose
+# mailbox it is or what may be repeated out of it, since that depends
+# entirely on who can read the chat.
+MAIL_INSTRUCTIONS = (
+    f"`{MAIL_BIN}/mail-search WORD WORD` finds messages (add `--all` to "
+    f"search beyond the last 12 months, `--from RE` / `--subject RE` to "
+    f"narrow), and `{MAIL_BIN}/mail-show <cid>` prints one message in full, "
+    f"listing its attachments as `<sha256> <size> <mime> <name>`. You "
+    f"cannot send, reply to, flag or delete any mail -- only read. An "
+    f"attachment stays packed inside the archive until you ask for it: "
+    f"`{ATTACH_BIN}/mail-attach <sha256>` writes that one file into "
+    f"{ATTACH_DIR} and prints its path, `{ATTACH_BIN}/mail-attach <cid>` "
+    f"writes all of a message's attachments, and `--list` shows what a "
+    f"message holds without writing anything. An extracted file then sits "
+    f"where the maker scripts are allowed to read, so a picture from years "
+    f"before this chat existed can be attached to a reply or used as one "
+    f"end of a morph."
+)
+
 DESCRIBE_MEDIA_PROMPT = (
     "Look at this {media_type} file: {path}\n\n"
     "Describe it in plain text so the description can stand in for the file "
