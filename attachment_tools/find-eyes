@@ -1,0 +1,200 @@
+#!/home/user/.venvs/pdf/bin/python
+"""find-eyes <image> [--face N] [--min-score S] [--check <output-name>]
+
+Find the faces in a picture and print where their eyes are, so a morph spec
+can line two pictures up instead of guessing.
+
+Everything else in this directory takes a spec and makes a file; this one
+reads a picture and answers a question, because the alternative is a bot
+typing eye coordinates out of a photo it can only squint at. `make-morph`
+takes those numbers in its `align` block and puts both pairs of eyes at the
+same place on the canvas, which fixes scale, rotation and position in one
+step and leaves the hand-placed landmarks to describe shape alone.
+
+It refuses rather than guesses. No face, several faces, or a weak detection
+all exit non-zero with a message saying which, because a wrong eye position
+is worse than none: the morph silently warps around the wrong point and the
+result looks like a smear rather than an error.
+
+Output is JSON on stdout:
+
+  {"image": ..., "width": W, "height": H,
+   "faces": [{"index": 0, "score": 0.99, "box": [x, y, w, h],
+              "right_eye": [x, y], "left_eye": [x, y], "nose": [x, y],
+              "mouth_right": [x, y], "mouth_left": [x, y]}]}
+
+`left_eye` and `right_eye` are the *subject's* left and right, which is how
+the detector names them, so `right_eye` is usually the one nearer the left
+edge of the picture. It only matters that both pictures are described the
+same way, and they are.
+
+Options:
+  --face N            pick one face when the picture has several (0-based,
+                      in the order printed by the refusal)
+  --min-score S       confidence floor, default 0.6
+  --check <name>      also draw the box and the five landmarks onto a copy
+                      of the picture, written into the attachment directory,
+                      so the numbers can be checked by looking rather than
+                      trusted
+"""
+
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from attachkit import die, input_path, output_path  # noqa: E402
+
+# Set before cv2 is imported: the ONNX backend logs a harmless warning about
+# graph targets, and stdout here is JSON somebody has to parse.
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+import cv2  # noqa: E402
+
+# Vendored next to this script (MIT, opencv_zoo) rather than downloaded on
+# demand: a detector that needs the network to work is a detector that fails
+# in the middle of answering someone.
+MODEL = os.path.join(
+    os.path.dirname(os.path.realpath(__file__)),
+    "models", "face_detection_yunet_2023mar.onnx",
+)
+
+# YuNet returns one row per face: box, then five landmarks in this order,
+# then the score.
+LANDMARKS = ("right_eye", "left_eye", "nose", "mouth_right", "mouth_left")
+
+# Detection runs on a bounded copy of the picture -- a 12 MP phone photo is
+# both slow and no more accurate than a 1024px one.
+WORK_SIZE = 1024
+
+
+def detect(path, min_score):
+    img = cv2.imread(path)
+    if img is None:
+        die(f"not an image this can read: {path}")
+    h, w = img.shape[:2]
+
+    scale = min(1.0, WORK_SIZE / max(h, w))
+    small = cv2.resize(img, (int(round(w * scale)), int(round(h * scale)))) if scale < 1.0 else img
+
+    if not os.path.isfile(MODEL):
+        die(f"face detection model missing: {MODEL} (see attachment_tools/README.md)")
+    # score_threshold is set low and filtering is done here, so a weak
+    # detection can be reported as weak rather than vanishing into "no face".
+    det = cv2.FaceDetectorYN.create(MODEL, "", (small.shape[1], small.shape[0]),
+                                    score_threshold=0.3, nms_threshold=0.3, top_k=50)
+    _, faces = det.detect(small)
+    faces = [] if faces is None else list(faces)
+
+    out = []
+    for row in faces:
+        row = [float(v) / scale if i < 14 else float(v) for i, v in enumerate(row)]
+        face = {
+            "score": round(row[14], 3),
+            "box": [round(v) for v in row[0:4]],
+        }
+        for i, name in enumerate(LANDMARKS):
+            face[name] = [round(row[4 + 2 * i]), round(row[5 + 2 * i])]
+        out.append(face)
+
+    # Biggest first: when a picture has a subject and a bystander, the
+    # subject is nearly always the larger face, so --face 0 is usually right.
+    out.sort(key=lambda f: f["box"][2] * f["box"][3], reverse=True)
+    for i, f in enumerate(out):
+        f["index"] = i
+    return img, w, h, [f for f in out if f["score"] >= min_score], out
+
+
+def describe(faces):
+    return "\n".join(
+        f"  --face {f['index']}  score {f['score']}  box {f['box']}  "
+        f"eyes {f['right_eye']} {f['left_eye']}"
+        for f in faces
+    )
+
+
+def draw_check(img, faces, name):
+    out = img.copy()
+    colours = {"right_eye": (0, 220, 255), "left_eye": (0, 220, 255),
+               "nose": (255, 200, 0), "mouth_right": (255, 0, 200),
+               "mouth_left": (255, 0, 200)}
+    r = max(2, int(round(max(out.shape[:2]) / 250)))
+    for f in faces:
+        x, y, w, h = f["box"]
+        cv2.rectangle(out, (x, y), (x + w, y + h), (0, 255, 0), r)
+        cv2.putText(out, f"{f['index']}: {f['score']}", (x, max(y - r * 3, r * 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, r / 2.5, (0, 255, 0), max(1, r // 2))
+        for name_, colour in colours.items():
+            cv2.circle(out, tuple(f[name_]), r, colour, -1)
+        cv2.line(out, tuple(f["right_eye"]), tuple(f["left_eye"]), (0, 220, 255), max(1, r // 2))
+    path = output_path(name, "png")
+    if not cv2.imwrite(path, out):
+        die(f"could not write {path}")
+    return path
+
+
+def main():
+    args = sys.argv[1:]
+    image = None
+    pick = None
+    min_score = 0.6
+    check = None
+    while args:
+        a = args.pop(0)
+        if a == "--face":
+            if not args:
+                die("--face needs a number")
+            try:
+                pick = int(args.pop(0))
+            except ValueError:
+                die("--face needs a number")
+        elif a == "--min-score":
+            if not args:
+                die("--min-score needs a number")
+            try:
+                min_score = float(args.pop(0))
+            except ValueError:
+                die("--min-score needs a number")
+        elif a == "--check":
+            if not args:
+                die("--check needs an output name")
+            check = args.pop(0)
+        elif a.startswith("-"):
+            die(f"unknown option {a}")
+        elif image is None:
+            image = a
+        else:
+            die("usage: find-eyes <image> [--face N] [--min-score S] [--check <name>]")
+    if image is None:
+        die("usage: find-eyes <image> [--face N] [--min-score S] [--check <name>]")
+
+    path = input_path(image, "image")
+    img, w, h, good, every = detect(path, min_score)
+
+    if not good:
+        if every:
+            best = max(every, key=lambda f: f["score"])
+            die(f"no face reached the {min_score} confidence floor in {image}; "
+                f"the strongest was {best['score']} at {best['box']}. Look at "
+                f"the picture and type the landmarks by hand, or lower "
+                f"--min-score if you can see it is really a face.")
+        die(f"no face found in {image}. If there is one, it is too small, too "
+            f"turned or too dark for the detector -- look at the picture and "
+            f"type the landmarks by hand.")
+
+    if pick is not None:
+        match = [f for f in good if f["index"] == pick]
+        if not match:
+            die(f"no face {pick} in {image}; it has {len(good)}:\n{describe(good)}")
+        good = match
+    elif len(good) > 1:
+        die(f"{len(good)} faces in {image} -- say which one:\n{describe(good)}")
+
+    result = {"image": path, "width": w, "height": h, "faces": good}
+    if check:
+        result["check"] = draw_check(img, good, check)
+        print(f"(look at {result['check']})", file=sys.stderr)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

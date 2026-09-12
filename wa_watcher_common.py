@@ -71,7 +71,7 @@ ATTACH_DIR = os.path.expanduser(ATTACH_DIR_RULE)
 # Making an attachment (plotting a chart, rendering a PDF, drawing a diagram,
 # morphing one face into another) needs more than reading: the bot has to
 # write a file and run something to turn it into a picture. This grants that
-# as five fixed scripts, not as a shell.
+# as six fixed scripts, not as a shell.
 #
 # The distinction matters more than it looks, for any watcher whose chat has
 # people in it other than the machine's owner. Allowing an interpreter with a
@@ -89,11 +89,17 @@ ATTACH_DIR = os.path.expanduser(ATTACH_DIR_RULE)
 # describes the scripts in attachment_tools/, which any watcher may use.
 ATTACH_BIN = "/home/user/.venvs/pdf/bin"
 ATTACH_MAKERS = ("make-chart", "make-diagram", "make-pdf", "make-morph", "make-drawing")
+# find-eyes makes nothing -- it reads a picture already inside those same two
+# directories and prints where the faces are, so make-morph's `align` block
+# can be filled in with measurements instead of guesses. Grouped with the
+# makers because it is the same sandbox and the same question ("can this bot
+# produce an attachment"), not a wider one.
+ATTACH_HELPERS = ("find-eyes",)
 AUTHORING_TOOLS = [
     # Edit(...), not Write(...): file permission checks only consult Edit
     # rules, and one Edit rule covers every file-editing tool.
     f"Edit({ATTACH_DIR_RULE}/**)",
-] + [f"Bash({ATTACH_BIN}/{maker} *)" for maker in ATTACH_MAKERS]
+] + [f"Bash({ATTACH_BIN}/{s} *)" for s in ATTACH_MAKERS + ATTACH_HELPERS]
 
 # Reading the machine owner's mail archive (~/mail), so a chat can be told
 # whether some correspondence actually happened -- did the school write

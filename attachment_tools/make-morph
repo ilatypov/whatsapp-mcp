@@ -12,16 +12,31 @@ jaw actually travels; it doesn't just dim out and back in.
 Spec (JSON object):
   from      path of the starting image   (under the attachment dir or chat media)
   to        path of the ending image
-  points    [{"from": [x, y], "to": [x, y]}, ...]
-            matching landmarks, in each image's OWN pixel coordinates,
+  points    [{"from": [x, y], "to": [x, y]}, ...] -- required unless `align`
+            is given, and worth giving even then.
+            Matching landmarks, in each image's OWN pixel coordinates,
             y measured down from the top. At least 3; 15-30 gives a good
             face morph (eye corners, brows, nose bridge/tip/base, mouth
             corners, jawline, chin, ears, hairline). Order does not matter,
             only that entry i on the left is the same feature as entry i on
             the right.
+  align     {"from": {"right_eye": [x, y], "left_eye": [x, y]},
+             "to":   {"right_eye": [x, y], "left_eye": [x, y]}}
+            -- optional but almost always what you want for two faces. Both
+            pairs of eyes are moved to the same spot on the canvas, which
+            settles scale, position and head tilt in one step; the `points`
+            landmarks are then only describing shape, which is the part they
+            are good at. Run `find-eyes <image>` on each picture and paste
+            what it prints. Use it instead of `crop`, not as well as.
+            Tunable inside the same object: "eye_y" (where the eye line
+            sits, 0..1 down the canvas, default 0.38), "span" (distance
+            between the eyes as a fraction of the canvas, default 0.22 --
+            lower zooms out and shows more of the head), and "roll" (level
+            the eye line, default true; false keeps each head's own tilt).
   crop      {"from": [x0, y0, x1, y1], "to": [...]} -- optional, to cut each
             image down to the face before morphing. Landmarks stay in
-            original-image coordinates either way.
+            original-image coordinates either way. `align` does this better
+            for faces; crop is for pictures with no face to go by.
   size      output square size in pixels (default 512, max 1024)
   frames    frames in a one-way pass (default 25, max 60)
   pingpong  play forward then back (default true)
@@ -44,21 +59,98 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from attachkit import die, input_path, load_spec, output_path, report  # noqa: E402
 
+import math  # noqa: E402
+
 import numpy as np  # noqa: E402
-from PIL import Image  # noqa: E402
+from PIL import Image, ImageOps  # noqa: E402
 from matplotlib.tri import Triangulation  # noqa: E402
 
 MAX_SIZE = 1024
 MAX_FRAMES = 60
 
 
-def load_square(spec, side, size):
-    """Read one image, optionally crop it, fit it into a size x size canvas,
-    and return it with the transform needed to move landmarks along with it."""
+def open_image(spec, side):
     path = spec.get(side)
     if not isinstance(path, str) or not path:
         die(f"spec needs a '{side}' image path")
-    img = Image.open(input_path(path, f"'{side}' image")).convert("RGB")
+    img = Image.open(input_path(path, f"'{side}' image"))
+    # Rotate a phone photo the way a viewer would show it, so the
+    # coordinates in the spec mean the same thing here as they do in the
+    # picture anyone looked at -- and as they do to find-eyes, which reads
+    # through OpenCV and gets the orientation applied for free.
+    return ImageOps.exif_transpose(img).convert("RGB")
+
+
+def eye_pair(align, side):
+    block = align.get(side)
+    if not isinstance(block, dict):
+        die(f"align.{side} must be {{\"right_eye\": [x, y], \"left_eye\": [x, y]}}")
+    out = []
+    for key in ("right_eye", "left_eye"):
+        p = block.get(key)
+        if not (isinstance(p, (list, tuple)) and len(p) == 2):
+            die(f"align.{side}.{key} must be [x, y]")
+        try:
+            out.append((float(p[0]), float(p[1])))
+        except (TypeError, ValueError):
+            die(f"align.{side}.{key} has a coordinate that is not a number")
+    if math.dist(out[0], out[1]) < 1.0:
+        die(f"align.{side}: the two eyes are in the same place")
+    return out
+
+
+def load_aligned(spec, side, size, align):
+    """Read one image and put its eyes at a fixed place on the canvas.
+
+    A similarity transform (scale, rotate, translate -- no squashing) is the
+    most that two points can pin down, and it is also exactly what two faces
+    need: the same head size, upright, in the same part of the frame. What it
+    cannot do is turn a head, so a profile and a front-on shot still need the
+    hand-placed landmarks to carry the rest.
+    """
+    img = open_image(spec, side)
+    (rx, ry), (lx, ly) = eye_pair(align, side)
+
+    try:
+        eye_y = float(align.get("eye_y", 0.38))
+        span = float(align.get("span", 0.22))
+    except (TypeError, ValueError):
+        die("align 'eye_y' and 'span' must be numbers")
+    if not 0.05 <= eye_y <= 0.95:
+        die("align 'eye_y' must be between 0.05 and 0.95")
+    if not 0.05 <= span <= 0.9:
+        die("align 'span' must be between 0.05 and 0.9")
+
+    dx, dy = lx - rx, ly - ry
+    theta = math.atan2(dy, dx) if align.get("roll", True) else 0.0
+    scale = span * size / math.hypot(dx, dy)
+    cos, sin = math.cos(theta) * scale, math.sin(theta) * scale
+    # Forward: canvas = A @ (p - eye midpoint) + (centre, eye line).
+    a = np.array([[cos, sin], [-sin, cos]])
+    mid = np.array([(rx + lx) / 2.0, (ry + ly) / 2.0])
+    t = np.array([size / 2.0, eye_y * size]) - a @ mid
+
+    # PIL wants the other direction: where in the source does this output
+    # pixel come from.
+    inv = np.linalg.inv(a)
+    off = -inv @ t
+    canvas = img.transform(
+        (size, size), Image.AFFINE,
+        (inv[0, 0], inv[0, 1], off[0], inv[1, 0], inv[1, 1], off[1]),
+        resample=Image.BICUBIC, fillcolor=_edge_colour(img),
+    )
+
+    def place(x, y):
+        p = a @ np.array([float(x), float(y)]) + t
+        return (float(p[0]), float(p[1]))
+
+    return np.asarray(canvas, dtype=float), place
+
+
+def load_square(spec, side, size):
+    """Read one image, optionally crop it, fit it into a size x size canvas,
+    and return it with the transform needed to move landmarks along with it."""
+    img = open_image(spec, side)
 
     ox, oy = 0.0, 0.0
     crop = (spec.get("crop") or {}).get(side)
@@ -94,10 +186,17 @@ def _edge_colour(img):
     return tuple(int(v) for v in edge.mean(axis=0))
 
 
-def landmarks(spec, place_from, place_to, size):
+def landmarks(spec, place_from, place_to, size, aligned=False):
     pts = spec.get("points")
-    if not isinstance(pts, list) or len(pts) < 3:
-        die("spec needs a 'points' list of at least 3 matching landmarks")
+    if pts is None and aligned:
+        # With the eyes pinned, no landmarks at all still gives something
+        # worth watching: one head dissolving into another at the same size
+        # and angle. Nothing travels, so add points as soon as the faces are
+        # differently shaped.
+        pts = []
+    if not isinstance(pts, list) or (len(pts) < 3 and pts):
+        die("spec needs a 'points' list of at least 3 matching landmarks"
+            + (" (or none at all, with 'align' doing the placing)" if aligned else ""))
     a, b = [], []
     for i, p in enumerate(pts):
         if isinstance(p, (list, tuple)) and len(p) == 2:
@@ -210,9 +309,18 @@ def main():
     pingpong = bool(spec.get("pingpong", True))
     path = output_path(sys.argv[2], fmt)
 
-    src_img, place_from = load_square(spec, "from", size)
-    dst_img, place_to = load_square(spec, "to", size)
-    a, b = landmarks(spec, place_from, place_to, size)
+    align = spec.get("align")
+    if align is not None:
+        if not isinstance(align, dict):
+            die("'align' must be an object with 'from' and 'to' eye positions")
+        if spec.get("crop") is not None:
+            die("'align' replaces 'crop' -- give one or the other, not both")
+        src_img, place_from = load_aligned(spec, "from", size, align)
+        dst_img, place_to = load_aligned(spec, "to", size, align)
+    else:
+        src_img, place_from = load_square(spec, "from", size)
+        dst_img, place_to = load_square(spec, "to", size)
+    a, b = landmarks(spec, place_from, place_to, size, aligned=align is not None)
 
     mid = (a + b) / 2.0
     tris = Triangulation(mid[:, 0], mid[:, 1]).triangles
