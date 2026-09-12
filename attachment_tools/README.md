@@ -40,7 +40,7 @@ chat are not the person who owns the machine.
     make-pdf     <source.md> <output-name>    # PDF, DejaVu-set so Cyrillic works
     make-morph   <spec.json> <output-name>    # one face warped into another, MP4
     make-drawing <spec.json> <output-name>    # a picture drawn shape by shape
-    find-eyes    <image> [--check <name>]     # where the faces and eyes are
+    find-eyes    <image> [--points] [--check <name>]   # where the faces are
     mail-attach  <sha256|cid> [output-name]   # a file out of the mail archive
 
 Each maker prints the path of the finished file; `find-eyes` prints JSON. The
@@ -55,6 +55,18 @@ The scripts run out of `~/.venvs/pdf`, which is not in the repo:
     for s in make-chart make-diagram make-pdf make-morph make-drawing find-eyes mail-attach; do
         ln -sf "$PWD/attachment_tools/$s" ~/.venvs/pdf/bin/$s
     done
+
+One model is fetched rather than committed -- the 69 MB shape regressor
+`find-eyes --points` and `make-morph`'s `auto` run on. It comes from the
+OpenCV project's own model host, and once it is on disk nothing here touches
+the network again:
+
+    curl -sSL -o attachment_tools/models/face_landmark_model.dat \
+      https://raw.githubusercontent.com/opencv/opencv_3rdparty/contrib_face_alignment_20170818/face_landmark_model.dat
+
+The scripts name that command in their error message if it is missing, so a
+fresh checkout fails with instructions rather than a traceback. The small
+detector next to it (227 KB) is committed, because the repo can carry that.
 
 The symlinks matter: the allowlist matches on the `~/.venvs/pdf/bin/...` path
 the bot types, while the code stays here under version control. The scripts
@@ -86,30 +98,55 @@ still frame. A reply attaches the clip with an `ATTACH-GIF:` line instead of
 defaults to 1 -- repeating frames into the file was only ever a way to fake
 a loop the player can do for free.
 
-`make-morph` needs the caller to have actually *looked* at both pictures --
-the landmarks in its spec are typed out by whoever writes the spec. It
-encodes with the ffmpeg binary that ships inside the `imageio-ffmpeg` wheel,
-so no system ffmpeg is required.
+`make-morph` used to need the caller to have actually *looked* at both
+pictures: the landmarks in its spec were typed out by whoever wrote it. Now a
+whole morph is three keys --
 
-What it no longer needs guessed at is *placement*. `find-eyes` runs the YuNet
-detector over a picture and prints each face's box and its five landmarks;
-paste the two eye positions into `make-morph`'s `align` block and both faces
-are moved onto the same eye line at the same size and tilt. That is a
-similarity transform, which is exactly what two points can determine and also
-exactly what two portraits need -- after it, the hand-placed `points` only
-have to describe the shape of a face, not where it is or how big it is. With
-`align` in the spec, `points` may be left out entirely, which gives an
-aligned dissolve rather than a warp.
+    {"from": "a.jpg", "to": "b.jpg", "auto": true}
 
-`find-eyes` refuses rather than guesses: no face, several faces, or a
-detection under `--min-score` each exit non-zero saying which, since a wrong
-eye position produces a smeared video instead of an error anyone can see.
-`--check <name>` draws the box and landmarks onto a copy of the picture so
-the numbers can be checked by looking. Its model,
+-- and the hand-typed version is the fallback. It encodes with the ffmpeg
+binary that ships inside the `imageio-ffmpeg` wheel, so no system ffmpeg is
+required.
+
+Two things stopped being guessed at, in that order. *Placement* came first:
+`find-eyes` runs the YuNet detector over a picture and prints each face's box
+and its five landmarks, and those two eye positions in `make-morph`'s `align`
+block move both faces onto the same eye line at the same size and tilt. That
+is a similarity transform, which is exactly what two points can determine and
+also exactly what two portraits need -- after it, the `points` only have to
+describe the shape of a face, not where it is or how big it is.
+
+*Shape* came second, and is what `auto` adds. A second model, the Kazemi
+ensemble-of-trees regressor, fills in the classic 68-point outline -- jaw,
+brows, eye rims, nose, lips -- inside a box YuNet already found.
+`facepoints.py` holds both, `find-eyes --points` prints them, and
+`make-morph`'s `auto` writes them straight into the spec.
+
+That is the expensive part of a morph, not the warping. Twenty-odd matching
+coordinates per picture, typed out of a photo the writer can only squint at,
+then a render, then a look, then a correction: each of those rounds re-reads
+a model's entire context, and a morph that took a hundred steps was spending
+nearly all of them aiming. The regressor does the same job in sixty
+milliseconds. It also gets the pairing right for free -- point *i* is the
+same feature on every face, so the two lists line up by construction, which
+is the part hand-typed landmarks most often got subtly wrong.
+
+`auto` fills in only what the spec does not already say, so either half can
+still be written by hand: give `points` yourself and it measures just the eye
+lines, give `align` and it measures just the shape. `{"face": {"from": N,
+"to": N}}` picks between several faces, `{"parts": [...]}` narrows which
+groups of the 68 are used.
+
+Both refuse rather than guess: no face, several faces, or a detection under
+the confidence floor each exit non-zero saying which, since a wrong landmark
+produces a smeared video instead of an error anyone can see. `find-eyes
+--check <name>` draws the box and the landmarks onto a copy of the picture so
+the numbers can be checked by looking. The detector,
 `models/face_detection_yunet_2023mar.onnx`, is vendored here (227 KB, MIT,
-from [opencv_zoo](https://github.com/opencv/opencv_zoo)) rather than fetched
-on demand -- a detector that needs the network is a detector that fails
-mid-answer.
+from [opencv_zoo](https://github.com/opencv/opencv_zoo)); the regressor is
+the one file fetched at install time, being 69 MB. Neither touches the
+network at run time -- a detector that needs the network is a detector that
+fails mid-answer.
 
 One thing both scripts now agree on: a photo's EXIF orientation. `find-eyes`
 reads through OpenCV, which applies it; `make-morph` applies it too, so

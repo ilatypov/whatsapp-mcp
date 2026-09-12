@@ -9,11 +9,33 @@ pictures are Delaunay-triangulated, and every frame affine-warps each
 triangle toward the in-between shape while dissolving the colour. So the
 jaw actually travels; it doesn't just dim out and back in.
 
+The short version of the spec is three keys:
+
+    {"from": "a.jpg", "to": "b.jpg", "auto": true}
+
+`auto` runs the face detector and the 68-point landmark regressor over both
+pictures and fills in `align` and `points` from what they measure. Everything
+below is what you write when that is not enough -- two faces the detector
+cannot find, a picture with no face in it at all, or a shape you want to
+place by hand.
+
 Spec (JSON object):
   from      path of the starting image   (under the attachment dir or chat media)
   to        path of the ending image
+  auto      true -- measure both pictures instead of being told where the
+            faces are. Fills in whichever of `align` and `points` the spec
+            does not already give, so either can still be overridden by
+            writing it out. As an object it takes: "face" ({"from": N,
+            "to": N}) to choose between several faces in a picture,
+            "min_score" (confidence floor, default 0.6), and "parts" (which
+            of jaw, right_brow, left_brow, nose, right_eye, left_eye, mouth
+            to take points from -- the default is all of them).
+            It refuses rather than guesses: no face, several faces or a weak
+            detection stop with a message, and then you fall back to the
+            keys below. Run `find-eyes <image> --points --check <name>` to
+            see what it is finding.
   points    [{"from": [x, y], "to": [x, y]}, ...] -- required unless `align`
-            is given, and worth giving even then.
+            or `auto` is given, and worth giving even then.
             Matching landmarks, in each image's OWN pixel coordinates,
             y measured down from the top. At least 3; 15-30 gives a good
             face morph (eye corners, brows, nose bridge/tip/base, mouth
@@ -26,8 +48,9 @@ Spec (JSON object):
             pairs of eyes are moved to the same spot on the canvas, which
             settles scale, position and head tilt in one step; the `points`
             landmarks are then only describing shape, which is the part they
-            are good at. Run `find-eyes <image>` on each picture and paste
-            what it prints. Use it instead of `crop`, not as well as.
+            are good at. `auto` fills this in; failing that, run `find-eyes
+            <image>` on each picture and paste what it prints. Use it
+            instead of `crop`, not as well as.
             Tunable inside the same object: "eye_y" (where the eye line
             sits, 0..1 down the canvas, default 0.38), "span" (distance
             between the eyes as a fraction of the canvas, default 0.22 --
@@ -259,6 +282,80 @@ def warp(img, src, dst, tris):
     return out
 
 
+def measure(spec):
+    """Fill in `align` and `points` from what the detectors see.
+
+    This is the whole reason the landmark model is here. Typing twenty-odd
+    matching coordinates out of two photographs is the slow, error-prone,
+    expensive part of a morph -- not the warping, which is arithmetic. The
+    regressor returns the same 68 features in the same order for every face,
+    so the two lists it produces are already paired: entry i on the left is
+    the same feature as entry i on the right, which is the property the
+    triangulation needs and the property hand-typed points most often got
+    wrong.
+
+    Anything the spec states itself is left alone. A picture with no
+    findable face is an error here rather than a fallback, because the
+    alternative -- morphing around whatever the detector's least-bad guess
+    was -- produces a smear that looks like a bad render instead of a
+    refusal anyone can act on.
+    """
+    auto = spec.get("auto")
+    if auto is None or auto is False:
+        return
+    if auto is True:
+        auto = {}
+    if not isinstance(auto, dict):
+        die("'auto' must be true or an object with face/min_score/parts")
+
+    import facepoints  # deferred: only an auto spec pays for loading cv2
+
+    try:
+        min_score = float(auto.get("min_score", 0.6))
+    except (TypeError, ValueError):
+        die("auto 'min_score' must be a number")
+    parts = auto.get("parts")
+    if parts is not None:
+        if not isinstance(parts, list) or not parts:
+            die("auto 'parts' must be a non-empty list of landmark group names")
+        unknown = [p for p in parts if p not in facepoints.GROUPS]
+        if unknown:
+            die(f"auto 'parts' does not know {unknown[0]!r}; pick from "
+                f"{', '.join(facepoints.GROUPS)}")
+    which = auto.get("face") or {}
+    if not isinstance(which, dict):
+        die('auto "face" must be {"from": N, "to": N}')
+
+    want_align = spec.get("align") is None and spec.get("crop") is None
+    want_points = spec.get("points") is None
+    if not (want_align or want_points):
+        return
+
+    eyes, outlines = {}, {}
+    for side in ("from", "to"):
+        path = spec.get(side)
+        if not isinstance(path, str) or not path:
+            die(f"spec needs a '{side}' image path")
+        try:
+            picture = facepoints.Picture(input_path(path, f"'{side}' image"), min_score)
+            face = picture.pick(which.get(side), label=f"'{side}' image {path}")
+            eyes[side] = {k: face[k] for k in ("right_eye", "left_eye")}
+            if want_points:
+                outlines[side] = picture.outline(face, parts)
+        except facepoints.FaceError as e:
+            die(str(e))
+
+    told = []
+    if want_align:
+        spec["align"] = eyes
+        told.append("both eye lines")
+    if want_points:
+        spec["points"] = [{"from": a, "to": b}
+                          for a, b in zip(outlines["from"], outlines["to"])]
+        told.append(f"{len(spec['points'])} landmark pairs")
+    print(f"(measured {' and '.join(told)})", file=sys.stderr)
+
+
 def clamp(spec, key, default, lo, hi):
     try:
         v = int(spec.get(key, default))
@@ -294,6 +391,7 @@ def main():
     if len(sys.argv) != 3:
         die("usage: make-morph <spec.json> <output-name>")
     spec = load_spec(sys.argv[1])
+    measure(spec)
 
     fmt = str(spec.get("format", "mp4")).lower()
     if fmt not in ("mp4", "gif"):
