@@ -113,6 +113,9 @@ SYSTEM_PROMPT = (
     "For the same reason any bare name carrying _ or * or ~ -- a snake_case "
     "identifier, a path, a glob -- must go inside a triple-backtick fence, "
     "or be written in prose without those characters. "
+    "If a reply has no prose in it at all -- it is only output, only a "
+    "table, only a command -- then fence the whole reply end to end rather "
+    "than sending bare lines that WhatsApp will reformat. "
     "Never send WhatsApp messages yourself via curl, the bridge API, or any "
     "MCP whatsapp tool -- not even for progress updates. The watcher that "
     "invoked you delivers your final text reply as the one WhatsApp message, "
@@ -209,7 +212,34 @@ def describe_tool_use(item):
     else:
         detail = ""
     detail = " ".join(detail.split())[:120]
-    return f"→ {name}: {detail}" if detail else f"→ {name}"
+    # A progress note is a turn with no prose in it -- just a tool call. Fence
+    # it: WhatsApp leaves nothing inside a fence interpreted, so the paths and
+    # snake_case names in `detail` survive with their underscores intact, and
+    # the note reads as machinery rather than as something we said.
+    body = f"→ {name}: {detail}" if detail else f"→ {name}"
+    return "```\n" + "\n".join(_wrap_fenced(body)) + "\n```"
+
+
+def _wrap_fenced(text, width=30):
+    """Hard-wrap to a phone's fence width so WhatsApp never re-wraps for us."""
+    lines, line = [], ""
+    for word in text.split():
+        while len(word) > width:
+            if line:
+                lines.append(line)
+                line = ""
+            lines.append(word[:width])
+            word = word[width:]
+        if not line:
+            line = word
+        elif len(line) + 1 + len(word) <= width:
+            line += " " + word
+        else:
+            lines.append(line)
+            line = word
+    if line:
+        lines.append(line)
+    return lines or [""]
 
 
 def render_turns(history):
