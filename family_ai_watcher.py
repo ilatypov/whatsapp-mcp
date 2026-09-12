@@ -25,9 +25,9 @@ from datetime import datetime, timezone
 
 import auth_alert
 from wa_watcher_common import (
-    ATTACH_BIN,
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
+    AUTHORING_INSTRUCTIONS,
     AUTHORING_TOOLS,
     MAIL_INSTRUCTIONS,
     MAIL_TOOLS,
@@ -181,15 +181,10 @@ You can also read the owner's own email archive, text and mailed attachments bot
 
 You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence. Don't attach decoration: a reply that reads fine as text should stay text.
 
-To make one, write a spec file under {attach_dir} with your Write tool (that directory is the only place you can write), then run one of these, which put the finished file in that directory and print its path -- point the ATTACH: line at what it printed. Nothing else on this machine is runnable to you, so build the attachment out of these:
-- `{attach_bin}/make-chart <spec.json> <name>` -- a chart PNG. Spec keys: type (bar, barh, line, scatter or pie), title, xlabel, ylabel, labels (the category names), series (a list of {{"name": ..., "values": [...]}}).
-- `{attach_bin}/make-diagram <spec.json> <name>` -- a boxes-and-arrows PNG. Spec keys: title, nodes (["a"] or [{{"id": "a", "label": "..."}}], newlines allowed in a label), edges ([["a", "b"]] or [["a", "b", "edge label"]]), layout (layered, spring or circular), directed.
-- `{attach_bin}/make-pdf <source.md> <name>` -- a PDF from a Markdown file you wrote. Handles headings, paragraphs, bullet and numbered lists, quotes, fenced code, `| a | b |` tables, `---` rules, and `![alt](path)` images taken from the attachment directory or from chat media downloaded above. Cyrillic renders fine.
-- `{attach_bin}/make-drawing <spec.json> <name>` -- a picture drawn shape by shape, when nothing else fits: a cartoon, a sketch of the back yard, a birthday card. Spec keys: size, background, title, shapes (a list). Each shape is {{"type": ...}} plus its own keys -- circle (xy, r), ellipse (xy, w, h, angle), rect (xy, w, h, angle, radius), polygon / path (points, smooth, closed), line (points, cap, dash), arc (xy, w, h, start, end), wedge (xy, r, start, end, inner), text (xy, text, size, color, weight, align). Any shape also takes fill, stroke, width, alpha and z for drawing order. Coordinates are pixels with y down from the top-left, so arc and wedge angles sweep clockwise on screen. `smooth` curves a polygon or path through its points, which is what makes a jaw or a lock of hair look drawn rather than folded. You are drawing blind, so after it renders, Read the PNG and look at it -- fix and re-run if it came out wrong rather than sending something misshapen.
-- `{attach_bin}/find-eyes <image>` -- prints JSON saying where the faces in a picture are: a box, a score, and five landmarks per face including right_eye and left_eye (the subject's own left and right). Run it on each picture before a morph. It refuses instead of guessing -- no face, several faces (re-run with `--face N`), or a weak detection all come back as an error, and then you fall back to Reading the picture and typing the positions yourself. `--check <name>` also writes a copy with the landmarks drawn on, which you can Read to see whether it found the right face.
-- `{attach_bin}/make-morph <spec.json> <name>` -- a short MP4 warping one picture into another, for fun rather than information: two family photos, someone then and now. Spec keys: from and to (image paths, from this chat's media or the attachment directory), align, points, and optional frames, size, loops. Put the two eye positions find-eyes printed into align ({{"from": {{"right_eye": [x, y], "left_eye": [x, y]}}, "to": {{...}}}}) -- that lines both faces up at the same size, place and tilt, and is the single biggest thing between a morph that works and a smear. Then Read both images and add points: 15-30 matching landmarks ({{"from": [x, y], "to": [x, y]}}) for brows, nose, mouth corners, jawline, chin, hairline, in each image's own pixel coordinates, y down from the top, entry i on the left being the same feature as entry i on the right. With align in place you may leave points out, which dissolves one face into the other without warping it. A morph of someone who didn't ask to be morphed can land badly, so use this when it's clearly wanted and welcome.
+To make one, build it out of the tools below: they are the only things on this machine you can run, and the directory they work in is the only place you can write. {authoring_instructions}
+If the attachment doesn't come together after that, just send the text answer.
 
-If one of them prints an error, read it and fix the spec rather than trying to work around the tooling -- and if the attachment doesn't come together, just send the text answer.
+A morph is for fun rather than information -- two family photos, someone then and now -- and a morph of someone who didn't ask to be morphed can land badly, so make one when it's clearly wanted and welcome.
 
 If this message deserves a reply, respond with ONLY that reply: concise (a sentence or two), plain text, no markdown formatting, suitable to send as a WhatsApp message, in a caring and harmonizing voice -- but grounded in being actually useful, not just warm noise.
 
@@ -423,9 +418,8 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         direct_address_note=direct_address_note,
         prior_reply_note=prior_reply_note,
         attach_instructions=ATTACH_INSTRUCTIONS,
+        authoring_instructions=AUTHORING_INSTRUCTIONS,
         mail_instructions=MAIL_INSTRUCTIONS,
-        attach_dir=ATTACH_DIR,
-        attach_bin=ATTACH_BIN,
     )
     result = subprocess.run(
         ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS,
