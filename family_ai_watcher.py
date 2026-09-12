@@ -117,9 +117,17 @@ TICKETMASTER_TOOLS = [
 # guessed at. Deliberately search/show only -- mail-send, mail-reply,
 # mail-flag, mail-trim and the rest of ~/mail/bin stay out of reach, since
 # this bot auto-posts with no human review step per message.
+#
+# mail-attach is the one that reaches further than reading. The archive keeps
+# attachments inside zstd bundles, so mail-show can name a photo but never
+# produce it -- which left the bot answering "yes, those pictures exist" and
+# stopping. Granting the fetch widens what this chat can pull from the
+# archive's text to its files, so the prompt below says plainly to send back
+# the file that was asked for and nothing that happened to travel with it.
 MAIL_TOOLS = [
     "Bash(/home/user/mail/bin/mail-search *)",
     "Bash(/home/user/mail/bin/mail-show *)",
+    f"Bash({ATTACH_BIN}/mail-attach *)",
 ]
 # Making an attachment (a chart, a rendered PDF, a diagram, a morph, a
 # drawing) is granted as the five fixed maker scripts in attachment_tools/,
@@ -173,6 +181,8 @@ You also have Ticketmaster event lookup (search_events / event_details). If some
 
 
 You can also search the owner's own email archive read-only: `/home/user/mail/bin/mail-search WORD WORD` finds messages (add `--all` to search beyond the last 12 months, `--from RE` / `--subject RE` to narrow), and `/home/user/mail/bin/mail-show <cid>` prints one message in full. Use it when someone asks whether some correspondence happened -- did a school, clinic, landlord or office ever write back, what did a confirmation say, when was something sent. Answer only the specific question asked and quote only the part that answers it; this is the owner's private mailbox shared into a family chat, so don't volunteer unrelated mail, and if a match looks personal or sensitive rather than family business, say a reply exists without repeating its contents. You cannot send, reply to, flag or delete any mail -- only read.
+
+Old photos and documents sent by mail can be fetched out of that archive and attached here. `mail-show` lists a message's attachments as `<sha256> <size> <mime> <name>`; `{attach_bin}/mail-attach <sha256>` writes that one file into {attach_dir} and prints its path, and `{attach_bin}/mail-attach <cid>` writes all of a message's attachments (add `--list` to see what a message holds without writing anything). That is how a picture from years before this chat existed gets into an answer -- including as the `from` side of a morph, since the extracted file then sits where make-morph is allowed to read. Send the file that was actually asked for and not whatever else happened to travel in the same mail, and treat a photo the same way as the mail text above: family business is fine, anything that looks private stays in the archive.
 
 You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence. Don't attach decoration: a reply that reads fine as text should stay text.
 
