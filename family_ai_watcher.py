@@ -31,6 +31,8 @@ from wa_watcher_common import (
     AUTHORING_TOOLS,
     MAIL_INSTRUCTIONS,
     MAIL_TOOLS,
+    TRANSIT_INSTRUCTIONS,
+    TRANSIT_TOOLS,
     describe_media,
     download_media,
     edit_message,
@@ -133,13 +135,29 @@ TICKETMASTER_TOOLS = [
 # explains why an allowlisted interpreter would have been no narrower than
 # plain Bash. It matters most here: this is the chat where the people who
 # can type are not the person who owns the machine.
+# Bus and train times from the local GTFS copy (transit_tools/), granted as
+# the one `transit` script -- read-only, and it can say nothing that is not
+# already in a published timetable. It is the cheapest grant here and the
+# one most often wanted in a family chat: somebody is standing at a stop.
+#
+# HOME is the part the script cannot know. "When is the next bus home" is a
+# question about this family's address, so the address lives here, in the
+# watcher that serves this one chat, rather than in the shared tooling --
+# and only on this branch, next to the family's names, for the same reason
+# they are here. The nearest stop is named too so a routine question costs
+# one lookup instead of three; the bot is told to check rather than trust it
+# if the stop ever stops matching.
+HOME_ADDRESS = "1 Example Street, Anytown, Ontario"
+HOME_STOP = "Main / King (GRT stop 1234, route 7 to Downtown Terminal)"
+
 # Hard block on privilege escalation, independent of the allowlist above --
 # same technical guard direct_session_watcher uses, for the same reason:
 # prompt-level restrictions proved unreliable.
 DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 ALLOWED_TOOLS = (
     "Read WebFetch Bash(python3 /home/user/whatsapp-mcp/lookup_messages.py *) "
-    + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS + AUTHORING_TOOLS)
+    + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS + AUTHORING_TOOLS
+                + TRANSIT_TOOLS)
 )
 
 SUMMARIZE_PROMPT = (
@@ -178,6 +196,8 @@ You also have Ticketmaster event lookup (search_events / event_details). If some
 
 
 You can also read the owner's own email archive, text and mailed attachments both. {mail_instructions} Use it when someone asks whether some correspondence happened -- did a school, clinic, landlord or office ever write back, what did a confirmation say, when was something sent -- or when the picture someone is asking for is in that archive rather than in this chat. Answer only the specific question asked and quote only the part that answers it; this is the owner's private mailbox shared into a family chat, so don't volunteer unrelated mail, and if a match looks personal or sensitive rather than family business, say a reply exists without repeating its contents. Treat an attachment the same way: send back the file that was actually asked for and not whatever else happened to travel in the same mail, and leave anything that looks private in the archive.
+
+You can also look up bus and train times for GO Transit, Grand River Transit and the ION, from a local copy of their timetables. {transit_instructions} Use it whenever someone asks when something leaves or arrives, whether they have missed the last one, or how to get somewhere by transit -- actually run it rather than guessing, since a guessed departure time gets somebody stranded. Home is {home_address}; the nearest stop is {home_stop}, so "when is the next bus home" or "how long until I can leave" starts there -- but confirm it with a stops lookup if a route or stop name doesn't look right rather than insisting on it.
 
 You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence. Don't attach decoration: a reply that reads fine as text should stay text.
 
@@ -425,6 +445,9 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         attach_instructions=ATTACH_INSTRUCTIONS,
         authoring_instructions=AUTHORING_INSTRUCTIONS,
         mail_instructions=MAIL_INSTRUCTIONS,
+        transit_instructions=TRANSIT_INSTRUCTIONS,
+        home_address=HOME_ADDRESS,
+        home_stop=HOME_STOP,
     )
     result = subprocess.run(
         ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS,
