@@ -33,6 +33,7 @@ from wa_watcher_common import (
     MAIL_TOOLS,
     TRANSIT_INSTRUCTIONS,
     TRANSIT_TOOLS,
+    UBER_TOOLS,
     describe_media,
     download_media,
     edit_message,
@@ -46,6 +47,7 @@ from wa_watcher_common import (
     load_state as _load_state,
     log as _log,
     require_chat_jid,
+    ride_instructions,
     revoke_message,
     save_state as _save_state,
     send_reply as _send_reply,
@@ -149,6 +151,17 @@ TICKETMASTER_TOOLS = [
 # stops matching. Both are optional: with neither set the transit tool still
 # answers every question that names its own stops, and only "home" stops
 # resolving, so the prompt simply drops the sentence.
+# A car, for when transit is not the answer: late at night, nothing running,
+# somebody carrying too much. Granted as `ride uber` and nothing else -- the
+# script writes a link that opens Uber with the trip filled in, and a person
+# confirms the fare and the car in the app themselves. Nothing it can run
+# books, pays for or cancels anything, which is what makes it safe to hand to
+# a chat that auto-answers: the worst a stranger's sentence can produce is a
+# URL nobody taps. Uber is this family's service; the owner's own self-chat
+# bot is given Lyft instead.
+#
+# HOME again is the part the script cannot know, and it comes from the same
+# environment variable the transit answer uses.
 # WHO. The names in a family chat are the family, so they come from the
 # environment next to the chat JID and the address rather than from the
 # tracked source -- the same reason those do. OWNER is the person whose
@@ -200,6 +213,13 @@ else:
         'when somebody asks about getting home.'
     )
 
+RIDE_HOME_NOTE = (
+    f' Home is {HOME_ADDRESS}, so "a car home" ends there and "a car from '
+    f'home" starts there; give the address to the script rather than the '
+    f"word home."
+    if HOME_ADDRESS else ""
+)
+
 # Hard block on privilege escalation, independent of the allowlist above --
 # same technical guard direct_session_watcher uses, for the same reason:
 # prompt-level restrictions proved unreliable.
@@ -207,7 +227,7 @@ DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 ALLOWED_TOOLS = (
     "Read WebFetch Bash(python3 /home/user/whatsapp-mcp/lookup_messages.py *) "
     + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS + AUTHORING_TOOLS
-                + TRANSIT_TOOLS)
+                + TRANSIT_TOOLS + UBER_TOOLS)
 )
 
 SUMMARIZE_PROMPT = (
@@ -248,6 +268,8 @@ You also have Ticketmaster event lookup (search_events / event_details). If some
 You can also read {owner}'s own email archive, text and mailed attachments both. {mail_instructions} Use it when someone asks whether some correspondence happened -- did a school, clinic, landlord or office ever write back, what did a confirmation say, when was something sent -- or when the picture someone is asking for is in that archive rather than in this chat. Answer only the specific question asked and quote only the part that answers it; this is {owner}'s private mailbox shared into a family chat, so don't volunteer unrelated mail, and if a match looks personal or sensitive rather than family business, say a reply exists without repeating its contents. Treat an attachment the same way: send back the file that was actually asked for and not whatever else happened to travel in the same mail, and leave anything that looks private in the archive.
 
 You can also look up bus and train times for GO Transit, Grand River Transit and the ION, from a local copy of their timetables. {transit_instructions} Use it whenever someone asks when something leaves or arrives, whether they have missed the last one, or how to get somewhere by transit -- actually run it rather than guessing, since a guessed departure time gets somebody stranded.{home_note}
+
+When transit is not the answer -- it is late and nothing runs, it is far, somebody is carrying too much -- you can hand over an Uber link with the trip already set up. {ride_instructions}{ride_home_note} Offer it when somebody actually wants a car, not as a footnote to every bus question; and when the buses have stopped for the night, this is the honest answer rather than the next morning's first departure.
 
 You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence. Don't attach decoration: a reply that reads fine as text should stay text.
 
@@ -496,6 +518,8 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         authoring_instructions=AUTHORING_INSTRUCTIONS,
         mail_instructions=MAIL_INSTRUCTIONS,
         transit_instructions=TRANSIT_INSTRUCTIONS,
+        ride_instructions=ride_instructions("uber"),
+        ride_home_note=RIDE_HOME_NOTE,
         home_note=HOME_NOTE,
         owner=OWNER,
         people_note=PEOPLE_NOTE,
