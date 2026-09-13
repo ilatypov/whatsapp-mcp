@@ -68,6 +68,11 @@ CLAUDE_TIMEOUT = 900
 # reset less often, while still bounding how large the plain-text history
 # (and the one-off summarization call) can grow.
 SUMMARY_TURNS = 60
+# When summarization itself fails (a rate limit catches the one-off call too,
+# say) the reset is deferred and retried on the next turn rather than dropping
+# the history with no carry-over. This bounds that deferral: once the history
+# reaches this many turns it is reset regardless, summary or not.
+SUMMARY_HARD_LIMIT = 90
 
 SUMMARIZE_PROMPT = (
     "Summarize this conversation so far in a concise brief (under 200 "
@@ -236,7 +241,12 @@ def summarize_session(state):
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
-            log(f"Session summarization failed: {result.stderr.strip()[:300]}")
+            # The CLI reports some failures -- a hit rate limit above all --
+            # on stdout rather than stderr, so falling back to it keeps those
+            # from logging as a bare "failed:" with nothing after it.
+            detail = (result.stderr.strip() or result.stdout.strip()
+                      or f"exit {result.returncode}, no output")
+            log(f"Session summarization failed: {detail[:300]}")
             return None
         return result.stdout.strip() or None
     except Exception as e:
@@ -461,10 +471,20 @@ def main():
                         if summary:
                             state["summary"] = summary
                             log(f"History reset after {state['turn_count']} turns, summary: {summary[:200]}")
+                            state["history"] = []
+                            state["turn_count"] = 0
+                        elif state["turn_count"] >= SUMMARY_HARD_LIMIT:
+                            log(f"History reset after {state['turn_count']} turns "
+                                f"(summarization still failing at hard limit, no carry-over)")
+                            state["history"] = []
+                            state["turn_count"] = 0
                         else:
-                            log(f"History reset after {state['turn_count']} turns (summarization failed, no carry-over)")
-                        state["history"] = []
-                        state["turn_count"] = 0
+                            # Failures here are usually transient (the one-off
+                            # call hit the same rate limit the turn did), so
+                            # keep the history and retry on the next turn
+                            # instead of dropping the context for good.
+                            log(f"Summarization failed at {state['turn_count']} turns; "
+                                f"keeping history, retrying next turn")
 
                 state["last_timestamp"] = ts
                 save_state(state)
