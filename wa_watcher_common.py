@@ -220,41 +220,68 @@ MAIL_INSTRUCTIONS = (
 )
 
 # Getting somebody into a car when transit is not the answer -- late at night,
-# too far to walk, carrying too much. Granted as one fixed script, and the
-# grant names a single service: `ride` writes a universal link that opens Uber
-# or Lyft with pickup and dropoff already filled in, and a person then confirms
-# the fare in the app under their own account.
+# too far to walk, carrying too much. Granted as one fixed script: `ride`
+# writes a universal link that opens Uber or Lyft with pickup and dropoff
+# already filled in, and a person then confirms the fare in the app under
+# their own account.
 #
-# That split is the whole safety story. A watcher posts into a chat with no
+# That handover is the whole safety story. A watcher posts into a chat with no
 # human review step per message, so "the bot ordered a car" has to be
 # impossible by construction rather than discouraged in a prompt -- and it is:
 # nothing in this script can book, pay for or cancel anything, and the most
 # expensive thing it can do is print a URL. `where` only echoes what an
 # address resolved to.
 #
-# Which service a given chat rides on is a fact about its people rather than
-# about the tooling, so each watcher takes one list, not both.
+# Both companies are granted everywhere. The two subcommands differ only in
+# which app the link opens -- same geocoder, same distance, same inability to
+# book or to quote -- so withholding one buys no safety, and a rider who has
+# an account with only one of them is stuck if their chat was given the other.
+# Which one a chat reaches for first is still a fact about its people, and
+# that belongs in the prompt rather than in the grant.
 RIDE_BIN = "/home/user/whatsapp-mcp/ride_tools"
-UBER_TOOLS = [f"Bash({RIDE_BIN}/ride uber *)", f"Bash({RIDE_BIN}/ride where *)"]
-LYFT_TOOLS = [f"Bash({RIDE_BIN}/ride lyft *)", f"Bash({RIDE_BIN}/ride where *)"]
+RIDE_TOOLS = [f"Bash({RIDE_BIN}/ride uber *)", f"Bash({RIDE_BIN}/ride lyft *)",
+              f"Bash({RIDE_BIN}/ride where *)"]
+
+# What each app lets a link preselect, and what it does not.
+RIDE_PRODUCT_NOTES = {
+    "lyft": " Add `-p xl` or `-p lux` for a bigger or nicer Lyft.",
+    "uber": " Uber has no keyless way to preselect UberX against UberXL, so"
+            " it opens on whatever that rider used last.",
+}
 
 
-def ride_instructions(service):
-    """The mechanics of `ride` for one service, for a prompt to drop in.
+def ride_instructions(services):
+    """The mechanics of `ride`, for a prompt to drop in.
+
+    `services` is the chat's order of preference, not its permissions: the
+    first is what to offer when nobody says which company, and the rest are
+    there for whoever asks by name. Pass a bare string for a chat that should
+    only ever hear about one.
 
     Says nothing about who may be sent a car or from where -- that depends on
     the chat, so the granting watcher's own prompt says it, the same way it
     does for "home" in the transit instructions.
     """
-    product = (' Add `-p xl` or `-p lux` for a bigger or nicer car.'
-               if service == "lyft" else
-               ' There is no keyless way to preselect UberX against UberXL, so'
-               ' the app opens on whatever that rider used last.')
+    if isinstance(services, str):
+        services = [services]
+    default, rest = services[0], services[1:]
+    quirks = "".join(RIDE_PRODUCT_NOTES[s] for s in services)
+    if rest:
+        opening = (f"`{RIDE_BIN}/ride <service> \"<from>\" to \"<to>\"`, where "
+                   f"<service> is {' or '.join(services)}, prints")
+        pick = (f" {default.title()} is this chat's usual one: reach for it "
+                f"unless somebody asks for "
+                f"{' or '.join(s.title() for s in rest)} by name.")
+        opens = "the app"
+    else:
+        opening = f"`{RIDE_BIN}/ride {default} \"<from>\" to \"<to>\"` prints"
+        pick = ""
+        opens = default.title()
     return (
-        f"`{RIDE_BIN}/ride {service} \"<from>\" to \"<to>\"` prints the two "
+        f"{opening} the two "
         f"addresses it resolved, the road distance and the driving time, and "
-        f"then a link that opens {service.title()} with that trip already "
-        f"filled in.{product} `{RIDE_BIN}/ride where \"<text>\"` checks an "
+        f"then a link that opens {opens} with that trip already "
+        f"filled in.{pick}{quirks} `{RIDE_BIN}/ride where \"<text>\"` checks an "
         f"address on its own. Always call it by that full path: a relative "
         f"path is refused.\n"
         f"Send the link and the two resolved addresses together, never the "
