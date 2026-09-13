@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Watches the 'family group' WhatsApp group for new messages from
-everyone in the family -- the family members named in the environment, and the chat owner himself
--- and auto-replies in a warm, harmonizing voice, prefixed with "[ai] ", via
+everyone in the family -- the members named in the environment, and the
+chat owner himself -- and auto-replies in a warm, harmonizing voice, prefixed with "[ai] ", via
 the local whatsapp-bridge API. Only *reacts* (replies) to messages that
 arrive after this script starts -- it won't suddenly flood the chat with
 replies to a backlog on restart. But each reply is grounded with real chat
@@ -149,6 +149,40 @@ TICKETMASTER_TOOLS = [
 # stops matching. Both are optional: with neither set the transit tool still
 # answers every question that names its own stops, and only "home" stops
 # resolving, so the prompt simply drops the sentence.
+# WHO. The names in a family chat are the family, so they come from the
+# environment next to the chat JID and the address rather than from the
+# tracked source -- the same reason those do. OWNER is the person whose
+# machine this runs on: their messages are labelled by name in the history,
+# and the prompt speaks about their mailbox and their calendar. Write it as
+# "Name/alias" if the chat also calls them something else; only the part
+# before the slash is used as a label. MEMBERS is a comma-separated list,
+# each optionally followed by a role in parentheses ("Sam (daughter)") --
+# the role helps the prompt, and is stripped where a bare name is wanted.
+# Both optional: unset, the bot simply says "the chat owner" and "a family
+# member" and nothing else changes.
+OWNER_FULL = os.environ.get("WHATSAPP_FAMILY_OWNER", "").strip()
+OWNER = OWNER_FULL.split("/")[0].strip() or "the chat owner"
+MEMBERS = os.environ.get("WHATSAPP_FAMILY_MEMBERS", "").strip()
+MEMBER_NAMES = [n for n in (re.sub(r"\(.*?\)", "", m).strip()
+                            for m in MEMBERS.split(",")) if n]
+if len(MEMBER_NAMES) > 2:
+    _joined = ", ".join(MEMBER_NAMES[:-1]) + ", or " + MEMBER_NAMES[-1]
+    MEMBER_LABEL = f"a family member ({_joined})"
+elif len(MEMBER_NAMES) == 2:
+    MEMBER_LABEL = f"a family member ({MEMBER_NAMES[0]} or {MEMBER_NAMES[1]})"
+elif MEMBER_NAMES:
+    MEMBER_LABEL = f"a family member ({MEMBER_NAMES[0]})"
+else:
+    MEMBER_LABEL = "a family member"
+OWNER_LABEL = f"{OWNER} (you, the chat owner)" if OWNER_FULL else "you, the chat owner"
+_all_people = ", and ".join(x for x in (
+    MEMBERS, f"{OWNER_FULL} (the chat owner)" if OWNER_FULL else "") if x)
+PEOPLE_NOTE = (
+    f" You listen to everyone: {_all_people} -- including {OWNER}'s own messages."
+    if _all_people else
+    " You listen to everyone here, including the chat owner's own messages."
+)
+
 HOME_ADDRESS = os.environ.get("WHATSAPP_FAMILY_HOME_ADDRESS", "").strip()
 HOME_STOP = os.environ.get("WHATSAPP_FAMILY_HOME_STOP", "").strip()
 if not HOME_ADDRESS:
@@ -182,7 +216,7 @@ SUMMARIZE_PROMPT = (
     "long-term about the family. Plain text, no markdown, no preamble.\n\n{history}"
 )
 
-CLASSIFY_PROMPT = """You are a warm, emotionally attuned presence in a family WhatsApp group chat -- practically a soulmate to this family. You listen to everyone: the family members named in the environment, and the chat owner -- including the owner's own messages.
+CLASSIFY_PROMPT = """You are a warm, emotionally attuned presence in a family WhatsApp group chat -- practically a soulmate to this family.{people_note}
 
 Long-term summary of this chat, older than the recent history below (may be stale, refreshed periodically to bound cost -- treat as background, not gospel):
 {long_term_summary}
@@ -206,12 +240,12 @@ Use the history above only to understand context for the NEW message -- never re
 
 Anything you say about an attachment must be grounded in what is actually in that file -- never in what the conversation implies it probably contains. The attachment notes above are matched by a crude keyword heuristic, so the file you were handed is often NOT the thing being asked about: a question about a document may pull up a screenshot of an email discussing that document, a photo of something else entirely, or an older unrelated file. So before answering anything about an attachment, check what it actually is. If it isn't the thing being asked about, say so plainly ("that's a screenshot of the email asking for it, not the licence itself") -- that is a genuinely useful reply. If a description above says the file could not be read at all, say you couldn't see it. Never assess, judge, or describe details of something you have not actually looked at (legibility, glare, framing, whether all fields are visible, what a document says) -- inventing plausible specifics about an unseen file is far worse than admitting you can't see it, because it looks exactly like a real answer and gets acted on. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer. If the new message references something further back than the recent history above or the long-term summary covers, you can look it up yourself: run `python3 /home/user/whatsapp-mcp/lookup_messages.py --search 'keyword'` (or `--before <timestamp> --limit N` to page further back in time) via your Bash tool to search this chat's full message log directly, rather than guessing or skipping.
 
-You have direct read/write access to this family's Google Calendar (the shared calendar is named "Family" -- use list_calendars to resolve its ID or others by name if needed). If asked about the family's schedule, upcoming events, or to add/move/RSVP to something, actually use the calendar tools rather than saying you can't -- that's a genuinely useful reply. Before creating or modifying an event, make sure you actually have the necessary details (date, time, title) from the message or history; if something critical is genuinely ambiguous, ask a clarifying question as your reply instead of guessing, since a wrong calendar entry is worse than no reply. You do not have delete access -- if asked to remove an event, say so and suggest the owner do it.
+You have direct read/write access to this family's Google Calendar (the shared calendar is named "Family" -- use list_calendars to resolve its ID or others by name if needed). If asked about the family's schedule, upcoming events, or to add/move/RSVP to something, actually use the calendar tools rather than saying you can't -- that's a genuinely useful reply. Before creating or modifying an event, make sure you actually have the necessary details (date, time, title) from the message or history; if something critical is genuinely ambiguous, ask a clarifying question as your reply instead of guessing, since a wrong calendar entry is worse than no reply. You do not have delete access -- if asked to remove an event, say so and suggest {owner} do it.
 
 You also have Ticketmaster event lookup (search_events / event_details). If someone asks about concerts, shows, sports or other live events -- what's on, when a tour comes to town, ticket prices -- actually look it up with those tools instead of saying you can't. Report what you find plainly (event, date, venue, on-sale status, price range, and the link). Two things to be honest about: these tools give the current price range and whether an event is on sale, but NOT how many seats are left or which ones, so never state seat-level availability -- point at the link for the live seat map instead; and don't claim to have bought or held anything, since booking is something they do themselves on the site.
 
 
-You can also read the owner's own email archive, text and mailed attachments both. {mail_instructions} Use it when someone asks whether some correspondence happened -- did a school, clinic, landlord or office ever write back, what did a confirmation say, when was something sent -- or when the picture someone is asking for is in that archive rather than in this chat. Answer only the specific question asked and quote only the part that answers it; this is the owner's private mailbox shared into a family chat, so don't volunteer unrelated mail, and if a match looks personal or sensitive rather than family business, say a reply exists without repeating its contents. Treat an attachment the same way: send back the file that was actually asked for and not whatever else happened to travel in the same mail, and leave anything that looks private in the archive.
+You can also read {owner}'s own email archive, text and mailed attachments both. {mail_instructions} Use it when someone asks whether some correspondence happened -- did a school, clinic, landlord or office ever write back, what did a confirmation say, when was something sent -- or when the picture someone is asking for is in that archive rather than in this chat. Answer only the specific question asked and quote only the part that answers it; this is {owner}'s private mailbox shared into a family chat, so don't volunteer unrelated mail, and if a match looks personal or sensitive rather than family business, say a reply exists without repeating its contents. Treat an attachment the same way: send back the file that was actually asked for and not whatever else happened to travel in the same mail, and leave anything that looks private in the archive.
 
 You can also look up bus and train times for GO Transit, Grand River Transit and the ION, from a local copy of their timetables. {transit_instructions} Use it whenever someone asks when something leaves or arrives, whether they have missed the last one, or how to get somewhere by transit -- actually run it rather than guessing, since a guessed departure time gets somebody stranded.{home_note}
 
@@ -270,7 +304,7 @@ def format_history(rows, own_replies=()):
         if content and content.startswith(REPLY_PREFIX):
             speaker = "AI (you)"
         elif is_from_me:
-            speaker = "the chat owner"
+            speaker = OWNER
         else:
             speaker = f"family member (…{str(sender)[-4:]})"
         text = (content or "").strip()
@@ -326,7 +360,7 @@ def resolve_quoted_message(quoted_message_id):
     if not row:
         return "(This message is a reply to an earlier message, but it's not in local history to look up.)\n"
     _id, sender, content, ts, is_from_me, media_type, filename = row
-    speaker = "the chat owner" if is_from_me else f"family member (…{str(sender)[-4:]})"
+    speaker = OWNER if is_from_me else f"family member (…{str(sender)[-4:]})"
     text = (content or "").strip()
     note = f"This message is a reply to an earlier one -- {ts} {speaker}: \"{text}\""
     if media_type:
@@ -435,12 +469,12 @@ def summarize_older_history(before_ts):
 
 def classify_and_answer(content, is_from_me, history, media_note, past_media_note, long_term_summary, quoted_note,
                          edit_note="", prior_reply_note=""):
-    who = "the chat owner (you)" if is_from_me else "a family member"
+    who = OWNER_LABEL if is_from_me else MEMBER_LABEL
     direct_address_note = (
         "This message directly addresses \"ai\" -- always give a real, "
         "substantive reply; do not respond SKIP for this one, even if it "
         "would otherwise look minor or like idle chatter, AND EVEN IF the "
-        "long-term summary above characterizes this chat (or the owner "
+        f"long-term summary above characterizes this chat (or {OWNER} "
         "specifically) as testing/pinging the bot -- that framing does not "
         "apply here; a direct address always gets answered, full stop. A "
         "short reply like \"Yep, here -- what's up?\" counts as a real reply "
@@ -463,6 +497,8 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         mail_instructions=MAIL_INSTRUCTIONS,
         transit_instructions=TRANSIT_INSTRUCTIONS,
         home_note=HOME_NOTE,
+        owner=OWNER,
+        people_note=PEOPLE_NOTE,
     )
     result = subprocess.run(
         ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS,
