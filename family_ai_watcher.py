@@ -33,7 +33,7 @@ from wa_watcher_common import (
     MAIL_TOOLS,
     TRANSIT_INSTRUCTIONS,
     TRANSIT_TOOLS,
-    UBER_TOOLS,
+    RIDE_TOOLS,
     describe_media,
     download_media,
     edit_message,
@@ -155,13 +155,13 @@ TICKETMASTER_TOOLS = [
 # answers every question that names its own stops, and only "home" stops
 # resolving, so the prompt simply drops the sentence.
 # A car, for when transit is not the answer: late at night, nothing running,
-# somebody carrying too much. Granted as `ride uber` and nothing else -- the
-# script writes a link that opens Uber with the trip filled in, and a person
+# somebody carrying too much. Granted as `ride` and nothing else -- the script
+# writes a link that opens Uber or Lyft with the trip filled in, and a person
 # confirms the fare and the car in the app themselves. Nothing it can run
 # books, pays for or cancels anything, which is what makes it safe to hand to
 # a chat that auto-answers: the worst a stranger's sentence can produce is a
-# URL nobody taps. Uber is this family's service; the owner's own self-chat
-# bot is given Lyft instead.
+# URL nobody taps. Both companies are granted; Uber is the one this family
+# rides on, so the prompt reaches for it unless somebody names Lyft.
 #
 # HOME again is the part the script cannot know, and it comes from the same
 # environment variable the transit answer uses.
@@ -215,7 +215,7 @@ DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 ALLOWED_TOOLS = (
     "Read WebFetch Bash(python3 /home/user/whatsapp-mcp/lookup_messages.py *) "
     + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS + AUTHORING_TOOLS
-                + TRANSIT_TOOLS + UBER_TOOLS)
+                + TRANSIT_TOOLS + RIDE_TOOLS)
 )
 
 SUMMARIZE_PROMPT = (
@@ -257,7 +257,7 @@ You can also read {owner}'s own email archive, text and mailed attachments both.
 
 You can also look up bus and train times for GO Transit, Grand River Transit and the ION, from a local copy of their timetables. {transit_instructions} Use it whenever someone asks when something leaves or arrives, whether they have missed the last one, or how to get somewhere by transit -- actually run it rather than guessing, since a guessed departure time gets somebody stranded.{home_note}
 
-When transit is not the answer -- it is late and nothing runs, it is far, somebody is carrying too much -- you can hand over an Uber link with the trip already set up. {ride_instructions}{ride_home_note} Offer it when somebody actually wants a car, not as a footnote to every bus question; and when the buses have stopped for the night, this is the honest answer rather than the next morning's first departure.
+When transit is not the answer -- it is late and nothing runs, it is far, somebody is carrying too much -- you can hand over a ride link with the trip already set up. {ride_instructions}{ride_home_note} Offer it when somebody actually wants a car, not as a footnote to every bus question; and when the buses have stopped for the night, this is the honest answer rather than the next morning's first departure.
 
 You can also attach a file to your reply. {attach_instructions} Attach only when the file itself is part of the answer: a photo or document already in this chat that someone is asking to see again (use the local paths given above), or something you make yourself because a picture answers better than a sentence. Don't attach decoration: a reply that reads fine as text should stay text.
 
@@ -506,7 +506,7 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         authoring_instructions=AUTHORING_INSTRUCTIONS,
         mail_instructions=MAIL_INSTRUCTIONS,
         transit_instructions=TRANSIT_INSTRUCTIONS,
-        ride_instructions=ride_instructions("uber"),
+        ride_instructions=ride_instructions(["uber", "lyft"]),
         ride_home_note=RIDE_HOME_NOTE,
         home_note=HOME_NOTE,
         owner=OWNER,
