@@ -273,6 +273,98 @@ def ride_instructions(service):
     )
 
 
+# Answering "when is the next bus" from the local GTFS copy in
+# transit_tools/, rather than from a browser or a guess. One fixed script,
+# and the narrowest grant in this module: `transit` reads a sqlite cache
+# built from three public timetable feeds and prints departure times. It
+# takes no free-form argument that reaches a shell, it writes nothing
+# outside its own cache under ~/.cache/transit, and everything it can say
+# is already public -- so unlike the mail archive, handing it to a chat
+# other people can type in gives away nothing about the machine's owner.
+#
+# What is private is *where* somebody is asking from. The script knows
+# nothing about that, and neither does this file: home comes from the
+# environment, below.
+TRANSIT_BIN = "/home/user/whatsapp-mcp/transit_tools"
+TRANSIT_TOOLS = [f"Bash({TRANSIT_BIN}/transit *)"]
+
+# The mechanics of that one script, for a prompt to drop in. The absolute
+# path matters: a permission rule matches the command as typed, so a
+# relative `transit_tools/transit` is refused even though it runs the same
+# file.
+TRANSIT_INSTRUCTIONS = (
+    f"`{TRANSIT_BIN}/transit next <stop>` prints the next departures from "
+    f"a stop, with live delays where the agency publishes them; "
+    f"`{TRANSIT_BIN}/transit trip <a> to <b>` finds through services "
+    f"between two stops; `{TRANSIT_BIN}/transit stops <text>` finds a "
+    f"stop id by name and `{TRANSIT_BIN}/transit alerts` lists current "
+    f"service alerts. A stop can be a name fragment, a stop id or a stop "
+    f"code. Useful flags: `--feed go|grt|ion` to pin one agency, "
+    f"`-r/--route` one route, `-n` how many, and `--at \"YYYY-MM-DD "
+    f"HH:MM\"` to ask about another moment (read in the agency\'s own "
+    f"timezone) -- without it, now. Always call it by that full path: a "
+    f"relative path is refused. It answers from a local copy of the "
+    f"published timetables, so times are the scheduled ones unless a "
+    f"realtime delay is shown next to them; say which you are quoting "
+    f"when it matters, and if the answer is that nothing runs (late "
+    f"evening, a Sunday), say that plainly rather than offering the next "
+    f"morning as though it were soon."
+)
+
+# Where "home" is -- the one fact the transit and ride scripts cannot know,
+# and the one piece of this that is nobody's business but the owner's. An
+# address names where real people sleep, so it lives in the environment next
+# to the chat JIDs rather than in the tracked source, and the examples here
+# are made up.
+#
+# Both watchers answer from the same house, so WHATSAPP_HOME_ADDRESS and
+# WHATSAPP_HOME_STOP are the canonical pair; a watcher whose chat lives
+# somewhere else passes a prefix and sets its own (WHATSAPP_FAMILY_HOME_*),
+# which wins where it is set. All of it is optional: unset, both tools still
+# answer every question that names its own places, and only "home" stops
+# resolving -- so the notes below come back empty and the prompt simply
+# drops the sentence.
+def home_env(prefix=""):
+    """(address, stop): this watcher's own pair if set, else the plain one."""
+    def first(name):
+        return (os.environ.get(f"WHATSAPP_{prefix}{name}", "").strip()
+                or os.environ.get(f"WHATSAPP_{name}", "").strip())
+
+    return first("HOME_ADDRESS"), first("HOME_STOP")
+
+
+def transit_home_note(address, stop):
+    """The sentence that lets a transit prompt answer "the next bus home".
+
+    Naming the nearest stop alongside the address is what makes the routine
+    question cost one lookup instead of three; the prompt is told to check it
+    rather than trust it, since an agency can rename or move a stop.
+    """
+    if not address:
+        return ""
+    if stop:
+        return (
+            f' Home is {address}; the nearest stop is {stop}, so "when '
+            'is the next bus home" or "how long until I can leave" starts there '
+            "-- but confirm it with a stops lookup if a route or stop name "
+            "doesn't look right rather than insisting on it."
+        )
+    return (
+        f' Home is {address}; find the nearest stop with a stops lookup '
+        'when somebody asks about getting home.'
+    )
+
+
+def ride_home_note(address):
+    """The same fact for a ride prompt, where only the address is useful."""
+    if not address:
+        return ""
+    return (
+        f' Home is {address}, so "a car home" ends there and "a car from '
+        f'home" starts there; give the address to the script rather than the '
+        f"word home."
+    )
+
 
 DESCRIBE_MEDIA_PROMPT = (
     "Look at this {media_type} file: {path}\n\n"

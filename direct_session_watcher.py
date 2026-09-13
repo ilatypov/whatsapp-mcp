@@ -37,7 +37,11 @@ import time
 import auth_alert
 from wa_watcher_common import (
     ATTACH_INSTRUCTIONS,
+    TRANSIT_INSTRUCTIONS,
+    home_env,
+    ride_home_note,
     ride_instructions,
+    transit_home_note,
     describe_media,
     download_media,
     extract_attachment,
@@ -91,6 +95,12 @@ AFFIRMATIVE_RE = re.compile(
 # Bash allowlist -- prompt-only restrictions proved unreliable earlier.
 SUDO_DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 
+# Where "home" is, for the transit and ride answers in the prompt below.
+# This chat is the owner's own, so it takes the plain environment pair rather
+# than a watcher-specific one; unset, both tools still answer anything that
+# names its own stops and addresses.
+HOME_ADDRESS, HOME_STOP = home_env()
+
 SYSTEM_PROMPT = (
     "You are answering messages sent from the user's own WhatsApp self-chat, "
     "which is being used as a remote interface to this Claude Code session. "
@@ -142,10 +152,17 @@ SYSTEM_PROMPT = (
     "normal file tools if relevant. "
     + ATTACH_INSTRUCTIONS
     + " "
+    "You can look up bus and train times for GO Transit, Grand River Transit "
+    "and the ION from a local copy of their published timetables, so a "
+    "departure question is a local query rather than a guess or a browser. "
+    + TRANSIT_INSTRUCTIONS
+    + transit_home_note(HOME_ADDRESS, HOME_STOP)
+    + " "
     "When a ride is what is actually being asked for -- too late for a bus, "
     "too far to walk, too much to carry -- you can hand over a Lyft link "
     "with the trip already set up. "
     + ride_instructions("lyft")
+    + ride_home_note(HOME_ADDRESS)
     + " "
     "Lyft is this chat's service; the family group's bot rides on Uber. "
     "You have a real shell here, so nothing stops you running the uber "
