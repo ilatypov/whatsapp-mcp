@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly GTFS refresh
+
+[Timer]
+OnCalendar=Mon 04:30
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

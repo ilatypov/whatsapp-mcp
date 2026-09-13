@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh GO Transit and Grand River Transit GTFS feeds
+
+[Service]
+Type=oneshot
+# The feeds are republished every few weeks; this keeps the local sqlite
+# copy inside its service window so departures stay answerable offline.
+ExecStart=/usr/bin/python3 %h/whatsapp-mcp/transit_tools/transit update

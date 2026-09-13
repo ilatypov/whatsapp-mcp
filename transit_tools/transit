@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Ask GO Transit and Grand River Transit when the next one leaves.
+
+  transit update [feed ...]      download the GTFS feeds into sqlite
+  transit feeds                  what is loaded, and how fresh
+  transit stops <text>           find a stop id by name
+  transit routes [text]          list routes
+  transit next <stop text|id>    next departures, with live delays
+  transit trip <a> to <b>        next through services from a to b
+  transit alerts [feed]          current service alerts
+"""
+import argparse, os, sys
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gtfsdb as G
+
+
+def cmd_update(args, db):
+    feeds = args.which or ([args.feed] if args.feed else list(G.FEEDS))
+    for f in feeds:
+        if f not in G.FEEDS:
+            sys.exit(f"unknown feed {f!r}; known: {', '.join(G.FEEDS)}")
+        print(f"{f} ({G.FEEDS[f]['name']})", file=sys.stderr)
+        G.load_feed(db, f)
+    cmd_feeds(args, db)
+
+
+def cmd_feeds(args, db):
+    rows = db.execute("SELECT * FROM feeds ORDER BY feed").fetchall()
+    if not rows:
+        sys.exit("no feeds loaded yet -- run: transit update")
+    print(f"{'feed':6} {'stops':>6} {'trips':>7} {'service window':21} fetched")
+    for r in rows:
+        ns = db.execute("SELECT count(*) c FROM stops WHERE feed=?", (r["feed"],)).fetchone()["c"]
+        nt = db.execute("SELECT count(*) c FROM trips WHERE feed=?", (r["feed"],)).fetchone()["c"]
+        age = datetime.fromtimestamp(r["fetched_at"]).strftime("%Y-%m-%d %H:%M")
+        print(f"{r['feed']:6} {ns:>6,} {nt:>7,} "
+              f"{(r['start_date'] or '?') + '..' + (r['end_date'] or '?'):21} {age}")
+
+
+def cmd_stops(args, db):
+    rows = G.find_stops(db, " ".join(args.query), feed=args.feed, limit=args.limit)
+    if not rows:
+        sys.exit("no stop matches that")
+    for r in rows:
+        code = f" #{r['stop_code']}" if r["stop_code"] else ""
+        print(f"{r['feed']:5} {r['stop_id']:>8}{code:>8}  {r['stop_name']}")
+
+
+def cmd_routes(args, db):
+    sql = ("SELECT feed, route_id, route_short_name, route_long_name FROM routes "
+           "WHERE (? = '' OR route_short_name LIKE ? OR route_long_name LIKE ?)")
+    q = " ".join(args.query)
+    args_ = [q, f"%{q}%", f"%{q}%"]
+    if args.feed:
+        sql += " AND feed=?"; args_.append(args.feed)
+    for r in db.execute(sql + " ORDER BY feed, route_short_name", args_):
+        print(f"{r['feed']:5} {(r['route_short_name'] or r['route_id']):>6}  {r['route_long_name'] or ''}")
+
+
+def cmd_next(args, db):
+    query = " ".join(args.stop)
+    exact = db.execute(
+        "SELECT feed, stop_id, stop_name FROM stops WHERE stop_id=? OR stop_code=?",
+        (query, query)).fetchall()
+    rows = exact or G.find_stops(db, query, feed=args.feed, limit=50)
+    if not rows:
+        sys.exit(f"no stop matching {query!r} -- try: transit stops {query}")
+
+    names = {r["stop_name"] for r in rows}
+    if len(names) > 1 and not args.all:
+        print(f"{query!r} matches {len(names)} stop names; showing the first.",
+              file=sys.stderr)
+        first = rows[0]["stop_name"]
+        rows = [r for r in rows if r["stop_name"] == first]
+
+    tz = G.feed_tz(db, args.feed or rows[0]["feed"])
+    when = (datetime.strptime(args.at, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+            if args.at else datetime.now(timezone.utc))
+    deps = G.departures(db, [r["stop_id"] for r in rows], when=when,
+                        feed=args.feed, route=args.route, limit=args.limit)
+    if not deps:
+        sys.exit(f"nothing scheduled from {rows[0]['stop_name']} in the next 6 h")
+
+    live = {}
+    if not args.no_rt:
+        for f in {d["feed"] for d in deps}:
+            try:
+                live.update({(f,) + k: v for k, v in G.trip_updates(f).items()})
+            except Exception as e:  # a dead realtime feed must not hide the schedule
+                print(f"({f} realtime unavailable: {e})", file=sys.stderr)
+
+    print(f"{rows[0]['stop_name']}  --  {when.astimezone(tz):%a %H:%M} local")
+    for d in deps:
+        u = live.get((d["feed"], d["trip_id"], d["stop_id"]))
+        note = ""
+        if u:
+            # Some feeds publish a delay, others only a predicted timestamp.
+            delay = u.get("delay")
+            if delay is None and u.get("time"):
+                delay = u["time"] - d["when"].timestamp()
+            if delay is not None:
+                m = round(delay / 60)
+                note = f"  {m:+d} min" if m else "  on time"
+        mins = round((d["when"] - when).total_seconds() / 60)
+        print(f"{d['when']:%H:%M}  {mins:>4}m  {d['route']:>5}  "
+              f"{(d['headsign'] or d['route_long'] or '')[:34]}{note}")
+
+
+def _resolve(db, query, feed):
+    """A stop id, a stop code, or enough of a stop name -- one group of stops."""
+    rows = db.execute(
+        "SELECT feed, stop_id, stop_name FROM stops WHERE stop_id=? OR stop_code=?",
+        (query, query)).fetchall()
+    if not rows:
+        rows = G.find_stops(db, query, feed=feed, limit=50)
+    if not rows:
+        sys.exit(f"no stop matching {query!r} -- try: transit stops {query}")
+    first = rows[0]["stop_name"]
+    return [r for r in rows if r["stop_name"] == first], first
+
+
+def cmd_trip(args, db):
+    words = " ".join(args.where)
+    for sep in (" to ", " -> ", " > "):
+        if sep in words:
+            a_q, b_q = words.split(sep, 1)
+            break
+    else:
+        sys.exit("say it as: transit trip <origin> to <destination>")
+
+    a_rows, a_name = _resolve(db, a_q.strip(), args.feed)
+    b_rows, b_name = _resolve(db, b_q.strip(), args.feed)
+    tz = G.feed_tz(db, args.feed or a_rows[0]["feed"])
+    when = (datetime.strptime(args.at, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+            if args.at else datetime.now(timezone.utc))
+
+    rides = G.trips_between(db, [r["stop_id"] for r in a_rows],
+                            [r["stop_id"] for r in b_rows],
+                            when=when, feed=args.feed, route=args.route,
+                            limit=args.limit)
+    if not rides:
+        sys.exit(f"no through service {a_name} -> {b_name} in the next 8 h "
+                 "(a transfer may be needed)")
+    print(f"{a_name} -> {b_name}  --  {when.astimezone(tz):%a %H:%M} local")
+    for r in rides:
+        mins = round((r["arr"] - r["dep"]).total_seconds() / 60)
+        print(f"{r['dep']:%H:%M} - {r['arr']:%H:%M}  {mins:>3}m  {r['route']:>5}  "
+              f"{(r['headsign'] or r['route_long'] or '')[:30]}")
+
+
+def cmd_alerts(args, db):
+    feeds = [args.feed] if args.feed else list(G.FEEDS)
+    seen = set()
+    for f in feeds:
+        try:
+            found = G.alerts(f)
+        except Exception as e:
+            print(f"{f}: {e}", file=sys.stderr); continue
+        for a in found:
+            title = a["header"] or a["description"]
+            key = (title, tuple(a["routes"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            rt = ",".join(a["routes"])
+            print(f"[{f}{' ' + rt if rt else ''}] {title}")
+            if a["header"] and a["description"] != a["header"]:
+                print(f"    {a['description']}")
+    if not seen:
+        print("no active alerts")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--db", default=G.DB_PATH)
+    p.add_argument("--feed", help="restrict to one feed: go, grt, ion")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("update"); s.add_argument("which", nargs="*"); s.set_defaults(fn=cmd_update)
+    s = sub.add_parser("feeds"); s.set_defaults(fn=cmd_feeds)
+    s = sub.add_parser("stops"); s.add_argument("query", nargs="+")
+    s.add_argument("-n", "--limit", type=int, default=20); s.set_defaults(fn=cmd_stops)
+    s = sub.add_parser("routes"); s.add_argument("query", nargs="*"); s.set_defaults(fn=cmd_routes)
+    s = sub.add_parser("next"); s.add_argument("stop", nargs="+")
+    s.add_argument("-r", "--route"); s.add_argument("-n", "--limit", type=int, default=8)
+    s.add_argument("--at", help="pretend it is 'YYYY-MM-DD HH:MM'")
+    s.add_argument("--all", action="store_true", help="every matching stop name, not just the first")
+    s.add_argument("--no-rt", action="store_true", help="schedule only, skip realtime")
+    s.set_defaults(fn=cmd_next)
+    s = sub.add_parser("trip"); s.add_argument("where", nargs="+")
+    s.add_argument("-r", "--route"); s.add_argument("-n", "--limit", type=int, default=8)
+    s.add_argument("--at", help="pretend it is 'YYYY-MM-DD HH:MM'")
+    s.set_defaults(fn=cmd_trip)
+    s = sub.add_parser("alerts"); s.set_defaults(fn=cmd_alerts)
+
+    a = p.parse_args()
+    db = G.connect(a.db)
+    a.fn(a, db)
+
+
+if __name__ == "__main__":
+    main()
