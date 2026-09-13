@@ -384,7 +384,12 @@ def summarize_older_history(before_ts):
     try:
         result = subprocess.run(["claude", "-p", prompt], capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
-            log(f"History summarization failed: {result.stderr.strip()[:300]}")
+            # The CLI reports some failures -- a hit rate limit above all --
+            # on stdout rather than stderr, so falling back to it keeps those
+            # from logging as a bare "failed:" with nothing after it.
+            detail = (result.stderr.strip() or result.stdout.strip()
+                      or f"exit {result.returncode}, no output")
+            log(f"History summarization failed: {detail[:300]}")
             return None
         return result.stdout.strip() or None
     except Exception as e:
