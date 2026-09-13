@@ -46,12 +46,15 @@ from wa_watcher_common import (
     fetch_new_messages,
     load_state as _load_state,
     log as _log,
+    home_env,
     require_chat_jid,
+    ride_home_note,
     ride_instructions,
     revoke_message,
     save_state as _save_state,
     send_reply as _send_reply,
     start_wake_listener,
+    transit_home_note,
 )
 
 STATE_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher_state.json")
@@ -196,29 +199,14 @@ PEOPLE_NOTE = (
     " You listen to everyone here, including the chat owner's own messages."
 )
 
-HOME_ADDRESS = os.environ.get("WHATSAPP_FAMILY_HOME_ADDRESS", "").strip()
-HOME_STOP = os.environ.get("WHATSAPP_FAMILY_HOME_STOP", "").strip()
-if not HOME_ADDRESS:
-    HOME_NOTE = ""
-elif HOME_STOP:
-    HOME_NOTE = (
-        f' Home is {HOME_ADDRESS}; the nearest stop is {HOME_STOP}, so "when '
-        'is the next bus home" or "how long until I can leave" starts there '
-        "-- but confirm it with a stops lookup if a route or stop name "
-        "doesn't look right rather than insisting on it."
-    )
-else:
-    HOME_NOTE = (
-        f' Home is {HOME_ADDRESS}; find the nearest stop with a stops lookup '
-        'when somebody asks about getting home.'
-    )
-
-RIDE_HOME_NOTE = (
-    f' Home is {HOME_ADDRESS}, so "a car home" ends there and "a car from '
-    f'home" starts there; give the address to the script rather than the '
-    f"word home."
-    if HOME_ADDRESS else ""
-)
+# This chat's own pair if it is set, else the plain one -- both watchers
+# answer from the same house, so the family copy only has to exist where a
+# family chat lives somewhere else. The sentences themselves are built in
+# the shared module, so both bots word it the same way, and both come back
+# empty when no address is set.
+HOME_ADDRESS, HOME_STOP = home_env("FAMILY_")
+HOME_NOTE = transit_home_note(HOME_ADDRESS, HOME_STOP)
+RIDE_HOME_NOTE = ride_home_note(HOME_ADDRESS)
 
 # Hard block on privilege escalation, independent of the allowlist above --
 # same technical guard direct_session_watcher uses, for the same reason:
