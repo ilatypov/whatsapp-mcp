@@ -219,6 +219,61 @@ MAIL_INSTRUCTIONS = (
     f"end of a morph."
 )
 
+# Getting somebody into a car when transit is not the answer -- late at night,
+# too far to walk, carrying too much. Granted as one fixed script, and the
+# grant names a single service: `ride` writes a universal link that opens Uber
+# or Lyft with pickup and dropoff already filled in, and a person then confirms
+# the fare in the app under their own account.
+#
+# That split is the whole safety story. A watcher posts into a chat with no
+# human review step per message, so "the bot ordered a car" has to be
+# impossible by construction rather than discouraged in a prompt -- and it is:
+# nothing in this script can book, pay for or cancel anything, and the most
+# expensive thing it can do is print a URL. `where` only echoes what an
+# address resolved to.
+#
+# Which service a given chat rides on is a fact about its people rather than
+# about the tooling, so each watcher takes one list, not both.
+RIDE_BIN = "/home/user/whatsapp-mcp/ride_tools"
+UBER_TOOLS = [f"Bash({RIDE_BIN}/ride uber *)", f"Bash({RIDE_BIN}/ride where *)"]
+LYFT_TOOLS = [f"Bash({RIDE_BIN}/ride lyft *)", f"Bash({RIDE_BIN}/ride where *)"]
+
+
+def ride_instructions(service):
+    """The mechanics of `ride` for one service, for a prompt to drop in.
+
+    Says nothing about who may be sent a car or from where -- that depends on
+    the chat, so the granting watcher's own prompt says it, the same way it
+    does for "home" in the transit instructions.
+    """
+    product = (' Add `-p xl` or `-p lux` for a bigger or nicer car.'
+               if service == "lyft" else
+               ' There is no keyless way to preselect UberX against UberXL, so'
+               ' the app opens on whatever that rider used last.')
+    return (
+        f"`{RIDE_BIN}/ride {service} \"<from>\" to \"<to>\"` prints the two "
+        f"addresses it resolved, the road distance and the driving time, and "
+        f"then a link that opens {service.title()} with that trip already "
+        f"filled in.{product} `{RIDE_BIN}/ride where \"<text>\"` checks an "
+        f"address on its own. Always call it by that full path: a relative "
+        f"path is refused.\n"
+        f"Send the link and the two resolved addresses together, never the "
+        f"link alone -- a place name can resolve to the wrong side of town "
+        f'("Kitchener GO" lands ten kilometres from the station of that '
+        f"name), and the addresses are how somebody catches that before a car "
+        f"drives to the wrong door. Name a street and a city when you can. If "
+        f"the output warns that other places matched, say so.\n"
+        f"Two things it cannot do, and you must not paper over either. It "
+        f"cannot book: tapping the link opens the app, and a person confirms "
+        f"the fare and the car themselves -- so offer a link, never say a ride "
+        f"has been ordered. And it cannot quote a fare, because neither "
+        f"company sells that data to a tool like this any more; say the app "
+        f"shows the price before they confirm, and never guess a number, "
+        f"since a made-up fare is worse than no fare."
+    )
+
+
+
 DESCRIBE_MEDIA_PROMPT = (
     "Look at this {media_type} file: {path}\n\n"
     "Describe it in plain text so the description can stand in for the file "

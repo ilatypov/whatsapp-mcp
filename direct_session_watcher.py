@@ -37,6 +37,7 @@ import time
 import auth_alert
 from wa_watcher_common import (
     ATTACH_INSTRUCTIONS,
+    ride_instructions,
     describe_media,
     download_media,
     extract_attachment,
@@ -141,6 +142,14 @@ SYSTEM_PROMPT = (
     "normal file tools if relevant. "
     + ATTACH_INSTRUCTIONS
     + " "
+    "When a ride is what is actually being asked for -- too late for a bus, "
+    "too far to walk, too much to carry -- you can hand over a Lyft link "
+    "with the trip already set up. "
+    + ride_instructions("lyft")
+    + " "
+    "Lyft is this chat's service; the family group's bot rides on Uber. "
+    "You have a real shell here, so nothing stops you running the uber "
+    "subcommand, but do not, unless the user asks for Uber by name.\n"
     "You already have Bash access to query the shared WhatsApp message "
     "database directly at ~/whatsapp-mcp/whatsapp-bridge/store/messages.db "
     "(sqlite3, use Python's sqlite3 module -- the sqlite3 CLI binary isn't "

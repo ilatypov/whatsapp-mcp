@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Hand somebody a ready-to-tap Uber or Lyft ride, without an app store round trip.
+
+  ride uber <from> to <to>     an Uber link, pickup and dropoff already filled in
+  ride lyft <from> to <to>     the same for Lyft
+  ride both <from> to <to>     one of each, to compare
+  ride where <text>            what an address resolves to, before using it
+
+What this can and cannot say, up front, because it shapes every answer built
+on it:
+
+  * The LINK is the product. Both companies publish a keyless universal link
+    that opens their app with the trip already set up, so the only thing left
+    for a person to do is confirm the fare and press the button. Nothing here
+    books, pays for, or cancels a ride -- a human always does that last step
+    in the app, under their own account.
+  * The PRICE is not available. Lyft shut its public API to new developers,
+    and Uber's price endpoint is gated behind a business-development
+    approval and no longer issues new server tokens. If a token ever does
+    turn up (UBER_SERVER_TOKEN, or the keyring entry uber/rides), the Uber
+    estimate is fetched and printed; without one, this says so rather than
+    inventing a number. A made-up fare is worse than no fare.
+  * The DISTANCE and DRIVE TIME are real: OSRM routes the two points over
+    the actual road network. They are what a car takes with no traffic, so
+    they are a floor, not a promise.
+
+Addresses are resolved by Nominatim (OpenStreetMap), which is free and
+keyless but asks callers to stay under a request a second and to identify
+themselves -- both done here, and every lookup is cached under ~/.cache/ride
+so a repeated trip costs nothing.
+"""
+import argparse, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
+
+CACHE_DIR = os.path.expanduser("~/.cache/ride")
+GEOCODE_CACHE = os.path.join(CACHE_DIR, "geocode.json")
+# How many matches to keep per lookup: one to use, the rest to warn with.
+CANDIDATES = 5
+
+NOMINATIM = "https://nominatim.openstreetmap.org/search"
+OSRM = "https://router.project-osrm.org/route/v1/driving"
+
+# Nominatim's usage policy wants a real contact in the User-Agent so they can
+# get in touch instead of blocking. An address book is personal, so the
+# address itself comes from the caller and the contact from the environment;
+# unset, the tool still works and simply identifies itself generically.
+CONTACT = os.environ.get("RIDE_CONTACT_EMAIL", "").strip()
+UA = f"whatsapp-mcp-ride/1.0 ({CONTACT})" if CONTACT else "whatsapp-mcp-ride/1.0"
+
+# Optional attribution ids. A link carrying one is credited to that developer
+# account, which is how both companies expect a third-party integration to
+# identify itself; without one the link still opens and still works.
+UBER_CLIENT_ID = os.environ.get("UBER_CLIENT_ID", "").strip()
+LYFT_PARTNER_ID = os.environ.get("LYFT_PARTNER_ID", "").strip()
+
+# Lyft's link names a product directly; Uber's wants a product_id UUID that
+# only its (approved-access) products endpoint hands out, so --product is a
+# Lyft-only lever and the Uber link opens on whatever the rider saw last.
+LYFT_PRODUCTS = {
+    "lyft": "lyft", "standard": "lyft", "x": "lyft",
+    "xl": "lyft_plus", "plus": "lyft_plus",
+    "lux": "lyft_lux", "black": "lyft_luxsuv", "extra": "lyft_luxsuv",
+}
+
+
+class RideError(RuntimeError):
+    pass
+
+
+# ------------------------------------------------------------------ geocoding
+
+def _cache_load():
+    try:
+        with open(GEOCODE_CACHE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _cache_save(cache):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp = GEOCODE_CACHE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cache, f)
+    os.replace(tmp, GEOCODE_CACHE)
+
+
+_last_call = [0.0]
+
+
+def _get_json(url, timeout=25):
+    # One request a second, shared across every call in this process --
+    # Nominatim's published limit, and the reason a batch of stops does not
+    # get this tool banned.
+    wait = 1.0 - (time.time() - _last_call[0])
+    if wait > 0:
+        time.sleep(wait)
+    _last_call[0] = time.time()
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def geocode(text, cache=None):
+    """Resolve free text to one place, plus however many others matched.
+
+    Returns (lat, lon, display_name, alternates). The alternates matter more
+    than they look: a name like "Kitchener GO" lands on a bus loop ten
+    kilometres from the station of that name, and a pickup pin in the wrong
+    part of town is a worse failure than no answer at all. So the caller is
+    handed the runners-up and prints a warning when they are far away,
+    instead of quietly picking one.
+    """
+    text = " ".join(text.split())
+    if not text:
+        raise RideError("no address given")
+    owned = cache is None
+    cache = _cache_load() if owned else cache
+    key = text.lower()
+    if key not in cache:
+        url = NOMINATIM + "?" + urllib.parse.urlencode(
+            {"q": text, "format": "json", "limit": CANDIDATES})
+        try:
+            rows = _get_json(url)
+        except Exception as exc:
+            raise RideError(f"address lookup failed for {text!r}: {exc}")
+        if not rows:
+            raise RideError(
+                f"no place matches {text!r} -- name the street and the city, "
+                f'e.g. "200 University Ave W, Waterloo, ON"')
+        cache[key] = [{"lat": float(r["lat"]), "lon": float(r["lon"]),
+                       "name": r.get("display_name", text)} for r in rows]
+        if owned:
+            _cache_save(cache)
+    hits = cache[key]
+    best = hits[0]
+    far = [h for h in hits[1:]
+           if _km(best["lat"], best["lon"], h["lat"], h["lon"]) > 2.0]
+    return best["lat"], best["lon"], best["name"], far
+
+
+def _km(lat1, lon1, lat2, lon2):
+    """Great-circle kilometres, good enough to tell two candidates apart."""
+    import math
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def short_name(display_name):
+    """Trim Nominatim's full postal chain to something a chat can read."""
+    parts = [p.strip() for p in display_name.split(",")]
+    # Drop the country, the postcode and the administrative padding that
+    # nobody says out loud ("Region of Waterloo, Southwestern Ontario").
+    parts = [p for p in parts if not re.fullmatch(r"[A-Z]\d[A-Z] ?\d[A-Z]\d|\d{5}(-\d{4})?", p)]
+    return ", ".join(parts[:3]) if len(parts) > 3 else ", ".join(parts)
+
+
+# ------------------------------------------------------------------- routing
+
+def route(a, b):
+    """Road distance in km and driving minutes between two (lat, lon) pairs.
+
+    Returns None if the public OSRM instance is unreachable -- a link with no
+    distance beside it is still a usable answer, so this never fails a run.
+    """
+    url = f"{OSRM}/{a[1]},{a[0]};{b[1]},{b[0]}?overview=false"
+    try:
+        data = _get_json(url, timeout=20)
+        leg = data["routes"][0]
+        return leg["distance"] / 1000.0, leg["duration"] / 60.0
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------- links
+
+def uber_link(a, b, from_name, to_name):
+    q = {
+        "action": "setPickup",
+        "pickup[latitude]": f"{a[0]:.6f}",
+        "pickup[longitude]": f"{a[1]:.6f}",
+        "pickup[nickname]": from_name,
+        "dropoff[latitude]": f"{b[0]:.6f}",
+        "dropoff[longitude]": f"{b[1]:.6f}",
+        "dropoff[nickname]": to_name,
+    }
+    if UBER_CLIENT_ID:
+        q["client_id"] = UBER_CLIENT_ID
+    return "https://m.uber.com/ul/?" + urllib.parse.urlencode(q)
+
+
+def lyft_link(a, b, product="lyft"):
+    q = {
+        "id": product,
+        "pickup[latitude]": f"{a[0]:.6f}",
+        "pickup[longitude]": f"{a[1]:.6f}",
+        "destination[latitude]": f"{b[0]:.6f}",
+        "destination[longitude]": f"{b[1]:.6f}",
+    }
+    if LYFT_PARTNER_ID:
+        q["partner"] = LYFT_PARTNER_ID
+    return "https://lyft.com/ride?" + urllib.parse.urlencode(q)
+
+
+# ------------------------------------------------------------------- pricing
+
+def uber_token():
+    """The Uber server token, if this machine has one at all.
+
+    Environment first, keyring second -- same order the ticketmaster tool
+    uses, so a token never has to be written into a file to be usable.
+    """
+    tok = os.environ.get("UBER_SERVER_TOKEN", "").strip()
+    if tok:
+        return tok
+    try:
+        import keyring
+        return (keyring.get_password("uber/rides", "server_token") or "").strip()
+    except Exception:
+        return ""
+
+
+def uber_prices(a, b):
+    """Uber's own fare estimates, or a sentence saying why there are none.
+
+    Untested against a live token: Uber stopped issuing server tokens and
+    gates this endpoint behind a business-development approval, so there is
+    nothing here to try it with. Kept because the moment a token exists this
+    is the whole integration, and kept narrow for the same reason -- it reads
+    one endpoint and prints what came back.
+    """
+    tok = uber_token()
+    if not tok:
+        return None
+    url = "https://api.uber.com/v1.2/estimates/price?" + urllib.parse.urlencode({
+        "start_latitude": a[0], "start_longitude": a[1],
+        "end_latitude": b[0], "end_longitude": b[1],
+    })
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Token {tok}", "Accept-Language": "en_US",
+        "Content-Type": "application/json", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode())
+    except Exception as exc:
+        return [f"(Uber price lookup failed: {exc})"]
+    out = []
+    for p in data.get("prices", []):
+        eta = p.get("duration")
+        out.append("{:<12} {:>12}{}".format(
+            p.get("display_name", "?"),
+            p.get("estimate", "?"),
+            f"  ~{round(eta / 60)} min" if eta else ""))
+    return out or ["(Uber returned no products for this trip)"]
+
+
+# -------------------------------------------------------------------- output
+
+def resolve_pair(src, dst):
+    cache = _cache_load()
+    alat, alon, aname, aalt = geocode(src, cache)
+    blat, blon, bname, balt = geocode(dst, cache)
+    _cache_save(cache)
+    return (alat, alon), (blat, blon), short_name(aname), short_name(bname), (aalt, balt)
+
+
+def print_trip(a, b, aname, bname, args, services, alts=((), ())):
+    print(f"from  {aname}")
+    print(f"to    {bname}")
+    for label, alt in zip(("from", "to"), alts):
+        if alt:
+            print(f"      ({label} also matched {len(alt)} other place"
+                  f"{'s' if len(alt) > 1 else ''} more than 2 km away -- "
+                  f"check with: ride where ...)")
+    r = route(a, b)
+    if r:
+        km, mins = r
+        print(f"{km:.1f} km, about {round(mins)} min driving with clear roads")
+    else:
+        print("(distance unavailable -- the routing service did not answer)")
+
+    if "uber" in services:
+        prices = uber_prices(a, b)
+        if prices:
+            print()
+            for line in prices:
+                print(line)
+        else:
+            print("no fare estimate: Uber's price API needs an approved "
+                  "business account; the app shows the fare before you confirm")
+        print()
+        print("Uber:")
+        print(uber_link(a, b, aname, bname))
+    if "lyft" in services:
+        product = LYFT_PRODUCTS.get((args.product or "").lower(), "lyft")
+        print()
+        print("Lyft:")
+        print(lyft_link(a, b, product))
+
+
+def split_to(words):
+    """Pull "<from> to <to>" apart on the last bare `to`.
+
+    The last one, not the first: "Toronto to the airport" has one, but
+    "from Union to Kitchener GO to meet Dad" would trip a first-match split.
+    """
+    lowered = [w.lower() for w in words]
+    if "to" not in lowered:
+        raise RideError('say it as: ride uber "<from>" to "<to>"')
+    i = len(lowered) - 1 - lowered[::-1].index("to")
+    src, dst = " ".join(words[:i]).strip(), " ".join(words[i + 1:]).strip()
+    if not src or not dst:
+        raise RideError('say it as: ride uber "<from>" to "<to>"')
+    return src, dst
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ride", description=__doc__.splitlines()[0])
+    ap.add_argument("service", choices=["uber", "lyft", "both", "where"])
+    ap.add_argument("words", nargs="*")
+    ap.add_argument("-p", "--product",
+                    help="lyft, xl or lux -- Lyft only; Uber has no keyless way to preselect one")
+    args = ap.parse_args(argv)
+
+    if args.service == "where":
+        lat, lon, name, alt = geocode(" ".join(args.words))
+        print(f"{lat:.6f},{lon:.6f}  {name}")
+        for h in alt:
+            print(f"{h['lat']:.6f},{h['lon']:.6f}  {h['name']}")
+        return
+
+    src, dst = split_to(args.words)
+    a, b, aname, bname, alts = resolve_pair(src, dst)
+    services = ["uber", "lyft"] if args.service == "both" else [args.service]
+    print_trip(a, b, aname, bname, args, services, alts)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RideError as exc:
+        sys.exit(str(exc))
+    except KeyboardInterrupt:
+        sys.exit(130)
