@@ -33,6 +33,8 @@ from wa_watcher_common import (
     MAIL_TOOLS,
     TRANSIT_INSTRUCTIONS,
     TRANSIT_TOOLS,
+    RAIL_INSTRUCTIONS,
+    RAIL_TOOLS,
     RIDE_TOOLS,
     describe_media,
     download_media,
@@ -215,7 +217,7 @@ DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 ALLOWED_TOOLS = (
     "Read WebFetch Bash(python3 /home/user/whatsapp-mcp/lookup_messages.py *) "
     + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS + AUTHORING_TOOLS
-                + TRANSIT_TOOLS + RIDE_TOOLS)
+                + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS)
 )
 
 SUMMARIZE_PROMPT = (
@@ -505,7 +507,7 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         attach_instructions=ATTACH_INSTRUCTIONS,
         authoring_instructions=AUTHORING_INSTRUCTIONS,
         mail_instructions=MAIL_INSTRUCTIONS,
-        transit_instructions=TRANSIT_INSTRUCTIONS,
+        transit_instructions=TRANSIT_INSTRUCTIONS + " " + RAIL_INSTRUCTIONS,
         ride_instructions=ride_instructions(["uber", "lyft"]),
         ride_home_note=RIDE_HOME_NOTE,
         home_note=HOME_NOTE,
