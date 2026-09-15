@@ -38,6 +38,7 @@ import auth_alert
 from wa_watcher_common import (
     ATTACH_INSTRUCTIONS,
     TRANSIT_INSTRUCTIONS,
+    RAIL_INSTRUCTIONS,
     home_env,
     ride_home_note,
     ride_instructions,
@@ -156,6 +157,8 @@ SYSTEM_PROMPT = (
     "and the ION from a local copy of their published timetables, so a "
     "departure question is a local query rather than a guess or a browser. "
     + TRANSIT_INSTRUCTIONS
+    + " "
+    + RAIL_INSTRUCTIONS
     + transit_home_note(HOME_ADDRESS, HOME_STOP)
     + " "
     "When a ride is what is actually being asked for -- too late for a bus, "

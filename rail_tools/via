@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Ask VIA Rail where a train is, and when one leaves a station.
+
+  via update                    snapshot the live feed into the local cache
+  via trains [text]             trains running now (filter by number/endpoints)
+  via status <number>           one train's station board, scheduled vs live
+  via station <text>            trains serving a station, live and remembered
+  via stations [text]           find a station code by name
+  via book <a> to <b> [--date]  the booking page for that trip (no fares)
+
+VIA publishes no timetable feed and no fare or seat API -- this reads the
+train tracker (live and recent instances only) and remembers what it sees,
+so times for a future date are "what that train did", not a booked schedule.
+"""
+import argparse, json, os, re, sys, urllib.request
+from datetime import datetime, timedelta, timezone
+
+FEED = "https://tsimobile.viarail.ca/data/allData.json"
+BOOK = "https://www.viarail.ca/en/book-a-train"
+CACHE = os.path.expanduser("~/.cache/transit/via.json")
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def fetch():
+    req = urllib.request.Request(FEED, headers={"User-Agent": "transit-tools/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def load_cache():
+    try:
+        with open(CACHE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"trains": {}, "fetched_at": None}
+
+
+def save_cache(c):
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    tmp = CACHE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(c, f)
+    os.replace(tmp, CACHE)
+
+
+def number(key):
+    """'84' and '2 (09-11)' are both train 2 or 84."""
+    return key.split(" ")[0]
+
+
+def sched_of(stop, which="departure"):
+    d = stop.get(which) or {}
+    return d.get("scheduled") or stop.get("scheduled")
+
+
+def hhmm(iso):
+    """The feed writes an unknown time as the HTML entity for a dash."""
+    ok = isinstance(iso, str) and len(iso) >= 16 and iso[4] == "-"
+    return iso[11:16] if ok else "--:--"
+
+
+def parse(iso):
+    return datetime.fromisoformat(iso) if iso else None
+
+
+def merge(cache, data):
+    """Remember each train's scheduled station times and which weekdays it ran."""
+    for key, tr in data.items():
+        num = number(key)
+        inst = tr.get("instance") or ""
+        day = ""
+        if re.match(r"\d{4}-\d{2}-\d{2}", inst):
+            day = WEEKDAYS[datetime.fromisoformat(inst).weekday()]
+        t = cache["trains"].setdefault(num, {"from": tr.get("from"), "to": tr.get("to"),
+                                             "days": [], "stops": []})
+        t["from"], t["to"] = tr.get("from") or t["from"], tr.get("to") or t["to"]
+        if day and day not in t["days"]:
+            t["days"].append(day)
+        seen = {s["code"]: s for s in t["stops"]}
+        stops = []
+        for s in tr.get("times", []):
+            prev = seen.get(s["code"], {})
+            stops.append({"code": s["code"], "name": s["station"], "tz": s.get("tz"),
+                          "arr": hhmm(sched_of(s, "arrival")) if s.get("arrival") else prev.get("arr"),
+                          "dep": hhmm(sched_of(s, "departure")) if s.get("departure") else prev.get("dep")})
+        if stops:
+            t["stops"] = stops
+    cache["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return cache
+
+
+def match(text, *fields):
+    t = text.lower()
+    return any(t in (f or "").lower() for f in fields)
+
+
+def cmd_update(args):
+    data = fetch()
+    cache = merge(load_cache(), data)
+    save_cache(cache)
+    print(f"{len(data)} running now, {len(cache['trains'])} trains remembered")
+
+
+def cmd_trains(args):
+    data = fetch()
+    q = " ".join(args.query)
+    rows = []
+    for key, tr in sorted(data.items(), key=lambda kv: int(number(kv[0]))):
+        if q and not match(q, number(key), tr.get("from"), tr.get("to")):
+            continue
+        rows.append((key, tr))
+    if not rows:
+        sys.exit("no train running matches that")
+    for key, tr in rows:
+        late = max((s.get("diffMin") or 0) for s in tr.get("times", [])) if tr.get("times") else 0
+        state = "arrived" if tr.get("arrived") else ("running" if tr.get("departed") else "not left")
+        print(f"{number(key):>4}  {(tr.get('from') or '').title():<14}"
+              f"{(tr.get('to') or '').title():<14} {state:<9} "
+              f"{('+' + str(late) + 'm') if late else 'on time'}")
+
+
+def cmd_status(args):
+    data = fetch()
+    keys = [k for k in data if number(k) == args.number]
+    if not keys:
+        sys.exit(f"train {args.number} is not running now -- try: via station <name>")
+    for key in keys:
+        tr = data[key]
+        print(f"train {number(key)}  {(tr.get('from') or '').title()} -> "
+              f"{(tr.get('to') or '').title()}  {tr.get('instance', '')}")
+        for s in tr.get("times", []):
+            sch = hhmm(sched_of(s))
+            est = hhmm((s.get("departure") or s.get("arrival") or {}).get("estimated")
+                       or s.get("estimated"))
+            d = s.get("diffMin") or 0
+            if est == "--:--":
+                note = "scheduled"
+            else:
+                note = "on time" if abs(d) < 3 else (f"+{d}m late" if d > 0 else f"{-d}m early")
+            print(f"  {sch}  {est}  {s['station'][:20]:<20} {note}")
+        print()
+
+
+def cmd_stations(args):
+    cache = load_cache()
+    q = " ".join(args.query)
+    seen = {}
+    for num, t in cache["trains"].items():
+        for s in t["stops"]:
+            if not q or match(q, s["code"], s["name"]):
+                seen.setdefault(s["code"], s["name"])
+    if not seen:
+        sys.exit("nothing remembered matches that -- run: via update")
+    for code, name in sorted(seen.items(), key=lambda kv: kv[1]):
+        print(f"{code:<6} {name}")
+
+
+def cmd_station(args):
+    q = " ".join(args.query)
+    cache = load_cache()
+    live = {}
+    try:
+        for key, tr in fetch().items():
+            for s in tr.get("times", []):
+                if match(q, s["code"], s["station"]):
+                    live[number(key)] = s
+    except Exception as e:                       # the board still answers offline
+        print(f"(live feed unavailable: {e})", file=sys.stderr)
+    rows = []
+    for num, t in cache["trains"].items():
+        for s in t["stops"]:
+            if match(q, s["code"], s["name"]):
+                rows.append((s.get("dep") or s.get("arr") or "--:--", num, s, t))
+    if not rows:
+        sys.exit("no remembered train stops there -- run: via update, or: via stations <text>")
+    print(f"{rows[0][2]['name']}  ({rows[0][2]['code']})")
+    for dep, num, s, t in sorted(rows):
+        days = " ".join(d for d in WEEKDAYS if d in t["days"])
+        l = live.get(num)
+        note = ""
+        if l:
+            d = l.get("diffMin") or 0
+            note = "  live " + ("on time" if abs(d) < 3 else f"+{d}m")
+        print(f"{dep}  {num:>4}  {(t.get('to') or '').title()[:16]:<16} {days}{note}")
+
+
+def cmd_book(args):
+    a, b = " ".join(args.origin), " ".join(args.dest)
+    print(f"from  {a}")
+    print(f"to    {b}")
+    if args.date:
+        print(f"date  {args.date}")
+    print(BOOK)
+    print("(fares and seats are only on that page -- no API sells them)")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="via", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("update").set_defaults(fn=cmd_update)
+    s = sub.add_parser("trains"); s.add_argument("query", nargs="*"); s.set_defaults(fn=cmd_trains)
+    s = sub.add_parser("status"); s.add_argument("number"); s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("station"); s.add_argument("query", nargs="+"); s.set_defaults(fn=cmd_station)
+    s = sub.add_parser("stations"); s.add_argument("query", nargs="*"); s.set_defaults(fn=cmd_stations)
+    s = sub.add_parser("book")
+    s.add_argument("origin", nargs="+"); s.add_argument("to", nargs="?")
+    s.add_argument("dest", nargs="*"); s.add_argument("--date")
+    s.set_defaults(fn=cmd_book)
+    args = p.parse_args()
+    if args.cmd == "book":                       # "via book a to b"
+        words = args.origin + ([args.to] if args.to else []) + args.dest
+        if "to" not in words:
+            sys.exit('usage: via book "<from>" to "<to>" [--date YYYY-MM-DD]')
+        i = words.index("to")
+        args.origin, args.dest = words[:i], words[i + 1:]
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,9 @@
+[Unit]
+Description=Snapshot the VIA Rail train tracker
+
+[Service]
+Type=oneshot
+# VIA publishes no timetable feed -- only trains that are running. A daily
+# snapshot is how the local cache learns which trains run on which weekday,
+# and what times they keep.
+ExecStart=/usr/bin/python3 %h/whatsapp-mcp/rail_tools/via update

@@ -338,6 +338,39 @@ TRANSIT_INSTRUCTIONS = (
     f"morning as though it were soon."
 )
 
+# VIA Rail, which is the one operator in this file with no timetable feed at
+# all. It publishes a live train tracker and nothing else: no GTFS, no fare
+# or seat API, and a booking site that is a JavaScript app with no readable
+# endpoint behind it. So `via` reads the tracker, remembers the scheduled
+# times it sees there, and is honest that a future date is an inference from
+# what that train did rather than a booked schedule. Same shape of grant as
+# transit: one fixed script, no free-form argument reaching a shell, nothing
+# written outside its own cache, and everything it can print is public.
+RAIL_BIN = "/home/user/whatsapp-mcp/rail_tools"
+RAIL_TOOLS = [f"Bash({RAIL_BIN}/via *)"]
+
+RAIL_INSTRUCTIONS = (
+    f"For VIA Rail specifically -- intercity trains, which the transit "
+    f"script does not carry -- use `{RAIL_BIN}/via`. "
+    f"`{RAIL_BIN}/via station <text>` lists the trains that serve a "
+    f"station and their scheduled times; `{RAIL_BIN}/via status <number>` "
+    f"prints one train's whole station board, scheduled against live, with "
+    f"the delay at each stop; `{RAIL_BIN}/via trains [text]` lists what is "
+    f"running right now; `{RAIL_BIN}/via stations <text>` finds a station "
+    f"code. Always call it by that full path. Three limits you must not "
+    f"paper over. It cannot see fares or seat availability -- VIA sells "
+    f"neither through any API, so quote no price and no class of service, "
+    f"and point at the booking page (`{RAIL_BIN}/via book <a> to <b>` "
+    f"prints it) for anything a person has to buy. It knows a *future* "
+    f"date only as the times that train kept on the days it was seen "
+    f"running, so say that is what you are quoting rather than presenting "
+    f"it as a published timetable, and say plainly when a train has not "
+    f"been observed on the weekday being asked about. And it only tracks "
+    f"trains that are running or have just run, so `status` on a train "
+    f"that is not out today has nothing to say."
+)
+
+
 # Where "home" is -- the one fact the transit and ride scripts cannot know,
 # and the one piece of this that is nobody's business but the owner's. An
 # address names where real people sleep, so it lives in the environment next

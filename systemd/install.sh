@@ -34,7 +34,7 @@ systemctl --user daemon-reload
 systemctl --user enable whatsapp-mcp.service "${WATCHERS[@]}" whatsapp-logs.service
 # The timer, not the service it triggers: enabling a oneshot service would run
 # it at boot and never again, which is the opposite of what it is for.
-systemctl --user enable whatsapp-auth-check.timer transit-gtfs.timer
+systemctl --user enable whatsapp-auth-check.timer transit-gtfs.timer via-rail.timer
 
 echo
 echo "Installed. Start (or restart) them all with:"
