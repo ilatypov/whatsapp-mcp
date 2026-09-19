@@ -17,5 +17,22 @@ ExecStartPre=%h/whatsapp-mcp/systemd/wait-for-bridge.sh
 ExecStart=%h/whatsapp-mcp/systemd/with-claude-token /usr/bin/python3 %h/whatsapp-mcp/direct_session_watcher.py
 Restart=no
 
+# Bound one watcher's blast radius. On 2026-09-19 the family bot answered a
+# question by running `mail-search --all`, which held a whole year of the mail
+# archive in RAM (~400MB on a 1.9GB box). Uncapped, that reached the kernel OOM
+# killer, which chooses a victim machine-wide -- and because this unit carries
+# OnFailure=whatsapp-restart-all, the kill bounced the bridge and the other
+# watcher too, on a loop.
+#
+# A cgroup cap keeps it local: the cgroup's own OOM killer picks the largest
+# process INSIDE this unit, which is the runaway tool, not the ~27MB watcher.
+# The tool dies, `claude -p` sees it fail, and the turn ends normally.
+#
+# Sizing: a busy turn is claude -p (~250MB) + two MCP servers (~120MB) + the
+# watcher (~27MB) ~= 400MB. MemoryHigh throttles and reclaims without killing;
+# MemoryMax is the hard ceiling.
+MemoryHigh=500M
+MemoryMax=700M
+
 [Install]
 WantedBy=default.target
