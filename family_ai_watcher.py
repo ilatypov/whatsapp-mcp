@@ -72,6 +72,16 @@ SUMMARY_WINDOW = 150  # how far back the long-term summary looks
 SEEN_CONTENT_LIMIT = 500  # bound on how many message snapshots we keep around to diff edits against
 OWN_REPLY_LIMIT = 30  # bound on how many of our own past replies we remember (see record_own_reply)
 MAX_TURN_ATTEMPTS = 3  # how many times one message may be tried before it is skipped (see main)
+# Wall clock for one `claude -p` turn. Was 300s until 2026-09-19, when a
+# mail-archive search ran past it and the turn was lost -- not because the
+# work was unreasonable but because /tmp (a tmpfs) had filled swap, so a
+# search that takes 2s on an idle box was paging the whole way. The memory
+# cause is fixed; this is the margin for the next slow turn. The self-chat
+# watcher allows 900s (direct_session_watcher.CLAUDE_TIMEOUT) but replies
+# there are for one reader, while a family-group turn blocks the poll loop
+# for everyone, so it stays tighter. Note the cost of a hang is this times
+# MAX_TURN_ATTEMPTS before the message is finally skipped.
+CLAUDE_TIMEOUT = 600
 
 REFERENCE_RE = re.compile(
     r"\b(photo|picture|pic|image|video|pdf|document|doc|file|attachment)\b",
@@ -524,7 +534,7 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         # bot reads images, writes a spec and then waits on make-morph, which
         # warps every frame in Python. An ordinary text reply still returns
         # in seconds; this only bounds the worst case.
-        timeout=300,
+        timeout=CLAUDE_TIMEOUT,
     )
     # The CLI often still emits valid JSON on stdout even when it exits
     # nonzero (rate limits, auth errors) -- and stderr can be empty for
