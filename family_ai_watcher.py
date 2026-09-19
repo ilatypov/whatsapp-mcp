@@ -71,6 +71,7 @@ SUMMARY_EVERY = 20  # refresh the long-term summary after this many processed me
 SUMMARY_WINDOW = 150  # how far back the long-term summary looks
 SEEN_CONTENT_LIMIT = 500  # bound on how many message snapshots we keep around to diff edits against
 OWN_REPLY_LIMIT = 30  # bound on how many of our own past replies we remember (see record_own_reply)
+MAX_TURN_ATTEMPTS = 3  # how many times one message may be tried before it is skipped (see main)
 
 REFERENCE_RE = re.compile(
     r"\b(photo|picture|pic|image|video|pdf|document|doc|file|attachment)\b",
@@ -719,6 +720,25 @@ def main():
                     display_content = content if has_text else "(no caption -- just an attached file)"
                     log(f"New message [{msg_id}] (from_me={is_from_me}): {display_content[:200]}")
 
+                    # Record the attempt, and get it on disk, BEFORE the work
+                    # below. last_timestamp only advances at the bottom of this
+                    # loop, so a turn killed outside Python's control -- the OOM
+                    # killer, when a tool the model reaches for balloons -- never
+                    # marks the message seen. Restart, same message, same kill:
+                    # an unbounded loop that takes the bridge and the other
+                    # watcher down with it on every pass (OnFailure=whatsapp-
+                    # restart-all). Counting here bounds that to MAX_TURN_ATTEMPTS.
+                    attempts = state.setdefault("attempts", {})
+                    attempts[msg_id] = attempts.get(msg_id, 0) + 1
+                    save_state(state)
+                    if attempts[msg_id] > MAX_TURN_ATTEMPTS:
+                        log(f"Giving up on [{msg_id}] after {MAX_TURN_ATTEMPTS} attempts "
+                            f"that each died before finishing -- skipping it")
+                        attempts.pop(msg_id, None)
+                        state["last_timestamp"] = ts
+                        save_state(state)
+                        continue
+
                     quoted_note = resolve_quoted_message(quoted_message_id)
                     media_note = build_media_note(msg_id, media_type)
 
@@ -755,6 +775,10 @@ def main():
                             state["summary"] = summary
                             log(f"Refreshed long-term summary: {summary[:200]}")
                         state["messages_since_summary"] = 0
+
+                    # Reached the end under our own power, so this message is
+                    # not the one that keeps killing us -- forget the attempts.
+                    state.get("attempts", {}).pop(msg_id, None)
                 state["last_timestamp"] = ts
                 save_state(state)
 
