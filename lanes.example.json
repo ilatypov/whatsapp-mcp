@@ -1,0 +1,17 @@
+{
+  "_comment": [
+    "The lane map: sticky chat prefix -> project directory -> Claude session.",
+    "Copy to lanes.json (gitignored) and fill in your own projects.",
+    "'session' is any uuid you pick once: generate with",
+    "  python3 -c 'import uuid; print(uuid.uuid4())'",
+    "The first lane turn creates that session; every later turn resumes it,",
+    "and so does 'cd <dir> && claude --resume <session>' in a terminal."
+  ],
+  "lanes": {
+    "p": {
+      "dir": "~/some-project",
+      "session": "00000000-0000-0000-0000-000000000000",
+      "label": "what this project is"
+    }
+  }
+}

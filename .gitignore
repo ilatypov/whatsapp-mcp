@@ -16,3 +16,4 @@ whatsapp-bridge/whatsapp-client
 # The face landmark model attachment_tools fetches once at install time
 # (69 MB, too big to commit -- see attachment_tools/README.md).
 attachment_tools/models/face_landmark_model.dat
+lanes.json
