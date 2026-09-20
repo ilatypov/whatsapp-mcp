@@ -1,0 +1,23 @@
+{
+  "_comment": [
+    "The lane map: sticky chat prefix -> project directory -> Claude session.",
+    "Copy to lanes.json (gitignored) and fill in your own projects.",
+    "'session' is any uuid you pick once: generate with",
+    "  python3 -c 'import uuid; print(uuid.uuid4())'",
+    "The first lane turn creates that session; every later turn resumes it.",
+    "Between messages the watcher keeps that session warm in a resident",
+    "process (lane_runner.py), so a follow-up answers in a second or two.",
+    "To work in the same conversation from a terminal, hand it over with",
+    "  bin/lane <prefix>",
+    "which ends the resident, opens the full TUI, and holds the lane until",
+    "you quit -- messages sent to it meanwhile are told so rather than",
+    "being answered against a transcript you are typing into."
+  ],
+  "lanes": {
+    "p": {
+      "dir": "~/some-project",
+      "session": "00000000-0000-0000-0000-000000000000",
+      "label": "what this project is"
+    }
+  }
+}
