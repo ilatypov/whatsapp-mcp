@@ -14,6 +14,7 @@ and use the real flock, since that is the thing being tested.
 import fcntl
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -32,13 +33,41 @@ import lanes  # noqa: E402
 # A stand-in for `claude -p --input-format stream-json`: reads one JSON user
 # message per line and answers with the events a real one would emit.
 FAKE_CLAUDE = r"""
-import json, sys, time
+import json, os, select as sel, sys, time
 mode = sys.argv[1]
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    text = json.loads(line)["message"]["content"][0]["text"]
+
+# Reassembled off the raw fd for the same reason the runner does it: a
+# buffered reader would swallow a line the fake then waits on select() for,
+# and an interjection is exactly the case where both arrive in one read.
+buf = b""
+
+
+def next_line(timeout=None):
+    global buf
+    while b"\n" not in buf:
+        if timeout is not None and not sel.select([0], [], [], timeout)[0]:
+            return None
+        chunk = os.read(0, 65536)
+        if not chunk:
+            return None
+        buf += chunk
+    line, _, buf = buf.partition(b"\n")
+    return line.decode()
+
+
+def message(timeout=None):
+    while True:
+        line = next_line(timeout)
+        if line is None:
+            return None
+        if line.strip():
+            return json.loads(line)["message"]["content"][0]["text"]
+
+
+while True:
+    text = message()
+    if text is None:
+        break
     if mode in ("burst", "split"):
         # Both write the same two events; what differs is where the byte
         # boundaries fall -- all of it in one write, or a line cut in half
@@ -57,11 +86,21 @@ for line in sys.stdin:
             sys.stdout.write(payload[cut:])
             sys.stdout.flush()
         continue
+    if mode == "steer":
+        # Answers only once something *more* arrives, so a reply at all
+        # proves the second message reached a turn already running.
+        print(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "working on " + text}]}}), flush=True)
+        extra = message(timeout=10)
+        print(json.dumps({"type": "result",
+                          "result": "did " + text + " then " + (extra or "")}),
+              flush=True)
+        continue
     if mode == "crash":
         sys.stderr.write("fake claude fell over\n")
         sys.exit(9)
     if mode == "hang":
-        import time; time.sleep(60)
+        time.sleep(60)
     if mode == "tools":
         print(json.dumps({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "name": "Bash", "input": {"description": "look"}},
@@ -235,6 +274,80 @@ class LaneRunnerTest(ResidentTestCase):
         runner.ask(lane, "hi", lambda item: None)
         runner.reap_idle(now=time.time())
         self.assertTrue(runner.residents["t"].alive)
+
+
+class InterjectionTest(ResidentTestCase):
+    """Messages that arrive while a turn is already running.
+
+    The thing being pinned down is that they steer the turn rather than
+    queue behind it: the fake refuses to produce a result until a second
+    message shows up, so a reply at all means the write reached a process
+    that was mid-turn.
+    """
+
+    def poller(self, *batches):
+        """A poll callback handing out one batch per call, then nothing."""
+        queue = list(batches)
+
+        def poll():
+            return queue.pop(0) if queue else []
+        return poll
+
+    def test_a_mid_turn_message_reaches_the_running_turn(self):
+        res = self.resident(mode="steer")
+        reply = res.ask("one", lambda item: None,
+                        self.poller(["not that file"]))
+        self.assertEqual(reply, "did one then not that file")
+
+    def test_both_messages_are_answered_by_one_result(self):
+        # Two inputs, one result event -- so the loop must keep reading
+        # rather than expect a reply per message, and the next turn must not
+        # find a spare result waiting for it.
+        res = self.resident(mode="steer")
+        res.ask("one", lambda item: None, self.poller(["and also this"]))
+        # The tell is that the second turn's reply answers the second turn:
+        # a spare result left over from the first would arrive here instead.
+        self.assertEqual(res.ask("two", lambda item: None,
+                                 self.poller(["and this"])),
+                         "did two then and this")
+
+    def test_nothing_to_say_leaves_the_turn_alone(self):
+        res = self.resident()
+        reply = res.ask("hello", lambda item: None, self.poller())
+        self.assertEqual(reply, "echo: hello")
+
+    def test_a_failing_poll_does_not_end_the_turn(self):
+        def poll():
+            raise RuntimeError("database is locked")
+
+        res = self.resident()
+        self.assertEqual(res.ask("hello", lambda item: None, poll),
+                         "echo: hello")
+        self.assertTrue(any("interjection poll failed" in line
+                            for line in self.logged))
+
+    def test_an_interjection_to_a_dead_resident_is_refused(self):
+        res = self.resident(mode="crash")
+        res.ask("one", lambda item: None)
+        self.assertFalse(res.alive)
+        self.assertFalse(res._interject("too late"))
+
+    def test_a_late_answer_is_carried_into_the_next_reply(self):
+        # The gap case: a message written just after the turn ended starts a
+        # second turn of its own, whose result nobody is reading. Unclaimed
+        # it would be handed out as the reply to the next question, and every
+        # reply after that would be one behind.
+        res = self.resident()
+        res.ask("one", lambda item: None)
+        self.assertTrue(res._interject("late one"))
+        deadline = time.time() + 5
+        while (time.time() < deadline
+               and not select.select([res.proc.stdout.fileno()], [], [], 0.1)[0]):
+            pass
+        reply = res.ask("two", lambda item: None)
+        self.assertIn("echo: late one", reply)
+        self.assertIn("echo: two", reply)
+        self.assertLess(reply.index("echo: late one"), reply.index("echo: two"))
 
 
 class KillResidentTest(ResidentTestCase):

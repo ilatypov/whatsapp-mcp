@@ -9,6 +9,11 @@ one JSON user message per line and answers each on stdout, holding the
 conversation in memory. The same three turns that cost 8-12s cold cost about
 1-2s warm, because nothing is re-read at all.
 
+Holding the pipe open buys one more thing: the turn can still be spoken to
+while it runs. A message that lands mid-turn is written into the same stdin
+rather than queued behind the reply, so "no, not that file" arrives in time
+to matter -- see Resident._interject.
+
 What stays honest about that trade: the transcript on disk is still the one
 Claude Code writes, so the lane is the same conversation a terminal opens
 with `claude --resume`. A resident is a cache of it, never a replacement.
@@ -46,6 +51,14 @@ IDLE_SECONDS = 30 * 60
 # One lane turn's wall clock. Generous: a lane turn is project work (greps,
 # file reads, a test run), not a chat reply.
 TURN_TIMEOUT = 900
+
+# How often a running turn looks for something more the user has said. Short,
+# because the whole value of an interjection is arriving before the thing it
+# was meant to stop -- and the check is one indexed sqlite query, not an API
+# call. The turn loop also waits in steps of this, so it is what an idle
+# resident costs in wakeups: one every two seconds while a turn is open, and
+# none at all when no turn is.
+INTERJECT_SECONDS = 2
 
 # Compact before the window forces it. A compaction takes three to five
 # minutes -- far past any WhatsApp turn's patience -- so the point of naming
@@ -239,21 +252,109 @@ class Resident:
             except OSError:
                 pass
 
-    def ask(self, text, on_progress):
+    def _write(self, text):
+        """Put one user message on the resident's stdin."""
+        self.proc.stdin.write((_user_message(text) + "\n").encode())
+        self.proc.stdin.flush()
+
+    def _interject(self, text):
+        """Push another user message into the turn already running.
+
+        The CLI reads stdin while it works, so this steers the turn rather
+        than queueing behind it: measured, the new instruction takes hold at
+        the next tool boundary -- it cannot cancel a tool already running,
+        but it does decide what happens after it. Both messages are then
+        answered by a single result event, which is why the loop below just
+        keeps reading instead of expecting one result per message sent.
+        """
+        if not self.alive:
+            return False
+        try:
+            self._write(text)
+        except OSError as e:
+            self.log(f"[{self.lane.prefix}] interjection not delivered: {e}")
+            return False
+        self.log(f"[{self.lane.prefix}] interjected mid-turn: {text[:120]}")
+        return True
+
+    def _drain_stale(self):
+        """Whatever a previous turn left in the pipe, read before this one.
+
+        An interjection written in the gap between the resident finishing a
+        turn and this loop noticing cannot merge with that turn -- it starts
+        a second one, whose result lands with nobody reading. Left there it
+        would be picked up as the reply to the *next* message and every reply
+        after that would be one behind. So it is collected here, before
+        anything is sent, and handed back to be reported as the late answer
+        it is rather than silently dropped or misattributed.
+        """
+        texts = []
+        seen = False
+        while True:
+            # Nothing stale is the normal case, so the first look does not
+            # wait at all. Once something *is* there, the rest of it is on
+            # its way and worth a moment: the result line is the point, and
+            # it may be a write behind the events in front of it.
+            got = self._next(timeout=0.25 if seen else 0)
+            if got is None:
+                return texts
+            seen = True
+            tag, line = got
+            if tag == "err":
+                continue
+            if line is None:
+                self.stop("exited between turns")
+                return texts
+            try:
+                event = json.loads(line.strip() or "{}")
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "result":
+                text = (event.get("result") or "").strip()
+                if text:
+                    texts.append(text)
+
+    def ask(self, text, on_progress, interjections=None):
         """Send one message, return the final reply text.
+
+        `interjections` is an optional callable polled while the turn runs;
+        anything it returns is pushed into the same turn (see _interject).
 
         The caller must already hold the lane lock: this appends to the
         transcript, which is the thing the lock protects.
         """
+        stale = self._drain_stale() if self.alive else []
         if not self.alive:
             self.start()
-        self.proc.stdin.write((_user_message(text) + "\n").encode())
-        self.proc.stdin.flush()
+        self._write(text)
         self.last_used = time.time()
 
         deadline = time.time() + TURN_TIMEOUT
+        wait = INTERJECT_SECONDS if interjections else 30
+        # Polled from the start, not after the first gap: two messages sent a
+        # second apart should land in one turn rather than queue, which is
+        # what the user meant by sending the second one.
+        next_poll = time.time()
         last_text = None
+
+        def finish(reply):
+            if not stale:
+                return reply
+            late = "\n\n".join(stale)
+            return (f"(answered after the last reply had already gone out:\n\n"
+                    f"{late}\n)\n\n{reply}")
+
         while True:
+            if interjections is not None and time.time() >= next_poll:
+                next_poll = time.time() + INTERJECT_SECONDS
+                try:
+                    extra = interjections()
+                except Exception as e:  # a poll failure must not end the turn
+                    self.log(f"[{self.lane.prefix}] interjection poll failed: {e}")
+                    extra = []
+                for more in extra:
+                    self._interject(more)
+                    deadline = max(deadline, time.time() + TURN_TIMEOUT)
             remaining = deadline - time.time()
             if remaining <= 0:
                 # No way to cancel one turn without ending the process, so the
@@ -261,11 +362,12 @@ class Resident:
                 # transcript -- which already holds everything it did get done.
                 self.stop(f"turn exceeded {TURN_TIMEOUT}s")
                 if last_text:
-                    return (f"{last_text}\n\n(turn exceeded {TURN_TIMEOUT}s and was "
-                            f"stopped there -- above is the last partial output)")
-                return (f"(turn exceeded {TURN_TIMEOUT}s and was stopped before "
-                        f"producing any reply text)")
-            got = self._next(timeout=min(remaining, 30))
+                    return finish(f"{last_text}\n\n(turn exceeded {TURN_TIMEOUT}s "
+                                  f"and was stopped there -- above is the last "
+                                  f"partial output)")
+                return finish(f"(turn exceeded {TURN_TIMEOUT}s and was stopped "
+                              f"before producing any reply text)")
+            got = self._next(timeout=min(remaining, wait))
             if got is None:
                 continue
             tag, line = got
@@ -284,8 +386,9 @@ class Resident:
                 self.stop(f"exited rc={rc}")
                 self.log(f"[{self.lane.prefix}] resident died rc={rc}: {stderr[:500]}")
                 if last_text:
-                    return last_text
-                return f"(lane {self.lane.prefix} exited: {stderr[:200] or 'no output'})"
+                    return finish(last_text)
+                return finish(f"(lane {self.lane.prefix} exited: "
+                              f"{stderr[:200] or 'no output'})")
 
             line = line.strip()
             if not line:
@@ -307,7 +410,8 @@ class Resident:
                 cost = event.get("total_cost_usd")
                 if cost is not None:
                     self.log(f"[{self.lane.prefix}] turn cost: ${cost:.4f}")
-                return (event.get("result") or "").strip() or last_text or "(no response)"
+                return finish((event.get("result") or "").strip()
+                              or last_text or "(no response)")
 
 
 class LaneRunner:
@@ -325,7 +429,7 @@ class LaneRunner:
             self.residents[lane.prefix] = res
         return res
 
-    def ask(self, lane, text, on_progress):
+    def ask(self, lane, text, on_progress, interjections=None):
         """One lane turn, under the lane's lock.
 
         Raises LaneHeld when the lock is taken, which means a terminal has
@@ -346,7 +450,7 @@ class LaneRunner:
                         res.stop()
                     raise LaneHeld(lane.prefix)
                 raise
-            return self._resident(lane).ask(text, on_progress)
+            return self._resident(lane).ask(text, on_progress, interjections)
         finally:
             os.close(fd)
 

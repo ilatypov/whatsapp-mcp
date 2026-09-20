@@ -460,7 +460,38 @@ def route(content, state, lane_table):
     return key, body, lane_table.get(key)
 
 
-def run_lane(runner, lane, message, on_progress):
+def collect_interjections(key, state, lane_table, answered):
+    """Messages that landed in the chat while lane `key` was mid-turn.
+
+    Returns their text, oldest first, and records their ids in `answered` so
+    the main loop skips them rather than running each a second time as a turn
+    of its own. Two kinds are deliberately left in the database for that loop
+    to pick up normally: a message addressed to a *different* lane, which has
+    nothing to do with the turn running, and one carrying media, which needs
+    a download and a description before it means anything -- work that would
+    stall the reader on a pipe the resident is filling.
+    """
+    extra = []
+    for row in fetch_new_messages(CHAT_JID, state["last_timestamp"]):
+        msg_id, content, _ts, _is_from_me, media_type, _filename, _quoted = row
+        if msg_id in answered or media_type:
+            continue
+        text = (content or "").strip()
+        # Our own progress notes are messages in this chat too, and feeding
+        # one back would be a loop.
+        if not text or text.startswith(REPLY_PREFIX):
+            continue
+        lane_key, body = lanes.split_prefix(text, lane_table)
+        if lane_key is not None and lane_key != key:
+            continue
+        answered.add(msg_id)
+        # Unaddressed text is sticky, so it belongs to this lane -- and keeps
+        # its own text, for the same reason route() leaves it verbatim.
+        extra.append(body if lane_key == key else text)
+    return extra
+
+
+def run_lane(runner, lane, message, on_progress, interjections=None):
     """One turn on a project lane, answered by its resident process.
 
     Unlike run_claude this carries no history of its own: the lane is a real
@@ -472,7 +503,7 @@ def run_lane(runner, lane, message, on_progress):
             on_progress(describe_tool_use(item))
 
     try:
-        reply = runner.ask(lane, message, on_tool)
+        reply = runner.ask(lane, message, on_tool, interjections)
     except lane_runner.LaneHeld:
         # Deliberately not queued: the turn would run against a transcript
         # someone is typing into, and the fork is silent when it happens.
@@ -543,6 +574,11 @@ def main():
     state.setdefault("last_deleted_ts", state["last_timestamp"])
     runner = lane_runner.LaneRunner(lane_system_prompt, log)
     wake_event = start_wake_listener(WAKE_PORT, LOG_PATH)
+    # Ids already spoken for: fed into a lane turn that was running when they
+    # arrived. They are still in the database and still ahead of the cursor,
+    # so the next fetch hands them back -- this is how the loop knows they
+    # have had their answer already.
+    answered = set()
     log("Direct Claude session watcher started, polling every %ds (or immediately on webhook wake)" % POLL_SECONDS)
     send_startup_greeting()
     while True:
@@ -550,6 +586,16 @@ def main():
             rows = fetch_new_messages(CHAT_JID, state["last_timestamp"])
 
             for msg_id, content, ts, _is_from_me, media_type, filename, quoted_message_id in rows:
+                if msg_id in answered:
+                    # Answered mid-turn. Only the cursor is left to move, and
+                    # moving it here rather than in the poll keeps the order
+                    # intact: a media message that the poll passed over sits
+                    # in front of this one and is still run first.
+                    answered.discard(msg_id)
+                    state["last_timestamp"] = ts
+                    save_state(state)
+                    continue
+
                 has_text = bool(content and content.strip())
                 is_own_reply = has_text and content.startswith(REPLY_PREFIX)
                 has_media = bool(media_type)
@@ -557,7 +603,8 @@ def main():
                 if (has_text or has_media) and not is_own_reply:
                     # Re-read the map every message so adding a lane
                     # takes hold without restarting the watcher.
-                    key, body, lane = route(content, state, lanes.load_lanes())
+                    lane_table = lanes.load_lanes()
+                    key, body, lane = route(content, state, lane_table)
                     tag = f"{lane.tag} " if lane else ""
 
                     prompt = body
@@ -602,7 +649,23 @@ def main():
                             log(f"Failed to send progress note: {e}")
 
                     if lane is not None:
-                        reply = run_lane(runner, lane, prompt, on_progress)
+                        answered.add(msg_id)
+
+                        def interjections(_key=key, _table=lane_table):
+                            extra = collect_interjections(_key, state, _table,
+                                                          answered)
+                            if extra:
+                                on_progress("picked that up mid-turn"
+                                            if len(extra) == 1 else
+                                            f"picked up {len(extra)} more mid-turn")
+                            return extra
+
+                        reply = run_lane(runner, lane, prompt, on_progress,
+                                         interjections)
+                        # Its own id was only in there to keep the poll from
+                        # feeding the turn its own question; the cursor moves
+                        # past it below, so nothing needs to remember it.
+                        answered.discard(msg_id)
                     else:
                         reply = run_claude(prompt, state, allow_sudo, on_progress)
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)

@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -96,6 +97,73 @@ class RouteTest(unittest.TestCase):
         # A media-only message has no text at all.
         key, body, lane = watcher.route(None, {}, TABLE)
         self.assertEqual((key, body, lane), ("d", "", None))
+
+
+def row(msg_id, content, ts=1, media_type=""):
+    """One messages-table row in the shape fetch_new_messages returns."""
+    return (msg_id, content, ts, 0, media_type, "", "")
+
+
+class InterjectionTest(unittest.TestCase):
+    """Which mid-turn messages are fed into the turn already running.
+
+    Getting this wrong is not a cosmetic mistake in either direction: feed a
+    message that belongs elsewhere and it is answered by the wrong project's
+    Claude, or fail to record one that was fed and the main loop runs it a
+    second time as a turn of its own.
+    """
+
+    def collect(self, rows, key="vz", answered=None, last_ts=0):
+        state = {"last_timestamp": last_ts, "last_lane": key}
+        answered = set() if answered is None else answered
+        with unittest.mock.patch.object(watcher, "fetch_new_messages",
+                                        lambda jid, since: rows):
+            return watcher.collect_interjections(key, state, TABLE, answered), answered
+
+    def test_an_unaddressed_message_belongs_to_the_running_lane(self):
+        extra, _ = self.collect([row("m1", "no, the other file")])
+        self.assertEqual(extra, ["no, the other file"])
+
+    def test_the_lanes_own_prefix_is_stripped(self):
+        extra, _ = self.collect([row("m1", "vz: stop that")])
+        self.assertEqual(extra, ["stop that"])
+
+    def test_another_lanes_message_is_left_for_the_main_loop(self):
+        extra, answered = self.collect([row("m1", "ym: when is the referral?"),
+                                        row("m2", "d: how much quota is left?")])
+        self.assertEqual(extra, [])
+        self.assertEqual(answered, set())
+
+    def test_media_waits_for_a_turn_of_its_own(self):
+        # It needs a download and a description first, and that is not work
+        # to do while a resident is filling a pipe nobody is reading.
+        extra, answered = self.collect([row("m1", "look at this", media_type="image")])
+        self.assertEqual(extra, [])
+        self.assertEqual(answered, set())
+
+    def test_our_own_progress_notes_are_not_fed_back(self):
+        note = watcher.REPLY_PREFIX + "[vz] $ grep -rn foo ."
+        extra, _ = self.collect([row("m1", note), row("m2", "")])
+        self.assertEqual(extra, [])
+
+    def test_what_was_fed_is_recorded_and_not_fed_twice(self):
+        rows = [row("m1", "and also the exhibits")]
+        extra, answered = self.collect(rows)
+        self.assertEqual(extra, ["and also the exhibits"])
+        self.assertEqual(answered, {"m1"})
+        again, _ = self.collect(rows, answered=answered)
+        self.assertEqual(again, [])
+
+    def test_the_message_being_answered_is_not_fed_to_itself(self):
+        # The cursor still sits behind it while its own turn runs, so the
+        # poll sees it -- the main loop puts its id in `answered` first.
+        extra, _ = self.collect([row("m1", "vz: what did John file?")],
+                                answered={"m1"})
+        self.assertEqual(extra, [])
+
+    def test_an_unknown_prefix_keeps_its_text(self):
+        extra, _ = self.collect([row("m1", "note: buy milk")])
+        self.assertEqual(extra, ["note: buy milk"])
 
 
 class LanePromptTest(unittest.TestCase):
