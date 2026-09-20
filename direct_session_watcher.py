@@ -35,6 +35,8 @@ import subprocess
 import time
 
 import auth_alert
+import lane_runner
+import lanes
 from wa_watcher_common import (
     ATTACH_INSTRUCTIONS,
     TRANSIT_INSTRUCTIONS,
@@ -102,9 +104,9 @@ SUDO_DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 # names its own stops and addresses.
 HOME_ADDRESS, HOME_STOP = home_env()
 
-SYSTEM_PROMPT = (
-    "You are answering messages sent from the user's own WhatsApp self-chat, "
-    "which is being used as a remote interface to this Claude Code session. "
+# How to write for WhatsApp, which both the direct lane and every project
+# lane are bound by -- the chat window is the same either way.
+WHATSAPP_FORMAT_RULES = (
     "Keep replies concise -- this is a WhatsApp message, not a document. "
     "WhatsApp understands its own small markup and no more: *bold*, "
     "_italic_, ~strikethrough~, and a triple-backtick fence for a monospace "
@@ -133,13 +135,25 @@ SYSTEM_PROMPT = (
     "If a reply has no prose in it at all -- it is only output, only a "
     "table, only a command -- then fence the whole reply end to end rather "
     "than sending bare lines that WhatsApp will reformat. "
+)
+
+# Why the reply must come back as text rather than be sent directly. Also
+# shared: a lane's reply is relayed by the same watcher, under one more tag.
+WHATSAPP_RELAY_RULE = (
     "Never send WhatsApp messages yourself via curl, the bridge API, or any "
     "MCP whatsapp tool -- not even for progress updates. The watcher that "
     "invoked you delivers your final text reply as the one WhatsApp message, "
     "with a '[claude] ' tag it adds automatically. Sending directly bypasses "
     "that tag and looks like a different, untagged sender to the user. Just "
     "return your answer as normal text output. "
-    "Normal actions (bash, file edits, writes) execute immediately, no "
+)
+
+SYSTEM_PROMPT = (
+    "You are answering messages sent from the user's own WhatsApp self-chat, "
+    "which is being used as a remote interface to this Claude Code session. "
+    + WHATSAPP_FORMAT_RULES
+    + WHATSAPP_RELAY_RULE
+    + "Normal actions (bash, file edits, writes) execute immediately, no "
     "confirmation needed -- just do the work and report what happened. "
     "The one exception is anything requiring sudo/su/pkexec/doas: that is "
     "blocked by default. If a task genuinely needs it, do NOT try to work "
@@ -179,6 +193,42 @@ SYSTEM_PROMPT = (
 )
 
 
+# A lane's own session already knows its project; what it does not know is
+# that this particular turn arrived over WhatsApp and has to read well there.
+LANE_PROMPT_HEADER = (
+    "This message reached you from the user's own WhatsApp self-chat: they "
+    "address this project by typing \"{prefix}:\" in front of a message, and "
+    "a watcher relays it here. Nothing else has changed -- this is your "
+    "ordinary session, the same transcript they open in a terminal, so "
+    "everything you already know about this project still applies and "
+    "anything you learn now is still here next time. Only the reply's "
+    "destination is different, and that is what the rest of this is about. "
+)
+
+LANE_TAG_RULE = (
+    "Your reply is relayed with a tag naming this lane, so the user can see "
+    "at a glance which project answered -- you do not need to add one. "
+)
+
+LANE_SUDO_RULE = (
+    "Privilege escalation (sudo/su/pkexec/doas) is blocked here and cannot be "
+    "approved from the chat. If a task genuinely needs one, say which command "
+    "and why, and say it has to be run from a terminal -- do not try to work "
+    "around the block. "
+)
+
+
+def lane_system_prompt(lane):
+    return (
+        LANE_PROMPT_HEADER.format(prefix=lane.prefix)
+        + WHATSAPP_FORMAT_RULES
+        + WHATSAPP_RELAY_RULE
+        + LANE_TAG_RULE
+        + LANE_SUDO_RULE
+        + ATTACH_INSTRUCTIONS
+    )
+
+
 def log(msg):
     return _log(LOG_PATH, msg)
 
@@ -205,6 +255,9 @@ def load_state():
     # drop the former, default the latter to an empty log.
     state.pop("session_id", None)
     state.setdefault("history", [])
+    # Which lane an unprefixed message belongs to. Typing "vz:" once
+    # sticks, so a follow-up question is just a follow-up question.
+    state.setdefault("last_lane", "d")
     return state
 
 
@@ -390,6 +443,49 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
     return final_text or "(no response)"
 
 
+def route(content, state, lane_table):
+    """Decide which lane a message belongs to: (key, body, lane).
+
+    An explicit "vz:" both routes this message and sticks, so the follow-up
+    questions that make up most of a conversation need no prefix at all.
+    Anything unaddressed goes wherever the last one did -- and keeps its text
+    verbatim, because "https://example.com" and "note: buy milk" are not
+    lanes and must not be silently beheaded. `lane` is None for the direct
+    lane, which has no directory and no session of its own.
+    """
+    key, body = lanes.split_prefix(content or "", lane_table)
+    if key is None:
+        key, body = state.get("last_lane", "d"), (content or "")
+    state["last_lane"] = key
+    return key, body, lane_table.get(key)
+
+
+def run_lane(runner, lane, message, on_progress):
+    """One turn on a project lane, answered by its resident process.
+
+    Unlike run_claude this carries no history of its own: the lane is a real
+    session, so everything said before is already in it. Nothing about the
+    turn is recorded back in state either -- the transcript is the record.
+    """
+    def on_tool(item):
+        if item.get("name") in PROGRESS_TOOLS:
+            on_progress(describe_tool_use(item))
+
+    try:
+        reply = runner.ask(lane, message, on_tool)
+    except lane_runner.LaneHeld:
+        # Deliberately not queued: the turn would run against a transcript
+        # someone is typing into, and the fork is silent when it happens.
+        return (f"(this lane is open in a terminal right now -- answering "
+                f"here would fork its transcript, so quit that session and "
+                f"resend)")
+    except Exception as e:
+        log(f"[{lane.prefix}] lane turn failed: {e}")
+        return f"(error on lane {lane.prefix}: {e})"
+    auth_alert.report_failure_from_watcher(reply)
+    return reply
+
+
 def resolve_quoted_message(quoted_message_id):
     """If the new message is a WhatsApp reply-to-earlier-message, look that
     message up directly by ID -- it can be arbitrarily old, well outside
@@ -445,6 +541,7 @@ def send_startup_greeting(timeout=60, interval=3):
 def main():
     state = load_state()
     state.setdefault("last_deleted_ts", state["last_timestamp"])
+    runner = lane_runner.LaneRunner(lane_system_prompt, log)
     wake_event = start_wake_listener(WAKE_PORT, LOG_PATH)
     log("Direct Claude session watcher started, polling every %ds (or immediately on webhook wake)" % POLL_SECONDS)
     send_startup_greeting()
@@ -458,7 +555,12 @@ def main():
                 has_media = bool(media_type)
 
                 if (has_text or has_media) and not is_own_reply:
-                    prompt = content or ""
+                    # Re-read the map every message so adding a lane
+                    # takes hold without restarting the watcher.
+                    key, body, lane = route(content, state, lanes.load_lanes())
+                    tag = f"{lane.tag} " if lane else ""
+
+                    prompt = body
                     quoted_note = resolve_quoted_message(quoted_message_id)
                     if quoted_note:
                         prompt = f"{quoted_note}{prompt}".strip()
@@ -487,36 +589,52 @@ def main():
                             note = f"[User attached a {media_type} file but download failed: {e}]"
                         prompt = f"{note}\n{prompt}".strip()
 
-                    log(f"New message [{msg_id}]: {prompt[:200]}")
+                    log(f"New message [{msg_id}] -> {key}: {prompt[:200]}")
 
                     allow_sudo = bool(state.get("pending_sudo_confirmation")) and content and AFFIRMATIVE_RE.match(content)
                     state["pending_sudo_confirmation"] = False
 
-                    def on_progress(note, _msg_id=msg_id):
+                    def on_progress(note, _msg_id=msg_id, _tag=tag):
                         try:
-                            send_reply(note)
+                            send_reply(_tag + note)
                             log(f"  [{_msg_id}] {note}")
                         except Exception as e:
                             log(f"Failed to send progress note: {e}")
 
-                    reply = run_claude(prompt, state, allow_sudo, on_progress)
+                    if lane is not None:
+                        reply = run_lane(runner, lane, prompt, on_progress)
+                    else:
+                        reply = run_claude(prompt, state, allow_sudo, on_progress)
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)
-                    state["pending_sudo_confirmation"] = "reply go to allow this command" in reply_text.lower()
 
-                    # Record this turn in the lightweight, text-only history
-                    # used for cross-turn context -- just what was said, none
-                    # of the tool calls/output that happened along the way.
-                    state.setdefault("history", []).append({"user": prompt, "assistant": reply_text})
+                    if lane is None:
+                        state["pending_sudo_confirmation"] = (
+                            "reply go to allow this command" in reply_text.lower()
+                        )
+                        # Record this turn in the lightweight, text-only history
+                        # used for cross-turn context -- just what was said, none
+                        # of the tool calls/output that happened along the way.
+                        state.setdefault("history", []).append(
+                            {"user": prompt, "assistant": reply_text}
+                        )
 
                     try:
                         result = send_reply(
-                            reply_text, media_path=attach_path, gif=attach_gif,
+                            tag + reply_text, media_path=attach_path, gif=attach_gif,
                             reply_to_message_id=msg_id,
                         )
-                        log(f"[sudo_allowed={allow_sudo}] Replied: {reply_text[:200]} "
-                            f"attach={attach_path} -> {result}")
+                        log(f"[{key} sudo_allowed={allow_sudo}] Replied: "
+                            f"{reply_text[:200]} attach={attach_path} -> {result}")
                     except Exception as e:
                         log(f"Failed to send reply: {e}")
+
+                    # A lane needs none of what follows: its own session
+                    # holds the history and compacts it (see lane_runner),
+                    # so there is nothing here to bound.
+                    if lane is not None:
+                        state["last_timestamp"] = ts
+                        save_state(state)
+                        continue
 
                     state["turn_count"] = state.get("turn_count", 0) + 1
                     if state["turn_count"] >= SUMMARY_TURNS:
@@ -543,6 +661,7 @@ def main():
                 save_state(state)
 
             process_deleted_messages(state)
+            runner.reap_idle()
         except Exception as e:
             log(f"Watcher loop error: {e}")
 

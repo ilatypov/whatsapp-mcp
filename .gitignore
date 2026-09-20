@@ -17,3 +17,8 @@ whatsapp-bridge/whatsapp-client
 # (69 MB, too big to commit -- see attachment_tools/README.md).
 attachment_tools/models/face_landmark_model.dat
 lanes.json
+
+# Per-lane runtime state: the pidfile of the warm `claude` a lane is
+# talking to, and the lock that keeps it and a terminal off the same
+# transcript (see lane_runner.py).
+var/

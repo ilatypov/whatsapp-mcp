@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Take a lane over from the WhatsApp watcher and open it in this terminal.
+
+    lane vz
+
+A lane's conversation lives in one Claude Code transcript, reachable both
+from WhatsApp (via a resident process the watcher keeps warm -- see
+lane_runner.py) and from a terminal. Only one of the two may write it at a
+time: run both and the resident's next reply forks the transcript at its own
+last node, dropping whatever was said in the terminal. So this script is a
+handover rather than a second door.
+
+It takes the lane's flock -- which waits out any WhatsApp turn already in
+flight, rather than cutting its reply off -- ends the resident, and then
+execs the TUI while still holding the lock. For as long as you are in it, a
+message to that lane is answered "held in tmux" instead of being forked in
+behind you. Quit, and the lock releases: the next message spawns a fresh
+resident, which resumes from the transcript this session just extended.
+
+    lane            list the lanes
+    lane vz         hand vz over and open it
+    lane -n vz      print what it would do, change nothing
+"""
+
+import argparse
+import fcntl
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import lane_runner  # noqa: E402
+import lanes  # noqa: E402
+
+# How long to wait for a WhatsApp turn to finish before giving up. A lane
+# turn can legitimately run for minutes, so this does not try to outlast one
+# -- it reports who is busy and lets the user come back.
+LOCK_WAIT = 30
+
+
+def list_lanes(table):
+    if not table:
+        print("No lanes configured (see lanes.example.json).")
+        return
+    width = max(len(p) for p in table)
+    for prefix, lane in sorted(table.items()):
+        held = "" if _free(prefix) else "  [busy]"
+        started = "" if lane.started else "  [new]"
+        print(f"{prefix:<{width}}  {lane.dir}{started}{held}")
+
+
+def _free(prefix):
+    """True when nothing holds the lane lock right now."""
+    fd = os.open(str(lanes.lock_path(prefix)), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def take_lock(prefix, wait=LOCK_WAIT):
+    """Block until the lane is ours, and keep the fd open across the exec.
+
+    Python opens descriptors close-on-exec, which would drop the lock the
+    moment we become the TUI -- exactly when it needs to be held -- so that
+    flag is cleared before returning.
+    """
+    fd = os.open(str(lanes.lock_path(prefix)), os.O_CREAT | os.O_RDWR, 0o644)
+    deadline = time.time() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.set_inheritable(fd, True)
+            return fd
+        except OSError:
+            if time.time() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("prefix", nargs="?", help="lane to open, e.g. vz")
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                        help="say what would happen, change nothing")
+    args = parser.parse_args()
+
+    table = lanes.load_lanes()
+    if not args.prefix:
+        list_lanes(table)
+        return 0
+
+    lane = table.get(args.prefix.rstrip(":").lower())
+    if lane is None:
+        print(f"No such lane: {args.prefix}", file=sys.stderr)
+        list_lanes(table)
+        return 2
+
+    if args.dry_run:
+        print(f"lane   {lane.prefix}  {lane.label}")
+        print(f"dir    {lane.dir}")
+        print(f"lock   {'free' if _free(lane.prefix) else 'held'}")
+        print(f"open   {lane.tmux_hint()}")
+        return 0
+
+    fd = take_lock(lane.prefix)
+    if fd is None:
+        print(f"Lane {lane.prefix} is busy -- a WhatsApp turn is in flight, or "
+              f"another terminal already has it. Try again in a moment.",
+              file=sys.stderr)
+        return 1
+
+    pid = lane_runner.kill_resident(lane.prefix)
+    if pid:
+        print(f"handed over from resident pid {pid}")
+
+    os.chdir(lane.dir)
+    cmd = ["claude"] + lane.claude_args()
+    os.execvp(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

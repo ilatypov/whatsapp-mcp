@@ -21,7 +21,9 @@ reachable from a terminal whenever you want the full TUI:
     cd <dir> && claude --resume <session>
 
 which is the point: the lane is not a second, lesser conversation about the
-project, it is the same one.
+project, it is the same one. Only one side may write it at a time, though, so
+the terminal takes it over rather than joining it -- see bin/lane, and
+lane_runner.py for the warm process the chat side talks to.
 
 The map itself names real people's files, so it is not in this repo. It lives
 in a gitignored lanes.json next to this module (override with WHATSAPP_LANES_FILE);
@@ -81,8 +83,12 @@ class Lane:
         return ["--session-id", self.session]
 
     def tmux_hint(self):
-        """The command that opens this same transcript in the full TUI."""
-        return f"cd {self.dir} && claude --resume {self.session}"
+        """The command that opens this same transcript in the full TUI.
+
+        Built from claude_args() rather than hard-coding --resume, so it is
+        still correct for a lane whose session has not been started yet.
+        """
+        return f"cd {self.dir} && claude {' '.join(self.claude_args())}"
 
 
 def lanes_path():
@@ -125,3 +131,32 @@ def split_prefix(text, lanes):
     if key == "d" or key in lanes:
         return key, rest.strip()
     return None, text
+
+
+def lane_var_dir():
+    """Where a lane's pidfile and lockfile live.
+
+    Next to the map by default, so a checkout used for development keeps its
+    runtime files to itself rather than fighting the installed watcher over
+    the same locks. Overridden together with the map by WHATSAPP_LANES_FILE.
+    """
+    path = Path(os.environ.get("WHATSAPP_LANE_VAR") or lanes_path().parent / "var")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def lock_path(prefix):
+    """The flock both sides take: the watcher for the length of one turn, the
+    tmux handover for as long as the terminal session is open.
+
+    It is a lock file rather than a pidfile check because the two questions
+    differ -- "is a resident running" is not "may I write this transcript" --
+    and only a lock answers the second one without a race.
+    """
+    return lane_var_dir() / f"lane-{prefix}.lock"
+
+
+def pid_path(prefix):
+    """Where the watcher records its resident's pid, so the handover script
+    can end it without knowing anything else about the watcher."""
+    return lane_var_dir() / f"lane-{prefix}.pid"
