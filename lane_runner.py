@@ -26,14 +26,14 @@ Residents are started on first use and reaped after IDLE_SECONDS, since each
 one costs a few hundred MB of RSS to keep sitting there.
 """
 
+import collections
 import errno
 import fcntl
 import json
 import os
-import queue
+import select
 import signal
 import subprocess
-import threading
 import time
 
 import lanes
@@ -64,6 +64,44 @@ class LaneHeld(Exception):
     """The lane's lock is held elsewhere -- i.e. the user is in tmux."""
 
 
+class _Reader:
+    """One pipe of the resident, reassembled into lines as bytes arrive.
+
+    The splitting is done here rather than left to a file object because the
+    turn loop waits on select(), and select() only knows what the kernel
+    still holds: bytes a BufferedReader has already pulled into its own
+    buffer are invisible to it, so a turn whose events all landed in one read
+    would sit waiting for data that was already in hand. Reading the fd
+    directly means nothing is buffered anywhere the loop cannot see -- a
+    complete line is never left in self.buf, and what is left there is by
+    definition not a line yet.
+    """
+
+    CHUNK = 65536
+
+    def __init__(self, stream, tag):
+        self.fd = stream.fileno()
+        self.tag = tag
+        self.buf = b""
+        self.eof = False
+
+    def read(self):
+        """One read()'s worth of complete lines; sets eof when the pipe ends."""
+        try:
+            chunk = os.read(self.fd, self.CHUNK)
+        except InterruptedError:
+            return []
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self.eof = True
+            rest, self.buf = self.buf.strip(), b""
+            return [rest.decode("utf-8", "replace")] if rest else []
+        self.buf += chunk
+        *lines, self.buf = self.buf.split(b"\n")
+        return [line.decode("utf-8", "replace") for line in lines]
+
+
 def _user_message(text):
     return json.dumps({
         "type": "user",
@@ -80,30 +118,53 @@ class Resident:
         self.log = log
         self.proc = None
         self.last_used = 0.0
-        self.events = queue.Queue()
+        self.readers = []
+        self.pending = collections.deque()
         self.stderr_tail = []
 
     @property
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def _pump(self, stream, sink, tag):
-        """Move a pipe into a queue, line by line, until it ends.
+    def _next(self, timeout):
+        """The next (tag, line) from the resident, or None if none arrived.
 
-        The reads have to happen off the main loop because they must not be
-        skipped: a select() on the file descriptor cannot see bytes Python has
-        already pulled into the stream's own buffer, so a turn whose two
-        events arrived in one read would sit waiting for data that was in
-        hand. A thread reading blindly has no such blind spot, and gives the
-        turn timeout something it can actually interrupt.
+        (tag, None) says that stream ended. Lines already reassembled are
+        handed out before anything waits, which is the point of owning the
+        buffer: the wait only ever happens with no complete line in hand.
         """
-        try:
-            for line in stream:
-                sink.put((tag, line))
-        except (OSError, ValueError):
-            pass
-        finally:
-            sink.put((tag, None))
+        while not self.pending:
+            open_readers = [r for r in self.readers if not r.eof]
+            if not open_readers:
+                return None
+            ready, _, _ = select.select([r.fd for r in open_readers], [], [],
+                                        timeout)
+            if not ready:
+                return None
+            for reader in open_readers:
+                if reader.fd not in ready:
+                    continue
+                self.pending.extend((reader.tag, ln) for ln in reader.read())
+                if reader.eof:
+                    if reader.tag == "out":
+                        # Last words first: the caller reads the end of stdout
+                        # as the death itself, and whatever stderr still has
+                        # is the only explanation of it there will be.
+                        self._drain_stderr()
+                    self.pending.append((reader.tag, None))
+        return self.pending.popleft()
+
+    def _drain_stderr(self, grace=0.2):
+        """Pick up what stderr has left once stdout has ended.
+
+        Bounded by the grace period and only reached on the path where the
+        resident is already dying, so it cannot delay a healthy turn.
+        """
+        for reader in self.readers:
+            while reader.tag == "err" and not reader.eof:
+                if not select.select([reader.fd], [], [], grace)[0]:
+                    return
+                self.pending.extend((reader.tag, ln) for ln in reader.read())
 
     def start(self):
         args = [
@@ -116,17 +177,18 @@ class Resident:
             "--disallowedTools", SUDO_DISALLOWED_TOOLS,
             "--append-system-prompt", self.system_prompt,
         ] + self.lane.claude_args()
+        # Binary pipes, unbuffered: the reads are raw and the line splitting
+        # is _Reader's, so a text wrapper would only add a buffer nobody can
+        # see into.
         self.proc = subprocess.Popen(
             args, cwd=self.lane.dir, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
         self.last_used = time.time()
-        self.events = queue.Queue()
+        self.pending = collections.deque()
         self.stderr_tail = []
-        for stream, tag in ((self.proc.stdout, "out"), (self.proc.stderr, "err")):
-            threading.Thread(target=self._pump, args=(stream, self.events, tag),
-                             daemon=True).start()
+        self.readers = [_Reader(self.proc.stdout, "out"),
+                        _Reader(self.proc.stderr, "err")]
         try:
             lanes.pid_path(self.lane.prefix).write_text(str(self.proc.pid))
         except OSError:
@@ -139,11 +201,16 @@ class Resident:
         """Shut the resident down cleanly: stream-json claude flushes and
         exits on a closed stdin, so that is tried before any signal."""
         proc, self.proc = self.proc, None
+        readers, self.readers = self.readers, []
+        self.pending = collections.deque()
         try:
             lanes.pid_path(self.lane.prefix).unlink()
         except OSError:
             pass
-        if proc is None or proc.poll() is not None:
+        if proc is None:
+            return
+        if proc.poll() is not None:
+            self._close_pipes(proc)
             return
         try:
             proc.stdin.close()
@@ -158,7 +225,19 @@ class Resident:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+        self._close_pipes(proc)
         self.log(f"[{self.lane.prefix}] resident stopped{' -- ' + why if why else ''}")
+
+    @staticmethod
+    def _close_pipes(proc):
+        """Hand the pipes back. The readers hold bare fd numbers, so this has
+        to happen after they are dropped, or the next select() would be asking
+        about a descriptor that has since been handed to something else."""
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
 
     def ask(self, text, on_progress):
         """Send one message, return the final reply text.
@@ -168,7 +247,7 @@ class Resident:
         """
         if not self.alive:
             self.start()
-        self.proc.stdin.write(_user_message(text) + "\n")
+        self.proc.stdin.write((_user_message(text) + "\n").encode())
         self.proc.stdin.flush()
         self.last_used = time.time()
 
@@ -186,10 +265,10 @@ class Resident:
                             f"stopped there -- above is the last partial output)")
                 return (f"(turn exceeded {TURN_TIMEOUT}s and was stopped before "
                         f"producing any reply text)")
-            try:
-                tag, line = self.events.get(timeout=min(remaining, 30))
-            except queue.Empty:
+            got = self._next(timeout=min(remaining, 30))
+            if got is None:
                 continue
+            tag, line = got
 
             if tag == "err":
                 # Kept rather than printed: it is only worth anything if the
@@ -201,7 +280,7 @@ class Resident:
 
             if line is None:
                 rc = self.proc.poll() if self.proc else None
-                stderr = "".join(self.stderr_tail).strip()
+                stderr = "\n".join(self.stderr_tail).strip()
                 self.stop(f"exited rc={rc}")
                 self.log(f"[{self.lane.prefix}] resident died rc={rc}: {stderr[:500]}")
                 if last_text:

@@ -32,13 +32,31 @@ import lanes  # noqa: E402
 # A stand-in for `claude -p --input-format stream-json`: reads one JSON user
 # message per line and answers with the events a real one would emit.
 FAKE_CLAUDE = r"""
-import json, sys
+import json, sys, time
 mode = sys.argv[1]
 for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
     text = json.loads(line)["message"]["content"][0]["text"]
+    if mode in ("burst", "split"):
+        # Both write the same two events; what differs is where the byte
+        # boundaries fall -- all of it in one write, or a line cut in half
+        # across two reads with a pause in the middle.
+        payload = json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "partial for " + text}]}}) + "\n"
+        payload += json.dumps({"type": "result", "result": "echo: " + text}) + "\n"
+        if mode == "burst":
+            sys.stdout.write(payload)
+            sys.stdout.flush()
+        else:
+            cut = len(payload) // 3
+            sys.stdout.write(payload[:cut])
+            sys.stdout.flush()
+            time.sleep(0.2)
+            sys.stdout.write(payload[cut:])
+            sys.stdout.flush()
+        continue
     if mode == "crash":
         sys.stderr.write("fake claude fell over\n")
         sys.exit(9)
@@ -145,6 +163,17 @@ class ResidentTest(ResidentTestCase):
         res = self.resident(mode="tools")
         res.ask("hello", seen.append)
         self.assertEqual([i["name"] for i in seen], ["Bash", "Glob"])
+
+    def test_events_arriving_in_one_read_are_all_seen(self):
+        # The regression this shape exists for: both events land in a single
+        # read, so a loop that asked the kernel whether more was coming would
+        # wait on bytes it already had.
+        res = self.resident(mode="burst")
+        self.assertEqual(res.ask("hello", lambda item: None), "echo: hello")
+
+    def test_a_line_split_across_reads_is_reassembled(self):
+        res = self.resident(mode="split")
+        self.assertEqual(res.ask("hello", lambda item: None), "echo: hello")
 
     def test_pidfile_is_written_and_removed(self):
         res = self.resident(prefix="pid")
