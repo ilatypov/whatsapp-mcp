@@ -336,8 +336,19 @@ class Resident:
         # what the user meant by sending the second one.
         next_poll = time.time()
         last_text = None
+        denied = []
 
         def finish(reply):
+            if denied:
+                shown = "; ".join(denied[:3])
+                if len(denied) > 3:
+                    shown += f"; and {len(denied) - 3} more"
+                # The refusal comes back to the turn as a tool_result too, so
+                # a reply that already accounts for it needs no second copy
+                # from us -- this line is for the turn that quietly worked
+                # around the block and never mentioned it.
+                if "denied" not in reply.lower():
+                    reply = f"{reply}\n\n(blocked mid-turn: {shown})"
             if not stale:
                 return reply
             late = "\n\n".join(stale)
@@ -399,7 +410,17 @@ class Resident:
                 continue
 
             etype = event.get("type")
-            if etype == "assistant":
+            if etype == "system" and event.get("subtype") == "permission_denied":
+                # A blocked tool call -- sudo, most likely, which is the one
+                # thing a lane cannot escalate. Kept for the reply rather
+                # than only logged: silently doing less than was asked is the
+                # failure mode worth naming.
+                note = ((event.get("message") or "").strip()
+                        or f"{event.get('tool_name') or 'a tool'} was denied")
+                if note not in denied:
+                    denied.append(note)
+                self.log(f"[{self.lane.prefix}] permission denied: {note}")
+            elif etype == "assistant":
                 for item in event.get("message", {}).get("content", []):
                     if item.get("type") == "tool_use":
                         on_progress(item)

@@ -218,12 +218,24 @@ LANE_SUDO_RULE = (
 )
 
 
+LANE_ASK_RULE = (
+    "You cannot prompt the user mid-turn -- there is no interactive question "
+    "here, and a turn held open waiting for one blocks the lane. So when a "
+    "choice is genuinely the user's to make, ask it as your reply and end "
+    "the turn; their next message answers it, and you keep full context "
+    "across the two. Do routine judgment calls yourself rather than asking. "
+    "The user can also steer a turn already running by sending another "
+    "message, so a long job need not be broken up to stay correctable. "
+)
+
+
 def lane_system_prompt(lane):
     return (
         LANE_PROMPT_HEADER.format(prefix=lane.prefix)
         + WHATSAPP_FORMAT_RULES
         + WHATSAPP_RELAY_RULE
         + LANE_TAG_RULE
+        + LANE_ASK_RULE
         + LANE_SUDO_RULE
         + ATTACH_INSTRUCTIONS
     )

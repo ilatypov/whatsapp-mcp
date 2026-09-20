@@ -96,6 +96,19 @@ while True:
                           "result": "did " + text + " then " + (extra or "")}),
               flush=True)
         continue
+    if mode in ("denied", "denied_explained"):
+        # A blocked tool call, twice over plus a repeat, then a reply that
+        # either accounts for it or does not -- which is what decides whether
+        # the runner adds a line of its own.
+        print(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {}}]}}), flush=True)
+        for note in ("sudo whoami denied", "sudo whoami denied", "Write denied"):
+            print(json.dumps({"type": "system", "subtype": "permission_denied",
+                              "tool_name": "Bash", "message": note}), flush=True)
+        said = ("Permission was denied, so nothing ran."
+                if mode == "denied_explained" else "echo: " + text)
+        print(json.dumps({"type": "result", "result": said}), flush=True)
+        continue
     if mode == "crash":
         sys.stderr.write("fake claude fell over\n")
         sys.exit(9)
@@ -213,6 +226,28 @@ class ResidentTest(ResidentTestCase):
     def test_a_line_split_across_reads_is_reassembled(self):
         res = self.resident(mode="split")
         self.assertEqual(res.ask("hello", lambda item: None), "echo: hello")
+
+    def test_a_blocked_tool_call_is_named_in_the_reply(self):
+        res = self.resident(mode="denied")
+        reply = res.ask("hello", lambda item: None)
+        self.assertIn("echo: hello", reply)
+        self.assertIn("blocked mid-turn", reply)
+        self.assertIn("sudo whoami denied", reply)
+        self.assertIn("Write denied", reply)
+        # The same refusal twice is one refusal to report.
+        self.assertEqual(reply.count("sudo whoami denied"), 1)
+
+    def test_a_reply_that_explains_the_block_gets_no_second_copy(self):
+        res = self.resident(mode="denied_explained")
+        reply = res.ask("hello", lambda item: None)
+        self.assertNotIn("blocked mid-turn", reply)
+
+    def test_denials_do_not_carry_into_the_next_turn(self):
+        res = self.resident(mode="denied")
+        res.ask("one", lambda item: None)
+        self.mode = "plain"
+        res.stop()
+        self.assertNotIn("blocked mid-turn", res.ask("two", lambda item: None))
 
     def test_pidfile_is_written_and_removed(self):
         res = self.resident(prefix="pid")
