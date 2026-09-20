@@ -48,6 +48,15 @@ import lanes
 # idle lanes are not permanently holding a gigabyte.
 IDLE_SECONDS = 30 * 60
 
+# How many residents may be warm at once. One, because this watcher runs under
+# a systemd cgroup with a hard MemoryMax, and a resident (claude plus its MCP
+# children) is a few hundred MB against a direct turn's own few hundred. Two
+# warm lanes would reach the cap and hand the cgroup OOM killer the choice of
+# which turn to destroy. Evicting the least recently used lane instead costs
+# that lane a cold start -- seconds -- and costs it nothing else, since the
+# transcript on disk is the conversation, not the process.
+MAX_RESIDENTS = 1
+
 # One lane turn's wall clock. Generous: a lane turn is project work (greps,
 # file reads, a test run), not a chat reply.
 TURN_TIMEOUT = 900
@@ -445,10 +454,28 @@ class LaneRunner:
 
     def _resident(self, lane):
         res = self.residents.get(lane.prefix)
+        # A dead resident restarts itself on its next turn, so "about to cost
+        # a process" is `not alive`, not `not present` -- make room for that
+        # case too, or an evicted lane coming back would leave two warm.
+        if res is None or not res.alive:
+            self._evict_for(lane.prefix)
         if res is None:
             res = Resident(lane, self.system_prompt_for(lane), self.log)
             self.residents[lane.prefix] = res
         return res
+
+    def _evict_for(self, prefix):
+        """Make room under MAX_RESIDENTS before starting another resident."""
+        while True:
+            warm = [
+                (r.last_used, p)
+                for p, r in self.residents.items()
+                if p != prefix and r.alive
+            ]
+            if len(warm) < MAX_RESIDENTS:
+                return
+            _, oldest = min(warm)
+            self.residents[oldest].stop(f"evicted for {prefix}")
 
     def ask(self, lane, text, on_progress, interjections=None):
         """One lane turn, under the lane's lock.

@@ -310,6 +310,24 @@ class LaneRunnerTest(ResidentTestCase):
         runner.reap_idle(now=time.time())
         self.assertTrue(runner.residents["t"].alive)
 
+    def test_a_second_lane_evicts_the_first(self):
+        # The cgroup cannot hold two residents; the older lane gives way and
+        # pays a cold start next time rather than risking an OOM kill.
+        runner = self.runner()
+        runner.ask(self.lane("t"), "hi", lambda item: None)
+        runner.ask(self.lane("u"), "hi", lambda item: None)
+        self.assertFalse(runner.residents["t"].alive)
+        self.assertTrue(runner.residents["u"].alive)
+
+    def test_an_evicted_lane_comes_back_on_its_next_turn(self):
+        runner = self.runner()
+        runner.ask(self.lane("t"), "hi", lambda item: None)
+        runner.ask(self.lane("u"), "hi", lambda item: None)
+        self.assertEqual(runner.ask(self.lane("t"), "back", lambda item: None),
+                         "echo: back")
+        self.assertTrue(runner.residents["t"].alive)
+        self.assertFalse(runner.residents["u"].alive)
+
 
 class InterjectionTest(ResidentTestCase):
     """Messages that arrive while a turn is already running.
