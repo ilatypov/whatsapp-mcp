@@ -31,8 +31,13 @@ Restart=no
 # Sizing: a busy turn is claude -p (~250MB) + two MCP servers (~120MB) + the
 # watcher (~27MB) ~= 400MB. MemoryHigh throttles and reclaims without killing;
 # MemoryMax is the hard ceiling.
-MemoryHigh=500M
-MemoryMax=700M
+#
+# Raised on 2026-09-20 for the project lanes: a warm resident measured 326MB
+# of RSS sitting idle, on top of a direct turn's own ~415MB, which the old
+# 700M ceiling could not hold. Only one lane is kept warm (MAX_RESIDENTS in
+# lane_runner.py), so this is the whole cost, not a per-lane one.
+MemoryHigh=700M
+MemoryMax=950M
 
 [Install]
 WantedBy=default.target
