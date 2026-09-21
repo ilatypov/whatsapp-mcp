@@ -225,5 +225,139 @@ class LanePromptTest(unittest.TestCase):
         self.assertNotIn("carried forward as plain text", prompt)
 
 
+class McpEscapeTest(unittest.TestCase):
+    """The one prefix that is not a lane: it buys this turn its MCP servers."""
+
+    def test_the_prefix_is_recognized_and_stripped(self):
+        escaped, body = watcher.split_mcp_escape("mcp: what is on my calendar?")
+        self.assertTrue(escaped)
+        self.assertEqual(body, "what is on my calendar?")
+
+    def test_case_and_spacing_do_not_matter(self):
+        self.assertEqual(watcher.split_mcp_escape("MCP : hello"), (True, "hello"))
+
+    def test_anything_else_is_left_verbatim(self):
+        for text in ("https://example.com", "note: buy milk", "vz: hello",
+                     "no colon here", "", None):
+            escaped, body = watcher.split_mcp_escape(text)
+            self.assertFalse(escaped, text)
+            self.assertEqual(body, text or "")
+
+    def test_a_strict_turn_is_told_where_the_local_tools_are(self):
+        prompt = watcher.direct_system_prompt(with_mcp=False)
+        self.assertIn("No MCP servers are loaded", prompt)
+        self.assertIn("gdrive_sync.py", prompt)
+        self.assertIn('"mcp:"', prompt)
+
+    def test_an_escaped_turn_is_told_it_is_the_exception(self):
+        prompt = watcher.direct_system_prompt(with_mcp=True)
+        self.assertIn("This one turn has the MCP servers loaded", prompt)
+        self.assertNotIn("No MCP servers are loaded", prompt)
+
+    def test_both_keep_the_whatsapp_rules(self):
+        for with_mcp in (True, False):
+            prompt = watcher.direct_system_prompt(with_mcp)
+            self.assertIn("Never use single backticks", prompt)
+            self.assertIn("Reply GO to allow this command", prompt)
+
+
+class FakeProc:
+    """Just enough of a `claude -p` to let run_claude finish a turn."""
+
+    def __init__(self, lines):
+        self.stdout = iter(lines)
+        self.stderr = unittest.mock.Mock(read=lambda: "")
+        self.returncode = 0
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+class DirectTurnArgsTest(unittest.TestCase):
+    """What the direct lane actually launches -- strict unless asked."""
+
+    RESULT = '{"type": "result", "result": "ok"}\n'
+
+    def run_turn(self, **kwargs):
+        with unittest.mock.patch("subprocess.Popen",
+                                 return_value=FakeProc([self.RESULT])) as popen:
+            reply = watcher.run_claude("hi", {}, False, lambda _n: None, **kwargs)
+        return popen.call_args[0][0], reply
+
+    def test_an_ordinary_turn_is_strict(self):
+        args, reply = self.run_turn()
+        self.assertIn("--strict-mcp-config", args)
+        self.assertEqual(reply, "ok")
+        self.assertIn("No MCP servers are loaded",
+                      args[args.index("--append-system-prompt") + 1])
+
+    def test_an_escaped_turn_keeps_its_servers(self):
+        args, _reply = self.run_turn(with_mcp=True)
+        self.assertNotIn("--strict-mcp-config", args)
+        self.assertIn("This one turn has the MCP servers loaded",
+                      args[args.index("--append-system-prompt") + 1])
+
+    def test_sudo_stays_blocked_either_way(self):
+        for kwargs in ({}, {"with_mcp": True}):
+            args, _reply = self.run_turn(**kwargs)
+            self.assertIn(watcher.SUDO_DISALLOWED_TOOLS, args)
+
+
+class ToolNoteTest(unittest.TestCase):
+    """Every tool call is reported, not just the four that write files."""
+
+    @staticmethod
+    def use(name, **inp):
+        return {"type": "tool_use", "name": name, "input": inp}
+
+    def test_a_bash_call_prefers_its_description(self):
+        note = watcher.describe_tool_use(
+            self.use("Bash", command="ls -la /tmp", description="List files"))
+        self.assertIn("Bash: List files", note)
+
+    def test_a_read_is_named_by_its_path(self):
+        note = watcher.describe_tool_use(self.use("Read", file_path="/tmp/a.py"))
+        self.assertIn("Read: /tmp/a.py", note)
+
+    def test_a_search_is_named_by_its_pattern(self):
+        self.assertIn("Grep: def route",
+                      watcher.describe_tool_use(self.use("Grep", pattern="def route")))
+        self.assertIn("WebSearch: via rail",
+                      watcher.describe_tool_use(self.use("WebSearch", query="via rail")))
+
+    def test_a_connector_tool_loses_its_prefix(self):
+        note = watcher.describe_tool_use(
+            self.use("mcp__claude_ai_Gmail__search_threads", query="from:john"))
+        self.assertIn("Gmail/search_threads: from:john", note)
+        self.assertNotIn("mcp__", note)
+
+    def test_a_tool_with_nothing_to_say_still_shows_its_name(self):
+        note = watcher.describe_tool_use(self.use("TodoWrite", todos=[]))
+        self.assertIn("TodoWrite", note)
+
+    def test_every_note_is_fenced(self):
+        note = watcher.describe_tool_use(self.use("Read", file_path="/a/b_c.py"))
+        self.assertTrue(note.startswith("```\n") and note.endswith("\n```"))
+
+    def test_a_repeat_of_the_last_note_is_dropped(self):
+        sent = []
+        report = watcher.tool_reporter(sent.append)
+        for _ in range(3):
+            report(self.use("Read", file_path="/tmp/a.py"))
+        report(self.use("Read", file_path="/tmp/b.py"))
+        self.assertEqual(len(sent), 2)
+
+    def test_a_flood_says_so_once_and_goes_quiet(self):
+        sent = []
+        report = watcher.tool_reporter(sent.append)
+        for i in range(watcher.MAX_PROGRESS_NOTES + 10):
+            report(self.use("Read", file_path=f"/tmp/{i}.py"))
+        self.assertEqual(len(sent), watcher.MAX_PROGRESS_NOTES + 1)
+        self.assertIn("log only", sent[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

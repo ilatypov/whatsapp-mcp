@@ -17,6 +17,14 @@ default. If a task genuinely needs one, Claude proposes the exact command and
 asks the user to reply "GO"; only that one follow-up turn drops the block so
 the previously-described command can actually run, then the block re-applies.
 
+Turns run with --strict-mcp-config -- no local MCP servers, none of the
+account's claude.ai connectors -- because this watcher needs none of them
+(it reads the message database itself and posts to the bridge over HTTP),
+and they cost ~190 MB while a turn runs plus ~8k tokens of tool schemas in
+every prompt. A single turn can have them back by being prefixed "mcp:",
+which is the only way to reach a connector with no local equivalent
+(Calendar, Wolfram, Courtroom5).
+
 Replies are prefixed "[claude] " and that prefix is used to make sure the
 watcher never reacts to its own messages (self-chat is always is_from_me=1,
 so that flag alone can't distinguish prompt from reply).
@@ -106,6 +114,12 @@ AFFIRMATIVE_RE = re.compile(
 # Bash allowlist -- prompt-only restrictions proved unreliable earlier.
 SUDO_DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 
+# Every direct turn runs --strict-mcp-config; this prefix buys one that does
+# not. Deliberately not sticky and deliberately not a lane: it is a property
+# of a single turn, not of a conversation, and a lane's MCP setting is fixed
+# when its resident starts, so an escaped turn is always answered here.
+MCP_ESCAPE_PREFIX = "mcp"
+
 # Where "home" is, for the transit and ride answers in the prompt below.
 # This chat is the owner's own, so it takes the plain environment pair rather
 # than a watcher-specific one; unset, both tools still answer anything that
@@ -156,7 +170,7 @@ WHATSAPP_RELAY_RULE = (
     "return your answer as normal text output. "
 )
 
-SYSTEM_PROMPT = (
+SYSTEM_PROMPT_BASE = (
     "You are answering messages sent from the user's own WhatsApp self-chat, "
     "which is being used as a remote interface to this Claude Code session. "
     + WHATSAPP_FORMAT_RULES
@@ -218,14 +232,17 @@ LANE_TAG_RULE = (
     "at a glance which project answered -- you do not need to add one. "
 )
 
-# A lane runs with --strict-mcp-config: no local MCP servers and none of the
-# account's claude.ai connectors. That is ~90 MB of resident memory and ~8k
-# tokens of tool schemas off every turn, and lane turns are usually
-# cold-cache, which is exactly when those tokens are paid in full. Nothing a
-# lane needs is lost -- but it has to be told where the replacements are,
-# since the tools it would reach for are simply absent from its list.
-LANE_NO_MCP_RULE = (
-    "No MCP servers are loaded in this lane -- not the whatsapp one, and "
+# Both a lane and an ordinary direct turn run with --strict-mcp-config: no
+# local MCP servers and none of the account's claude.ai connectors. That is
+# ~190 MB of resident memory and ~8k tokens of tool schemas off every turn.
+# Nothing either one needs is lost -- the watcher itself never went through
+# the whatsapp MCP (it reads the sqlite file and posts to the bridge), and
+# mail and Drive have local commands -- but it has to be told where the
+# replacements are, since the tools it would reach for are simply absent
+# from its list.
+def no_mcp_rule(where):
+    return (
+    "No MCP servers are loaded " + where + " -- not the whatsapp one, and "
     "none of the claude.ai connectors (Gmail, Drive, Calendar, Wolfram and "
     "the rest). Do not plan around a tool whose name starts with mcp__; it "
     "is not there. What you would have used them for has a local command "
@@ -243,6 +260,37 @@ LANE_NO_MCP_RULE = (
     "of them describes is available to you. If a task genuinely needs a "
     "connector with no local equivalent -- Calendar is the real one -- say "
     "so in your reply rather than improvising around it. "
+    )
+
+
+LANE_NO_MCP_RULE = no_mcp_rule("in this lane")
+
+# The direct lane's own copy, plus the way out of it: one turn, asked for by
+# name. A connector is worth having back now and then -- Calendar, Wolfram,
+# Courtroom5 have no local stand-in -- and the cost of loading them is paid
+# per turn, so it is the user's to spend when they want it.
+DIRECT_NO_MCP_RULE = no_mcp_rule("on this turn") + (
+    "The user can get them back for a single turn by prefixing a message "
+    "with \"" + MCP_ESCAPE_PREFIX + ":\" -- so if a task genuinely needs a "
+    "connector, say which one and say that prefix, rather than working "
+    "around it. "
+)
+
+# ...and what that turn is told instead. It is the exception, so it says so:
+# the connectors cost memory and ~8k tokens of schemas, and the next message
+# is strict again unless it asks for this too.
+DIRECT_WITH_MCP_RULE = (
+    "This one turn has the MCP servers loaded -- the local whatsapp one and "
+    "the account's claude.ai connectors (Gmail, Drive, Calendar, Wolfram, "
+    "PubMed, Courtroom5 and the rest) -- because the user prefixed their "
+    "message with \"" + MCP_ESCAPE_PREFIX + ":\". Ordinary turns here run "
+    "without them, so use what you were asked for and put the answer in "
+    "your reply: the next message is strict again unless it carries the "
+    "same prefix, and nothing of a connector's output survives except what "
+    "you write down. The local commands are still the better route for "
+    "anything they cover -- mail through ~/mail/bin, Drive through "
+    "~/spells/bin/gdrive_sync.py, WhatsApp history through the sqlite file "
+    "at " + DB_PATH + ". "
 )
 
 
@@ -282,6 +330,14 @@ LANE_GENERATED_FILE_RULE = (
     "went. If something really is a throwaway and you would rather it did "
     "not land in a working tree at all, " + ATTACH_DIR + " is there for it. "
 )
+
+
+def direct_system_prompt(with_mcp=False):
+    """The direct lane's prompt. Only the MCP paragraph differs: the turn
+    either has the connectors loaded, or has been told where the local
+    replacements are."""
+    return SYSTEM_PROMPT_BASE + "\n" + (
+        DIRECT_WITH_MCP_RULE if with_mcp else DIRECT_NO_MCP_RULE)
 
 
 def lane_system_prompt(lane):
@@ -353,18 +409,49 @@ def save_state(state):
     _save_state(STATE_PATH, state)
 
 
-PROGRESS_TOOLS = {"Bash", "Edit", "Write", "NotebookEdit"}
+# Where each tool keeps the one thing worth naming in a progress note. Tried
+# in order, so Bash shows its description rather than a long command line,
+# and anything not listed here -- a skill, a connector tool -- still gets a
+# note from whichever of these keys it happens to carry.
+TOOL_DETAIL_KEYS = (
+    "description", "command", "file_path", "notebook_path", "path",
+    "pattern", "query", "url", "skill", "subagent_type", "prompt", "name",
+)
+
+# How many notes one turn may send before the rest are left to the log. Every
+# call is logged either way; this only bounds what arrives as WhatsApp
+# messages, since a turn that reads thirty files would otherwise bury its own
+# answer under thirty notifications.
+MAX_PROGRESS_NOTES = 20
+
+
+def tool_display_name(name):
+    """mcp__claude_ai_Gmail__search_threads -> Gmail/search_threads.
+
+    The raw names are long enough to wrap on a phone and the prefix carries
+    no information once you know a connector answered.
+    """
+    if not name.startswith("mcp__"):
+        return name
+    parts = name[len("mcp__"):].split("__")
+    if len(parts) < 2:
+        return name
+    server = parts[0]
+    if server.startswith("claude_ai_"):
+        server = server[len("claude_ai_"):]
+    return f"{server}/{'__'.join(parts[1:])}"
 
 
 def describe_tool_use(item):
     name = item.get("name", "?")
     tool_input = item.get("input", {}) or {}
-    if name == "Bash":
-        detail = tool_input.get("description") or tool_input.get("command", "")
-    elif name in ("Edit", "Write", "NotebookEdit"):
-        detail = tool_input.get("file_path") or tool_input.get("notebook_path", "")
-    else:
-        detail = ""
+    detail = ""
+    for key in TOOL_DETAIL_KEYS:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            detail = value
+            break
+    name = tool_display_name(name)
     detail = " ".join(detail.split())[:120]
     # A progress note is a turn with no prose in it -- just a tool call. Fence
     # it: WhatsApp leaves nothing inside a fence interpreted, so the paths and
@@ -374,6 +461,32 @@ def describe_tool_use(item):
     # would split a path across lines and cost the one-tap copy.
     body = f"→ {name}: {detail}" if detail else f"→ {name}"
     return "```\n" + body + "\n```"
+
+
+def tool_reporter(on_progress):
+    """Wraps on_progress so a turn reports every tool it uses.
+
+    Two guards, both about the chat rather than about the tools: a repeat of
+    the note just sent is dropped (a retried command reads as a duplicate
+    message, not as news), and past MAX_PROGRESS_NOTES the turn says so once
+    and goes quiet rather than filling the thread.
+    """
+    seen = {"count": 0, "last": None}
+
+    def report(item):
+        note = describe_tool_use(item)
+        seen["count"] += 1
+        if note == seen["last"]:
+            return
+        seen["last"] = note
+        if seen["count"] > MAX_PROGRESS_NOTES:
+            if seen["count"] == MAX_PROGRESS_NOTES + 1:
+                on_progress("(still working -- further tool calls are in the "
+                            "log only, to keep this from flooding the chat)")
+            return
+        on_progress(note)
+
+    return report
 
 
 def render_turns(history):
@@ -430,7 +543,8 @@ def summarize_session(state):
         return None
 
 
-def run_claude(message, state, allow_sudo_this_turn, on_progress):
+def run_claude(message, state, allow_sudo_this_turn, on_progress,
+               with_mcp=False):
     if state.get("summary"):
         message = (
             f"(Context was reset earlier to save tokens. Summary of the "
@@ -445,8 +559,15 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
         "--permission-mode", "bypassPermissions",
         "--output-format", "stream-json",
         "--verbose",
-        "--append-system-prompt", SYSTEM_PROMPT,
+        "--append-system-prompt", direct_system_prompt(with_mcp),
     ]
+    if not with_mcp:
+        # No MCP unless this turn asked for it: the whatsapp server and the
+        # claude.ai connectors together are ~190 MB of resident memory while
+        # a turn runs and ~8k tokens of tool schemas in every prompt, and
+        # this watcher calls none of them -- it reads the message database
+        # itself and posts to the bridge over HTTP.
+        args.append("--strict-mcp-config")
     if not allow_sudo_this_turn:
         args += ["--disallowedTools", SUDO_DISALLOWED_TOOLS]
     # No -r/--session-id: every turn is a fresh, stateless `claude -p`
@@ -454,6 +575,7 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
     # does to answer `message`) runs inside it -- none of that carries into
     # the next turn's context, only the plain-text history above does.
 
+    report_tool = tool_reporter(on_progress)
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     deadline = time.time() + CLAUDE_TIMEOUT
     final_text = None
@@ -491,8 +613,8 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
             etype = event.get("type")
             if etype == "assistant":
                 for item in event.get("message", {}).get("content", []):
-                    if item.get("type") == "tool_use" and item.get("name") in PROGRESS_TOOLS:
-                        on_progress(describe_tool_use(item))
+                    if item.get("type") == "tool_use":
+                        report_tool(item)
                     elif item.get("type") == "text" and item.get("text", "").strip():
                         last_text = item["text"].strip()
             elif etype == "rate_limit_event":
@@ -525,6 +647,19 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
     if final_text:
         auth_alert.report_failure_from_watcher(final_text)
     return with_rate(final_text or "(no response)")
+
+
+def split_mcp_escape(text):
+    """(True, rest) when this message asked for its MCP servers back.
+
+    Same shape as a lane prefix and checked before one, but it is not a lane
+    and does not stick: it says something about this turn only. Anything else
+    -- a bare URL, a "note:" -- is returned untouched, as split_prefix does.
+    """
+    head, sep, rest = (text or "").partition(":")
+    if sep and head.strip().lower() == MCP_ESCAPE_PREFIX:
+        return True, rest.strip()
+    return False, (text or "")
 
 
 def route(content, state, lane_table):
@@ -617,9 +752,7 @@ def run_lane(runner, lane, message, on_progress, interjections=None):
     session, so everything said before is already in it. Nothing about the
     turn is recorded back in state either -- the transcript is the record.
     """
-    def on_tool(item):
-        if item.get("name") in PROGRESS_TOOLS:
-            on_progress(describe_tool_use(item))
+    on_tool = tool_reporter(on_progress)
 
     try:
         reply = runner.ask(lane, message, on_tool, interjections)
@@ -724,7 +857,16 @@ def main():
                     # Re-read the map every message so adding a lane
                     # takes hold without restarting the watcher.
                     lane_table = lanes.load_lanes()
+                    with_mcp, content = split_mcp_escape(content)
                     key, body, lane = route(content, state, lane_table)
+                    if with_mcp and lane is not None:
+                        # A lane's resident was started strict and cannot
+                        # be talked out of it mid-life, so an escaped turn is
+                        # answered here instead. The answer then lives in the
+                        # direct history, so the stickiness follows it: a
+                        # follow-up question belongs where the answer is.
+                        key, lane = "d", None
+                        state["last_lane"] = key
                     tag = f"{lane.tag} " if lane else ""
 
                     prompt = body
@@ -735,7 +877,8 @@ def main():
                         note = media_note(msg_id, media_type, filename)
                         prompt = f"{note}\n{prompt}".strip()
 
-                    log(f"New message [{msg_id}] -> {key}: {prompt[:200]}")
+                    log(f"New message [{msg_id}] -> {key}"
+                        f"{' +mcp' if with_mcp else ''}: {prompt[:200]}")
 
                     allow_sudo = bool(state.get("pending_sudo_confirmation")) and content and AFFIRMATIVE_RE.match(content)
                     state["pending_sudo_confirmation"] = False
@@ -766,7 +909,8 @@ def main():
                         # past it below, so nothing needs to remember it.
                         answered.discard(msg_id)
                     else:
-                        reply = run_claude(prompt, state, allow_sudo, on_progress)
+                        reply = run_claude(prompt, state, allow_sudo,
+                                           on_progress, with_mcp=with_mcp)
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)
 
                     if lane is None:
