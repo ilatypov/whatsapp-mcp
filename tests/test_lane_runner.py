@@ -178,6 +178,7 @@ class ResidentTestCase(unittest.TestCase):
         self.fake = root / "fake_claude.py"
         self.fake.write_text(FAKE_CLAUDE)
         self.logged = []
+        self.claude_argv = None
 
         real_popen = subprocess.Popen
         test = self
@@ -186,6 +187,7 @@ class ResidentTestCase(unittest.TestCase):
             # Anything else a test happens to run is left alone; only the
             # resident's own "claude ..." argv is redirected.
             if args and args[0] == "claude":
+                test.claude_argv = list(args)
                 args = [sys.executable, str(test.fake), test.mode]
                 kwargs["cwd"] = test.tmp.name
             return real_popen(args, **kwargs)
@@ -211,6 +213,14 @@ class ResidentTestCase(unittest.TestCase):
 
 
 class ResidentTest(ResidentTestCase):
+    def test_the_resident_runs_without_any_mcp_server(self):
+        # A lane's tools are the local commands its prompt names, not the
+        # whatsapp server or the account's connectors -- and an argv that
+        # quietly lost this flag would cost memory and tokens silently.
+        res = self.resident()
+        res.ask("hi", lambda ev: None)
+        self.assertIn("--strict-mcp-config", self.claude_argv)
+
     def test_a_turn_returns_the_result_event(self):
         res = self.resident()
         self.assertEqual(res.ask("hello", lambda item: None), "echo: hello")
