@@ -26,3 +26,10 @@ var/
 # The friend roster: real people, their numbers and their chats.
 # bin/wadraft writes it; friends.example.json is the template.
 friends.json
+
+# The chat briefings the friend watcher reads off real conversations --
+# names, addresses, case numbers. friend_ai_watcher.py rebuilds them.
+friend_chat_briefs.json
+
+# The compiled bridge binary (go build -o whatsapp-bridge).
+whatsapp-bridge/whatsapp-bridge
