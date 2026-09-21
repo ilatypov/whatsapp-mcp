@@ -38,7 +38,7 @@ class DraftQueueTests(unittest.TestCase):
         self.assertEqual(drafts.pending(), [])
 
     def test_add_assigns_sequential_ids_and_keeps_them_pending(self):
-        first = drafts.add("a@lid", "Anna", "привет", prefix="[ИИ] ")
+        first = drafts.add("a@lid", "Anna", "привет", prefix="[ии] ")
         second = drafts.add("b@lid", "Bob", "hi", prefix="[ai] ")
         self.assertEqual([first["id"], second["id"]], ["d1", "d2"])
         self.assertEqual([d["id"] for d in drafts.pending()], ["d1", "d2"])
@@ -132,7 +132,7 @@ class WatcherDecisionTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         queued = drafts.pending()
         self.assertEqual([d["text"] for d in queued], ["да, дома"])
-        self.assertEqual(queued[0]["prefix"], "[ИИ] ")
+        self.assertEqual(queued[0]["prefix"], "[ии] ")
         self.assertEqual(queued[0]["trigger"]["id"], "MSGID")
 
     def test_a_1to1_on_autopilot_sends_with_the_language_tag(self):
