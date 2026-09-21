@@ -428,12 +428,6 @@ def save_state(state):
     _save_state(STATE_PATH, state)
 
 
-# How many notes one turn may send before the rest are left to the log. Every
-# call is logged either way; this only bounds what arrives as WhatsApp
-# messages, since a turn that reads thirty files would otherwise bury its own
-# answer under thirty notifications.
-MAX_PROGRESS_NOTES = 20
-
 # What each tool is *doing*, as a phrase someone reading the chat can follow.
 # The value is (verb, key): the verb says the task, the key names the one
 # argument worth showing with it -- a path, a pattern, a url. A note is meant
@@ -579,24 +573,19 @@ def describe_tool_use(item):
 def tool_reporter(on_progress):
     """Wraps on_progress so a turn reports every tool it uses.
 
-    Two guards, both about the chat rather than about the tools: a repeat of
-    the note just sent is dropped (a retried command reads as a duplicate
-    message, not as news), and past MAX_PROGRESS_NOTES the turn says so once
-    and goes quiet rather than filling the thread.
+    Every call gets its note, however long the turn runs: the notes are how
+    the user follows a turn, so going quiet partway through is worse than a
+    busy thread. The one guard is about the chat rather than the tools -- a
+    repeat of the note just sent is dropped, since a retried command reads as
+    a duplicate message, not as news.
     """
-    seen = {"count": 0, "last": None}
+    seen = {"last": None}
 
     def report(item):
         note = describe_tool_use(item)
-        seen["count"] += 1
         if note == seen["last"]:
             return
         seen["last"] = note
-        if seen["count"] > MAX_PROGRESS_NOTES:
-            if seen["count"] == MAX_PROGRESS_NOTES + 1:
-                on_progress("(still working -- further tool calls are in the "
-                            "log only, to keep this from flooding the chat)")
-            return
         on_progress(note)
 
     return report
