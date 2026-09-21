@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -112,6 +113,37 @@ class TranscriptTest(unittest.TestCase):
         rows = [as_row(msg(1, 1, "look", media_type="image", filename="dog.jpg"))]
         out = chat_brief.format_transcript(rows, speaker, describe=False)
         self.assertIn("[attached image: dog.jpg]", out)
+
+    def test_zero_media_opens_nothing(self):
+        """The cheapest setting still names the file -- it just never opens it.
+
+        Describing an attachment is a model call apiece, so max_media=0 is the
+        knob for a chat that is not worth that; it must not reach the network.
+        """
+        calls = []
+        rows = [as_row(msg(1, 1, "look", media_type="image", filename="dog.jpg"))]
+        with mock.patch.object(chat_brief, "download_media",
+                               side_effect=lambda *a: calls.append(a)):
+            out = chat_brief.format_transcript(rows, speaker, chat_jid="c@s",
+                                               max_media=0)
+        self.assertEqual(calls, [])
+        self.assertIn("[attached image: dog.jpg]", out)
+
+    def test_brief_media_is_described_by_the_cheap_model(self):
+        """Backlog reading picks the model rather than taking the CLI default."""
+        seen = {}
+
+        def fake_describe(_id, path, media_type, log_path, model=None):
+            seen["model"] = model
+            return "a dog"
+
+        rows = [as_row(msg(1, 1, "look", media_type="image", filename="dog.jpg"))]
+        with mock.patch.object(chat_brief, "download_media",
+                               return_value={"success": True, "path": "/tmp/d.jpg"}), \
+             mock.patch.object(chat_brief, "describe_media", fake_describe):
+            out = chat_brief.format_transcript(rows, speaker, chat_jid="c@s")
+        self.assertEqual(seen["model"], chat_brief.CLAUDE_MODEL)
+        self.assertIn("a dog", out)
 
     def test_the_character_cap_keeps_the_recent_end(self):
         rows = [as_row(msg(i, 1, f"line{i}" + "x" * 50)) for i in range(100)]
