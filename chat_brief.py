@@ -50,6 +50,10 @@ MAX_CHARS = 120_000
 # drift is a briefing about somebody else.
 STALE_DAYS = 45
 CLAUDE_TIMEOUT = 900
+# Same model the watcher drafts with (friend_ai_watcher.CLAUDE_MODEL), and
+# the same override, so a chat is read and answered by one model rather than
+# briefed by one and drafted by another.
+CLAUDE_MODEL = os.environ.get("WHATSAPP_FRIENDS_MODEL", "").strip() or "sonnet"
 
 BRIEF_PROMPT = """Below is a transcript of a WhatsApp conversation between {owner} and {audience}, covering the last {days} days ({count} messages). You are reading it once so that a future assistant, drafting replies in this chat, knows what it is walking into.
 
@@ -214,13 +218,15 @@ def format_transcript(rows, speaker_for, chat_jid=None, describe=True,
     return transcript
 
 
-def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT):
+def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
+              model=None):
     """One throwaway `claude -p` over the transcript. Returns text or None."""
     prompt = BRIEF_PROMPT.format(owner=owner, audience=audience, days=days,
                                  count=count, transcript=transcript)
     try:
         result = subprocess.run(
-            ["claude", "-p", prompt, "--output-format", "json"],
+            ["claude", "-p", prompt, "--model", model or CLAUDE_MODEL,
+             "--output-format", "json"],
             capture_output=True, text=True, timeout=timeout,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):

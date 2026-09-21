@@ -10,6 +10,7 @@ what is actually under test is the decision: draft it, send it, or fall
 back to a draft when sending fails.
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -179,6 +180,25 @@ class WatcherDecisionTests(unittest.TestCase):
         with self.answer("привет"):
             self.w.handle_message(self.roster, chat, self.ROW)
         self.assertEqual(self.sent[0][0][1], "[ai] ")
+
+    def test_the_drafting_turn_names_the_model_it_runs_on(self):
+        # Many chats, short pieces of writing: the drafting turn runs on
+        # Sonnet rather than on whatever `claude -p` would pick by default.
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stdout = json.dumps({"result": "SKIP"})
+
+        chat = friends.FriendChat("a@lid", label="Anna", kind="dm", mode="draft")
+        with unittest.mock.patch.object(
+                self.w.subprocess, "run",
+                lambda cmd, **k: (seen.update(cmd=cmd), Done())[1]):
+            self.w.classify_and_answer(chat, "Anna", "Anna", "привет", "", "", "", "")
+        cmd = seen["cmd"]
+        self.assertIn("--model", cmd)
+        self.assertEqual(cmd[cmd.index("--model") + 1], self.w.CLAUDE_MODEL)
+        self.assertEqual(self.w.CLAUDE_MODEL, "sonnet")
 
     def test_the_self_chat_notice_is_tagged_so_the_direct_watcher_skips_it(self):
         # The notice lands in the owner's own chat, which another watcher is
