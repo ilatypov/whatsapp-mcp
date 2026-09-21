@@ -134,10 +134,30 @@ class InterjectionTest(unittest.TestCase):
         self.assertEqual(extra, [])
         self.assertEqual(answered, set())
 
-    def test_media_waits_for_a_turn_of_its_own(self):
-        # It needs a download and a description first, and that is not work
-        # to do while a resident is filling a pipe nobody is reading.
-        extra, answered = self.collect([row("m1", "look at this", media_type="image")])
+    def test_media_steers_the_running_turn_too(self):
+        # "no, this one instead" with a photo attached is most of what an
+        # attachment mid-turn ever means, so it is described and fed in.
+        with unittest.mock.patch.object(watcher, "media_note",
+                                        lambda *a, **k: "[a photo of a bus]"):
+            extra, answered = self.collect(
+                [row("m1", "look at this", media_type="image")])
+        self.assertEqual(extra, ["[a photo of a bus]\nlook at this"])
+        self.assertEqual(answered, {"m1"})
+
+    def test_media_with_no_caption_is_still_fed_in(self):
+        with unittest.mock.patch.object(watcher, "media_note",
+                                        lambda *a, **k: "[a photo of a bus]"):
+            extra, _ = self.collect([row("m1", "", media_type="image")])
+        self.assertEqual(extra, ["[a photo of a bus]"])
+
+    def test_another_lanes_media_is_left_alone(self):
+        # And left alone *before* the download: describing a photo costs a
+        # whole claude call, and this one is not ours to answer.
+        def boom(*a, **k):
+            raise AssertionError("described media for another lane")
+        with unittest.mock.patch.object(watcher, "media_note", boom):
+            extra, answered = self.collect(
+                [row("m1", "ym: is this the right scan?", media_type="image")])
         self.assertEqual(extra, [])
         self.assertEqual(answered, set())
 
