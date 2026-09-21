@@ -34,6 +34,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 import auth_alert
+import chat_brief
 import drafts
 import friends
 from friends import is_ai_message, load_roster
@@ -89,6 +90,11 @@ NOTIFY_JID = os.environ.get("WHATSAPP_DIRECT_CHAT_JID", "").strip()
 NOTIFY_PREFIX = "[claude] [draft] "
 NOTIFY = os.environ.get("WHATSAPP_FRIENDS_NOTIFY", "1").strip() not in ("0", "no", "off")
 
+# Read a newly watched chat's recent past once and carry the briefing in every
+# later prompt (chat_brief.py). Off, the watcher starts blind on a chat added
+# without `wadraft brief`.
+AUTOBRIEF = os.environ.get("WHATSAPP_FRIENDS_AUTOBRIEF", "1").strip() not in ("0", "no", "off")
+
 OWNER = os.environ.get("WHATSAPP_FRIENDS_OWNER", "").split("/")[0].strip() \
     or os.environ.get("WHATSAPP_FAMILY_OWNER", "").split("/")[0].strip() \
     or "the chat owner"
@@ -118,7 +124,7 @@ ALLOWED_TOOLS = "Read WebFetch " + " ".join(
 CLASSIFY_PROMPT = """You are writing a reply on behalf of {owner} in a WhatsApp conversation with {audience}. You are not a separate personality in the room and not a mascot: you write what {owner} would plausibly write, in {owner}'s voice, and every reply you produce is tagged as machine-written so nobody is deceived about it.
 
 {chat_note}
-
+{brief_note}
 Recent history of this conversation (oldest first):
 {history}
 
@@ -324,6 +330,36 @@ def maybe_fetch_referenced_media(chat, content, history_rows, limit=2):
             + "\n".join(notes) + "\n")
 
 
+def ensure_brief(roster, chat, audience):
+    """Build this chat's briefing if it has none, or if the one it has is old.
+
+    Lazy rather than only at watch time, so a chat added before briefs existed
+    -- or one whose briefing has aged past chat_brief.STALE_DAYS -- picks one
+    up on its next message instead of needing the owner to ask.
+    """
+    if not AUTOBRIEF:
+        return
+    record = chat_brief.get_brief(chat.jid)
+    if record and not chat_brief.is_stale(record):
+        return
+    why = "no briefing yet" if not record else "briefing has gone stale"
+    log(f"Reading recent history of {chat.label} ({why}) -- this takes a minute")
+    try:
+        built = chat_brief.build_brief(
+            chat.jid, OWNER, audience,
+            lambda sender, mine: speaker_name(roster, chat, sender, mine),
+            log_path=LOG_PATH,
+        )
+    except Exception as e:
+        log(f"Could not brief {chat.label}: {e}")
+        return
+    if built.get("text"):
+        log(f"Briefed {chat.label} from {built['messages']} messages "
+            f"over {built['days']} days")
+    else:
+        log(f"No briefing for {chat.label}: {built.get('reason', 'unknown')}")
+
+
 def classify_and_answer(chat, who, audience, content, history, media_note,
                         past_media_note, quoted_note):
     autopilot = chat.may_autopilot
@@ -332,6 +368,7 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     if chat.kind == "group":
         audience_note += " " + GROUP_NOTE.format(owner=OWNER)
     chat_note = f"About this conversation: {chat.notes}" if chat.notes else ""
+    brief = chat_brief.brief_note(chat.jid)
     tools_note = (
         f"You can look up bus and train times from a local copy of the "
         f"timetables. {TRANSIT_INSTRUCTIONS} {RAIL_INSTRUCTIONS}{HOME_NOTE} "
@@ -350,7 +387,7 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         owner=OWNER, audience=audience, who=who,
         content=content.replace('"', "'"),
         history=history, media_note=media_note, past_media_note=past_media_note,
-        quoted_note=quoted_note, chat_note=chat_note,
+        quoted_note=quoted_note, chat_note=chat_note, brief_note=brief,
         audience_note=audience_note, tools_note=tools_note,
     )
     try:
@@ -448,6 +485,7 @@ def handle_message(roster, chat, row):
     else:
         who = chat.label
 
+    ensure_brief(roster, chat, audience)
     quoted_note = resolve_quoted_message(roster, chat, quoted_message_id)
     media_note = build_media_note(chat.jid, msg_id, media_type)
     history_rows = _fetch_history(chat.jid, ts, HISTORY_LIMIT)
