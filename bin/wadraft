@@ -5,6 +5,7 @@
     wadraft find <text>            chats on the phone, to add one
     wadraft watch <jid|text>       start watching a chat
     wadraft unwatch <name>         stop
+    wadraft brief <name>           the briefing read off its recent history
     wadraft mode <name> <mode>     off | draft | auto  (auto is 1:1 only)
     wadraft lang <name> <code>     auto | ru | uk | en | ...
     wadraft person <name> ...      record who a number belongs to
@@ -26,6 +27,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import chat_brief
 import drafts
 import friend_lookup
 import friends
@@ -114,6 +116,13 @@ def cmd_watch(args, roster):
     print(f"Watching {chat.label} [{chat.kind}/{chat.mode}] -- {jid}")
     print(f"  replies signed {friends.prefix_for(detected).strip()} "
           f"({'pinned ' + chat.lang if chat.lang != 'auto' else 'detected ' + detected})")
+    if not args.no_brief:
+        record = build_chat_brief(roster, chat, days=args.days)
+        if record.get("text"):
+            print(f"  read {record['messages']} messages over "
+                  f"{record['days']} days for background")
+        else:
+            print(f"  no background: {record.get('reason', 'unknown')}")
     if kind == "dm" and args.person:
         phones = friend_lookup.counterpart_phones(jid)
         roster.people[args.person] = Person(args.person, phones=phones, dm=jid)
@@ -121,10 +130,63 @@ def cmd_watch(args, roster):
         print(f"  {args.person}: {', '.join(phones) or 'no numbers seen yet'}")
 
 
+def speaker_for(roster, chat):
+    """Name a line's author for the briefing, the way the watcher does.
+
+    The owner by name, a known person by theirs, the other party in a 1:1 by
+    the chat label, and anyone else in a group by the tail of their number.
+    """
+    owner = os.environ.get("WHATSAPP_FRIENDS_OWNER", "").split("/")[0].strip() \
+        or os.environ.get("WHATSAPP_FAMILY_OWNER", "").split("/")[0].strip() \
+        or "the chat owner"
+
+    def name(sender, is_from_me):
+        if is_from_me:
+            return owner
+        for person in roster.people.values():
+            if str(sender) in person.phones:
+                return person.name
+        if chat.kind == "dm":
+            return chat.label
+        return f"someone (…{str(sender)[-4:]})"
+    return name
+
+
+def build_chat_brief(roster, chat, days=None):
+    owner = os.environ.get("WHATSAPP_FRIENDS_OWNER", "").split("/")[0].strip() \
+        or "the chat owner"
+    audience = chat.label if chat.kind == "dm" else f'the group "{chat.label}"'
+    print(f"  reading the last {days or chat_brief.DEFAULT_DAYS} days of "
+          f"{chat.label} -- a minute or two...")
+    return chat_brief.build_brief(
+        chat.jid, owner, audience, speaker_for(roster, chat),
+        days=days or chat_brief.DEFAULT_DAYS,
+    )
+
+
+def cmd_brief(args, roster):
+    chat = one_chat(roster, args.target)
+    if args.rebuild or args.days:
+        record = build_chat_brief(roster, chat, days=args.days)
+        if not record.get("text"):
+            die(f"No briefing: {record.get('reason', 'unknown')}")
+    else:
+        record = chat_brief.get_brief(chat.jid)
+        if not record:
+            die(f"No briefing for {chat.label} yet -- "
+                f"run: wadraft brief {chat.label} --rebuild")
+    stale = " (stale)" if chat_brief.is_stale(record) else ""
+    print(f"{chat.label}: {record['messages']} messages over {record['days']} "
+          f"days, read {record['built_at'][:16]}{stale}")
+    print()
+    print(record["text"])
+
+
 def cmd_unwatch(args, roster):
     chat = one_chat(roster, args.target)
     del roster.chats[chat.jid]
     roster.save()
+    chat_brief.drop_brief(chat.jid)
     print(f"Stopped watching {chat.label}.")
 
 
@@ -313,9 +375,17 @@ def build_parser():
     w.add_argument("--mode", choices=friends.MODES); w.add_argument("--lang")
     w.add_argument("--alias", action="append"); w.add_argument("--notes")
     w.add_argument("--person", help="record the other party under this name")
+    w.add_argument("--days", type=int, help="days of history to read for background")
+    w.add_argument("--no-brief", action="store_true",
+                   help="start without reading the chat's recent history")
     w.set_defaults(fn=cmd_watch)
 
     u = sub.add_parser("unwatch"); u.add_argument("target"); u.set_defaults(fn=cmd_unwatch)
+
+    b = sub.add_parser("brief"); b.add_argument("target")
+    b.add_argument("--rebuild", action="store_true")
+    b.add_argument("--days", type=int)
+    b.set_defaults(fn=cmd_brief)
 
     m = sub.add_parser("mode"); m.add_argument("target"); m.add_argument("mode")
     m.set_defaults(fn=cmd_mode)

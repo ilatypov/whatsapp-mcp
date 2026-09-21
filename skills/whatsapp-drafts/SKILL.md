@@ -29,11 +29,33 @@ wadraft drop <id> [reason]
 wadraft who <name>
 wadraft find <text>
 wadraft watch <jid|text> [--label L] [--mode draft|auto] [--lang ru] [--person Name]
+                         [--days 30] [--no-brief]
 wadraft unwatch <name>
+wadraft brief <name> [--rebuild] [--days 90]
 wadraft mode <name> off|draft|auto
 wadraft lang <name> auto|ru|uk|en
 wadraft person <name> [--phone N] [--alias A] [--dm <jid>] [--from-chat <name>]
 ```
+
+## What a newly watched chat knows
+
+Watching a chat reads its last 30 days once -- attachments opened and
+described along the way -- and keeps a few hundred words of background that
+ride along in every later draft for that chat. A thin month is widened
+automatically (up to a year) rather than briefed on four messages, and the
+read is capped by message count, attachments opened and raw size, so a busy
+group cannot run away with it.
+
+It takes a minute or two at watch time, and `watch` says how much it read.
+Pass `--days N` for a wider first read, or `--no-brief` to skip it. Afterwards
+`wadraft brief <name>` prints what it understood -- worth doing once, since
+it is the only look at what the drafts are being grounded in -- and
+`--rebuild` re-reads. A chat that was watched before this existed picks up a
+briefing on its next message; so does one whose briefing has aged past 45
+days. Dropping a chat drops its briefing.
+
+The briefing is background, not news: it is the chat as of the day it was
+read, and the drafting prompt says so.
 
 ## Reviewing a draft
 

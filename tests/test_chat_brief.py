@@ -1,0 +1,208 @@
+"""Tests for chat_brief.py -- the one-time reading of a chat's recent past.
+
+Plain unittest, no third-party dependency. Run with:
+    python3 -m unittest discover -s tests
+from the repo root.
+
+Nothing here touches the real message store or the real briefs file: each
+test builds a throwaway sqlite database in a temporary directory, and the
+summarizing `claude -p` call is replaced with a stub, so no test spends a
+token or depends on who this machine happens to be talking to.
+"""
+
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import chat_brief  # noqa: E402
+
+NOW = datetime(2026, 9, 21, 12, 0, tzinfo=timezone.utc)
+
+
+def make_db(path, rows):
+    con = sqlite3.connect(path)
+    con.execute(
+        "create table messages (id text, chat_jid text, sender text, content text,"
+        " timestamp text, is_from_me integer, media_type text, filename text,"
+        " quoted_message_id text, edited_at text)"
+    )
+    con.executemany(
+        "insert into messages (id, chat_jid, sender, content, timestamp,"
+        " is_from_me, media_type, filename) values (?,?,?,?,?,?,?,?)", rows)
+    con.commit()
+    con.close()
+
+
+def msg(i, days_ago, content="hello", jid="c@s", sender="1", mine=0,
+        media_type=None, filename=None):
+    ts = (NOW - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S+00:00")
+    return (f"m{i}", jid, sender, content, ts, mine, media_type, filename)
+
+
+def as_row(m):
+    """An insert tuple in the order the brief's own select returns it."""
+    return (m[0], m[2], m[3], m[4], m[5], m[6], m[7])
+
+
+def speaker(sender, is_from_me):
+    return "Owner" if is_from_me else "Friend"
+
+
+class WindowTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = str(Path(self.tmp.name) / "messages.db")
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_window_keeps_only_the_last_month(self):
+        make_db(self.db, [msg(1, 100, "old"), msg(2, 10, "recent"),
+                          msg(3, 1, "newest")])
+        rows = chat_brief.fetch_window("c@s", 30, db_path=self.db, now=NOW)
+        self.assertEqual([r[2] for r in rows], ["recent", "newest"])
+
+    def test_window_trims_from_the_old_end(self):
+        make_db(self.db, [msg(i, 20 - i, f"m{i}") for i in range(10)])
+        rows = chat_brief.fetch_window("c@s", 30, limit=3, db_path=self.db, now=NOW)
+        self.assertEqual([r[2] for r in rows], ["m7", "m8", "m9"])
+
+    def test_other_chats_are_not_read(self):
+        make_db(self.db, [msg(1, 2, "mine"), msg(2, 2, "theirs", jid="other@s")])
+        rows = chat_brief.fetch_window("c@s", 30, db_path=self.db, now=NOW)
+        self.assertEqual([r[2] for r in rows], ["mine"])
+
+    def test_a_thin_month_widens_the_window(self):
+        # Two messages inside the month, plenty just outside it.
+        rows = [msg(i, 2, f"in{i}") for i in range(2)]
+        rows += [msg(100 + i, 60, f"out{i}") for i in range(80)]
+        make_db(self.db, rows)
+        got, days = chat_brief.fetch_for_brief("c@s", 30, db_path=self.db, now=NOW)
+        self.assertGreater(days, 30)
+        self.assertEqual(len(got), 82)
+
+    def test_a_full_month_is_not_widened(self):
+        make_db(self.db, [msg(i, 5, f"m{i}") for i in range(chat_brief.THIN_MESSAGES)])
+        got, days = chat_brief.fetch_for_brief("c@s", 30, db_path=self.db, now=NOW)
+        self.assertEqual(days, 30)
+        self.assertEqual(len(got), chat_brief.THIN_MESSAGES)
+
+    def test_widening_stops_when_there_is_nothing_older(self):
+        make_db(self.db, [msg(1, 2, "only one")])
+        got, days = chat_brief.fetch_for_brief("c@s", 30, db_path=self.db, now=NOW)
+        self.assertEqual(len(got), 1)
+        self.assertLessEqual(days, chat_brief.MAX_DAYS)
+
+
+class TranscriptTest(unittest.TestCase):
+    def test_speakers_and_empty_lines(self):
+        rows = [as_row(m) for m in (msg(1, 1, "hi", mine=1), msg(2, 1, ""),
+                                    msg(3, 1, "there"))]
+        out = chat_brief.format_transcript(rows, speaker, describe=False)
+        self.assertIn("Owner: hi", out)
+        self.assertIn("Friend: there", out)
+        self.assertEqual(len(out.splitlines()), 2)
+
+    def test_an_undescribed_attachment_is_still_named(self):
+        rows = [as_row(msg(1, 1, "look", media_type="image", filename="dog.jpg"))]
+        out = chat_brief.format_transcript(rows, speaker, describe=False)
+        self.assertIn("[attached image: dog.jpg]", out)
+
+    def test_the_character_cap_keeps_the_recent_end(self):
+        rows = [as_row(msg(i, 1, f"line{i}" + "x" * 50)) for i in range(100)]
+        out = chat_brief.format_transcript(rows, speaker, describe=False,
+                                           max_chars=400)
+        self.assertLessEqual(len(out), 400)
+        self.assertIn("line99", out)
+        self.assertNotIn("line0x", out)
+
+
+class BriefStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = str(Path(self.tmp.name) / "briefs.json")
+        self.db = str(Path(self.tmp.name) / "messages.db")
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_round_trip_and_drop(self):
+        chat_brief.save_brief("c@s", {"text": "a briefing", "days": 30,
+                                      "messages": 5, "built_at": NOW.isoformat()},
+                              path=self.path)
+        self.assertEqual(chat_brief.get_brief("c@s", self.path)["text"], "a briefing")
+        self.assertTrue(chat_brief.drop_brief("c@s", self.path))
+        self.assertIsNone(chat_brief.get_brief("c@s", self.path))
+        self.assertFalse(chat_brief.drop_brief("c@s", self.path))
+
+    def test_note_is_empty_without_a_briefing(self):
+        self.assertEqual(chat_brief.brief_note("nobody@s", self.path), "")
+
+    def test_note_carries_the_text_and_says_when_it_was_read(self):
+        chat_brief.save_brief("c@s", {"text": "knows Bob", "days": 30,
+                                      "messages": 5, "built_at": NOW.isoformat()},
+                              path=self.path)
+        note = chat_brief.brief_note("c@s", self.path)
+        self.assertIn("knows Bob", note)
+        self.assertIn("2026-09-21", note)
+
+    def test_staleness(self):
+        fresh = {"built_at": (NOW - timedelta(days=3)).isoformat()}
+        old = {"built_at": (NOW - timedelta(days=200)).isoformat()}
+        self.assertFalse(chat_brief.is_stale(fresh, now=NOW))
+        self.assertTrue(chat_brief.is_stale(old, now=NOW))
+        self.assertTrue(chat_brief.is_stale(None, now=NOW))
+        self.assertTrue(chat_brief.is_stale({"built_at": "not a date"}, now=NOW))
+
+    def test_build_stores_what_the_summarizer_returned(self):
+        make_db(self.db, [msg(i, 3, f"m{i}") for i in range(5)])
+        calls = {}
+
+        def fake(transcript, owner, audience, days, count, timeout=None):
+            calls["transcript"] = transcript
+            calls["audience"] = audience
+            return "Bob's Honda case is open."
+
+        real, chat_brief.summarize = chat_brief.summarize, fake
+        try:
+            record = chat_brief.build_brief(
+                "c@s", "Owner", "Bob", speaker, db_path=self.db,
+                path=self.path, describe=False, now=NOW)
+        finally:
+            chat_brief.summarize = real
+        self.assertEqual(record["text"], "Bob's Honda case is open.")
+        self.assertEqual(record["messages"], 5)
+        self.assertIn("m4", calls["transcript"])
+        self.assertEqual(calls["audience"], "Bob")
+        stored = json.load(open(self.path))
+        self.assertIn("c@s", stored)
+
+    def test_an_empty_window_is_reported_not_stored(self):
+        make_db(self.db, [])
+        record = chat_brief.build_brief(
+            "c@s", "Owner", "Bob", speaker, db_path=self.db,
+            path=self.path, describe=False, now=NOW)
+        self.assertEqual(record["text"], "")
+        self.assertIn("no messages", record["reason"])
+        self.assertFalse(Path(self.path).exists())
+
+    def test_a_failed_summary_is_not_stored(self):
+        make_db(self.db, [msg(1, 2, "hello")])
+        real, chat_brief.summarize = chat_brief.summarize, \
+            lambda *a, **k: None
+        try:
+            record = chat_brief.build_brief(
+                "c@s", "Owner", "Bob", speaker, db_path=self.db,
+                path=self.path, describe=False, now=NOW)
+        finally:
+            chat_brief.summarize = real
+        self.assertEqual(record["text"], "")
+        self.assertIn("failed", record["reason"])
+        self.assertFalse(Path(self.path).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
