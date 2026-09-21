@@ -20,7 +20,7 @@ It is the family watcher's sibling, and deliberately narrower in three ways.
   the attachment makers, Read and WebFetch, and nothing that touches private
   archives.
 
-Its replies are signed in the chat's own language -- "[ИИ] " in a Russian
+Its replies are signed in the chat's own language -- "[ии] " in a Russian
 conversation, "[ШІ] " in a Ukrainian one -- and it skips any message already
 carrying one of those tags, in any language, so it never answers itself or
 another watcher (friends.AI_TAG_RE).

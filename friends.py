@@ -45,7 +45,7 @@ KINDS = ("dm", "group")
 # reads as somebody else's bot wandering in. The tag still has to be a tag --
 # short, bracketed, and obviously not a human speaking.
 LANG_PREFIXES = {
-    "ru": "[ИИ] ",
+    "ru": "[ии] ",
     "uk": "[ШІ] ",
     "be": "[ШІ] ",
     "en": "[ai] ",

@@ -52,7 +52,7 @@ class LanguageDetectionTests(unittest.TestCase):
             friends.detect_language(["see you at the place, привет to your mum"]), "en")
 
     def test_prefixes_differ_per_language(self):
-        self.assertEqual(friends.prefix_for("ru"), "[ИИ] ")
+        self.assertEqual(friends.prefix_for("ru"), "[ии] ")
         self.assertEqual(friends.prefix_for("uk"), "[ШІ] ")
         self.assertEqual(friends.prefix_for("en"), "[ai] ")
         self.assertEqual(friends.prefix_for("klingon"), "[ai] ")
@@ -63,7 +63,7 @@ class AiTagTests(unittest.TestCase):
     watcher's -- reply. It has to recognize every tag, not just its own."""
 
     def test_recognizes_every_watchers_tag(self):
-        for text in ("[ai] hello", "[claude] hello", "[ИИ] привет",
+        for text in ("[ai] hello", "[claude] hello", "[ии] привет",
                      "[ШІ] привіт", "[IA] ciao", "[KI] hallo"):
             self.assertTrue(friends.is_ai_message(text), text)
 
