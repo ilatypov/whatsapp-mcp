@@ -10,6 +10,9 @@
     "       ru    pin it -- the reply is tagged [ии], [ші], [ai], ...",
     "aliases: what you call the chat when you type at the self-chat.",
     "notes:   one line of context handed to the model about this chat.",
+    "person:  the human behind the chat. Two chats naming one person are",
+    "         read as one conversation (WhatsApp gives the same friend a",
+    "         second @lid identity), and `wadraft mode` moves them together.",
     "people:  which numbers are whom, so `wadraft who <name>` can find",
     "         their latest message across chats and their 1:1."
   ],
@@ -20,7 +23,17 @@
       "mode": "draft",
       "lang": "auto",
       "aliases": ["аня"],
-      "notes": "old university friend, writes in Ukrainian"
+      "notes": "old university friend, writes in Ukrainian",
+      "person": "Anna"
+    },
+    "00000000000000@lid": {
+      "label": "Anna-lid",
+      "kind": "dm",
+      "mode": "draft",
+      "lang": "auto",
+      "aliases": [],
+      "notes": "her second WhatsApp identity -- incoming arrives here",
+      "person": "Anna"
     },
     "000000000000000000@g.us": {
       "label": "Hiking crew",

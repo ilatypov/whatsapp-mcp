@@ -137,6 +137,37 @@ class RosterTests(unittest.TestCase):
         chat = friends.FriendChat("a@lid", label="A", lang="auto")
         self.assertEqual(chat.language(["привет, как дела? всё хорошо"]), "ru")
 
+    def test_a_chat_with_no_person_stands_alone(self):
+        path = write_roster(self.tmp, {"chats": {
+            "a@lid": {"label": "A"}, "b@lid": {"label": "B"}}})
+        roster = friends.load_roster(path)
+        chat = roster.chats["a@lid"]
+        self.assertEqual([c.jid for c in roster.identity_chats(chat)], ["a@lid"])
+
+    def test_chats_naming_one_person_are_one_conversation(self):
+        path = write_roster(self.tmp, {"chats": {
+            "num@s.whatsapp.net": {"label": "Zed-num", "person": "Zed"},
+            "lid@lid": {"label": "Zed", "person": "zed"},
+            "other@lid": {"label": "Other", "person": "Someone else"}}})
+        roster = friends.load_roster(path)
+        linked = roster.identity_chats(roster.chats["lid@lid"])
+        self.assertEqual([c.jid for c in linked],
+                         ["lid@lid", "num@s.whatsapp.net"])
+        # Case is not identity: "Zed" and "zed" are the same human.
+        self.assertEqual(roster.identity_chats(roster.chats["num@s.whatsapp.net"]),
+                         linked)
+        self.assertEqual([c.jid for c in roster.identity_chats(roster.chats["other@lid"])],
+                         ["other@lid"])
+
+    def test_person_survives_a_save_and_finds_the_chat(self):
+        path = write_roster(self.tmp, {"chats": {
+            "lid@lid": {"label": "Z2", "person": "Zed"}}})
+        roster = friends.load_roster(path)
+        roster.save()
+        roster = friends.load_roster(path)
+        self.assertEqual(roster.chats["lid@lid"].person, "Zed")
+        self.assertEqual([c.jid for c in roster.find("Zed")], ["lid@lid"])
+
     def test_people_match_by_name_alias_and_number(self):
         path = write_roster(self.tmp, {"people": {
             "Anna": {"phones": ["380951525525"], "aliases": ["аня"], "dm": "a@lid"}}})

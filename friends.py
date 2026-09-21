@@ -8,8 +8,17 @@ answering automatically, most worth drafting first and showing to the owner.
 So the roster is a file rather than an environment variable, and the owner
 edits it from the self-chat through bin/wadraft (see skills/whatsapp-drafts).
 
-    chats    jid -> label, kind (dm/group), mode, language, aliases
+    chats    jid -> label, kind (dm/group), mode, language, aliases, person
     people   name -> the phone numbers that are them, and their 1:1 chat
+
+One person is often two chats. WhatsApp hands the same human a second
+identity (a "@lid" JID next to their number), and the two are separate
+conversations in the message store even though the person sees one thread:
+they read a reply sent to the old chat and answer in the new one. A chat
+carrying `person` is declared to be that human, and every chat naming the
+same person is read as one conversation -- their histories are merged into
+the prompt in timestamp order, so an answer is never written blind to what
+was said on the other side.
 
 Modes, per chat:
 
@@ -124,7 +133,7 @@ class FriendChat:
     """One watched conversation."""
 
     def __init__(self, jid, label="", kind="dm", mode="draft", lang="auto",
-                 aliases=(), notes=""):
+                 aliases=(), notes="", person=""):
         self.jid = jid
         self.label = label or jid
         self.kind = kind if kind in KINDS else "dm"
@@ -132,6 +141,9 @@ class FriendChat:
         self.lang = lang or "auto"
         self.aliases = list(aliases or ())
         self.notes = notes or ""
+        # The human behind the chat, when more than one chat is them --
+        # see the module docstring. Empty means "this chat stands alone".
+        self.person = person or ""
 
     def __repr__(self):
         return f"<FriendChat {self.label} {self.kind}/{self.mode}>"
@@ -158,6 +170,7 @@ class FriendChat:
             "lang": self.lang,
             "aliases": self.aliases,
             "notes": self.notes,
+            "person": self.person,
         }
 
     def matches(self, term):
@@ -168,6 +181,8 @@ class FriendChat:
         if t == self.jid.lower():
             return True
         names = [self.label.lower()] + [a.lower() for a in self.aliases]
+        if self.person:
+            names.append(self.person.lower())
         return any(t == n or t in n for n in names)
 
 
@@ -210,6 +225,21 @@ class Roster:
         if exact:
             return exact
         return [c for c in self.chats.values() if c.matches(term)]
+
+    def identity_chats(self, chat):
+        """Every chat that is the same human as `chat`, oldest label first.
+
+        Just `[chat]` unless it names a person -- the merge is opt-in, because
+        guessing that two JIDs are one person from a name or a number is
+        exactly the mistake that would paste one friend's history into
+        another friend's prompt.
+        """
+        if not chat.person:
+            return [chat]
+        who = chat.person.strip().lower()
+        same = [c for c in self.chats.values()
+                if c.person.strip().lower() == who]
+        return sorted(same, key=lambda c: c.label.lower()) or [chat]
 
     def find_people(self, term):
         return [p for p in self.people.values() if p.matches(term)]
@@ -255,6 +285,7 @@ def load_roster(path=None):
             lang=row.get("lang", "auto"),
             aliases=row.get("aliases", ()),
             notes=row.get("notes", ""),
+            person=row.get("person", ""),
         )
     people = {}
     for name, row in (raw.get("people") or {}).items():
