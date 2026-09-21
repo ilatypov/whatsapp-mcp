@@ -642,9 +642,15 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
     rate_info = None
 
     def with_rate(text):
-        """Append the usage footer, when this turn's reading warrants one."""
-        note = rate_limit_note(rate_info)
-        return f"{text}\n\n{note}" if note else text
+        """This turn's text and its usage footer, kept apart.
+
+        The footer is only ever appended to the message that goes out. It
+        must not reach state["history"]: a stored footer is stale by the
+        next turn, and the model, reading it as its own past output, copies
+        it into the new answer -- which then gets the live one appended
+        under it, and the reply ends in two footers.
+        """
+        return text, rate_limit_note(rate_info)
     try:
         for line in proc.stdout:
             if time.time() > deadline:
@@ -696,7 +702,7 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
         stderr = proc.stderr.read().strip()
         log(f"claude -p failed (sudo_allowed={allow_sudo_this_turn}): {stderr[:500]}")
         auth_alert.report_failure_from_watcher(stderr)
-        return f"(error running claude: {stderr[:200]})"
+        return f"(error running claude: {stderr[:200]})", None
     # The reply text is checked too, not just a non-zero exit. On 2026-09-06
     # the CLI exited cleanly and returned "Failed to authenticate: OAuth
     # session expired and could not be refreshed" AS the answer, which this
@@ -960,6 +966,10 @@ def main():
                                             f"picked up {len(extra)} more mid-turn")
                             return extra
 
+                        # A lane's footer is added by the runner itself,
+                        # after its session has produced the text, so none of
+                        # it reaches the session either way.
+                        rate_note = None
                         reply = run_lane(runner, lane, prompt, on_progress,
                                          interjections)
                         # Its own id was only in there to keep the poll from
@@ -967,8 +977,9 @@ def main():
                         # past it below, so nothing needs to remember it.
                         answered.discard(msg_id)
                     else:
-                        reply = run_claude(prompt, state, allow_sudo,
-                                           on_progress, with_mcp=with_mcp)
+                        reply, rate_note = run_claude(
+                            prompt, state, allow_sudo, on_progress,
+                            with_mcp=with_mcp)
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)
 
                     if lane is None:
@@ -982,9 +993,13 @@ def main():
                             {"user": prompt, "assistant": reply_text}
                         )
 
+                    # The footer goes on the message only, after the
+                    # history above has already stored the reply without it.
+                    sent_text = (f"{reply_text}\n\n{rate_note}"
+                                 if rate_note else reply_text)
                     try:
                         result = send_reply(
-                            tag + reply_text, media_path=attach_path, gif=attach_gif,
+                            tag + sent_text, media_path=attach_path, gif=attach_gif,
                             reply_to_message_id=msg_id,
                         )
                         log(f"[{key} sudo_allowed={allow_sudo}] Replied: "
