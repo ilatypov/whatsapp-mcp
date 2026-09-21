@@ -7,18 +7,20 @@ messages. Thirty messages is a conversation's surface. It does not say who
 this person is, what was promised last month, which thread is still open, or
 how the owner writes to them.
 
-So when a chat is watched, its recent history is read once -- a month by
-default, wider when a month is thin, attachments described along the way --
-and boiled down to a few hundred words that ride along in every later prompt.
-It is a fixed cost paid at watch time, not per message: the transcript is read
-by one `claude -p` call, and what the drafting prompt carries afterwards is
-the briefing, not the month.
+So when a chat is watched, its recent history is read once -- a fortnight by
+default, wider when a fortnight is thin, the newest attachments described
+along the way -- and boiled down to a couple of hundred words that ride along
+in every later prompt. It is a fixed cost paid at watch time, not per message:
+the transcript is read by one `claude -p` call, and what the drafting prompt
+carries afterwards is the briefing, not the fortnight.
 
-Budget is enforced here rather than trusted to the window: a month of a busy
-group is capped by message count, by how many attachments are opened, and by
-raw characters, whichever binds first. Attachment descriptions come from the
-shared media cache (wa_watcher_common.describe_media), so a file opened here
-is not paid for again when it comes up in a later draft.
+Budget is enforced here rather than trusted to the window: a busy group is
+capped by message count, by how many attachments are opened, and by raw
+characters, whichever binds first, and every cap is an environment variable
+so one chat worth more reading can have it without moving the default for the
+rest. Attachment descriptions come from the shared media cache
+(wa_watcher_common.describe_media), so a file opened here is not paid for
+again when it comes up in a later draft.
 """
 
 import json
@@ -37,18 +39,35 @@ from wa_watcher_common import (
 BRIEFS_PATH = os.environ.get("WHATSAPP_FRIENDS_BRIEFS") or os.path.expanduser(
     "~/whatsapp-mcp/friend_chat_briefs.json")
 
-DEFAULT_DAYS = 30
-# A month of a quiet chat can be four messages. Widen rather than brief a
-# chat on nothing -- but only up to a year, and still under the caps below.
-THIN_MESSAGES = 60
-MAX_DAYS = 365
-# The budget, whichever binds first.
-MAX_MESSAGES = 1200
-MAX_MEDIA = 20
-MAX_CHARS = 120_000
-# A briefing describes a relationship, and those move slowly -- but a year of
-# drift is a briefing about somebody else.
-STALE_DAYS = 45
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "").strip())
+    except ValueError:
+        return default
+
+
+# The budget. Reading a chat's past is the one place this stack spends a lot
+# at once -- a long transcript and, worse, a vision call per attachment -- and
+# it is spent again every time a briefing goes stale. So the window is set to
+# the smallest one that still says who this person is and what is open, and
+# every knob below can be raised for a single chat from the environment when
+# that chat is worth it.
+DEFAULT_DAYS = _env_int("WHATSAPP_BRIEF_DAYS", 14)
+# A fortnight of a quiet chat can be two messages. Widen rather than brief a
+# chat on nothing -- but not by much, and still under the caps below.
+THIN_MESSAGES = _env_int("WHATSAPP_BRIEF_THIN", 25)
+MAX_DAYS = _env_int("WHATSAPP_BRIEF_MAX_DAYS", 120)
+MAX_MESSAGES = _env_int("WHATSAPP_BRIEF_MAX_MESSAGES", 250)
+# Attachments are the expensive part: each unseen one is its own model call.
+# Four of the newest, and set it to 0 to name them without opening any.
+MAX_MEDIA = _env_int("WHATSAPP_BRIEF_MAX_MEDIA", 4)
+MAX_CHARS = _env_int("WHATSAPP_BRIEF_MAX_CHARS", 24_000)
+# A briefing describes a relationship, and those move slowly. Re-reading one
+# every six weeks pays for the same facts over and over; a third of a year
+# is still well short of the point where it is a briefing about somebody else.
+STALE_DAYS = _env_int("WHATSAPP_BRIEF_STALE_DAYS", 120)
+BRIEF_WORDS = _env_int("WHATSAPP_BRIEF_WORDS", 200)
 CLAUDE_TIMEOUT = 900
 # Same model the watcher drafts with (friend_ai_watcher.CLAUDE_MODEL), and
 # the same override, so a chat is read and answered by one model rather than
@@ -57,7 +76,7 @@ CLAUDE_MODEL = os.environ.get("WHATSAPP_FRIENDS_MODEL", "").strip() or "sonnet"
 
 BRIEF_PROMPT = """Below is a transcript of a WhatsApp conversation between {owner} and {audience}, covering the last {days} days ({count} messages). You are reading it once so that a future assistant, drafting replies in this chat, knows what it is walking into.
 
-Write a briefing of at most 350 words, in English, plain text, no markdown. Cover only what the transcript actually shows:
+Write a briefing of at most {words} words, in English, plain text, no markdown. Cover only what the transcript actually shows:
 
 - Who {audience} is to {owner}, as far as the messages reveal it.
 - Threads still open: what was asked and not answered, promised and not done, planned and not yet happened, with the dates attached.
@@ -190,14 +209,15 @@ def format_transcript(rows, speaker_for, chat_jid=None, describe=True,
     named but unopened.
     """
     described = {}
-    if describe and chat_jid:
+    if describe and chat_jid and max_media > 0:
         media_rows = [r for r in rows if r[5]][-max_media:]
         for _id, _sender, _content, ts, _mine, media_type, filename in media_rows:
             try:
                 dl = download_media(_id, chat_jid)
                 if not dl.get("success"):
                     continue
-                desc = describe_media(_id, dl["path"], media_type, log_path)
+                desc = describe_media(_id, dl["path"], media_type, log_path,
+                                      model=CLAUDE_MODEL)
                 if desc:
                     described[_id] = desc
             except Exception as e:  # a missing file must not sink the brief
@@ -222,7 +242,8 @@ def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
               model=None):
     """One throwaway `claude -p` over the transcript. Returns text or None."""
     prompt = BRIEF_PROMPT.format(owner=owner, audience=audience, days=days,
-                                 count=count, transcript=transcript)
+                                 count=count, words=BRIEF_WORDS,
+                                 transcript=transcript)
     try:
         result = subprocess.run(
             ["claude", "-p", prompt, "--model", model or CLAUDE_MODEL,

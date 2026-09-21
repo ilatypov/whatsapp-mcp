@@ -647,7 +647,8 @@ def transcribe_audio(path, log_path, timeout=120):
         return None
 
 
-def describe_media(message_id, path, media_type, log_path, timeout=120):
+def describe_media(message_id, path, media_type, log_path, timeout=120,
+                   model=None):
     """Turn a downloaded media file into a text description -- audio is
     transcribed locally (see transcribe_audio); everything else goes
     through a throwaway (one-shot, non-persistent) `claude -p` call with
@@ -657,7 +658,12 @@ def describe_media(message_id, path, media_type, log_path, timeout=120):
     referenced again. Results are cached by message ID in a file shared
     between both watchers, so a given piece of media is only ever actually
     processed once, no matter which script -- or how many times -- it comes
-    up again."""
+    up again.
+
+    `model` names the model to describe with; unset, the CLI's default. A
+    caller opening a backlog of files at once (chat_brief) passes a cheap
+    one -- the result is a sentence about a photo, and it lands in the
+    shared cache either way."""
     cache = _load_media_cache()
     if message_id in cache:
         return cache[message_id]
@@ -669,7 +675,8 @@ def describe_media(message_id, path, media_type, log_path, timeout=120):
         prompt = DESCRIBE_MEDIA_PROMPT.format(media_type=media_type, path=path)
         try:
             result = subprocess.run(
-                ["claude", "-p", prompt, "--allowedTools", "Read"],
+                ["claude", "-p", prompt, "--allowedTools", "Read"]
+                + (["--model", model] if model else []),
                 capture_output=True, text=True, timeout=timeout,
             )
             if result.returncode != 0:
