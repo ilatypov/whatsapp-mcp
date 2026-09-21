@@ -38,6 +38,7 @@ import auth_alert
 import lane_runner
 import lanes
 from wa_watcher_common import (
+    ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
     TRANSIT_INSTRUCTIONS,
     RAIL_INSTRUCTIONS,
@@ -68,6 +69,10 @@ POLL_SECONDS = 10
 WAKE_PORT = 8091
 REPLY_PREFIX = "[claude] "
 CLAUDE_TIMEOUT = 900
+# Describing an interjected photo happens between two reads of a resident's
+# pipe, so it is capped well under the 120 s a first-turn attachment gets:
+# better a bare path than a turn that goes quiet for two minutes.
+INTERJECT_MEDIA_TIMEOUT = 45
 # Reset the lightweight history (with a carried-over summary) after this many
 # turns. Under the old -r-resumed design this had to stay low (25) because
 # every turn re-sent the *entire* tool-call transcript, so cost grew fast.
@@ -229,6 +234,19 @@ LANE_ASK_RULE = (
 )
 
 
+# A lane's cwd is a real project the user keeps -- a repository, a case file,
+# a family archive. A chart or rendered PDF made only to be sent is not part
+# of it, and dropping one there leaves the user to clean up after every
+# question that happened to want a picture.
+LANE_SCRATCH_RULE = (
+    "If you generate a file only in order to send it -- a chart, a rendered "
+    "PDF, a cropped image -- write it under " + ATTACH_DIR + " rather than "
+    "into this project's own directory, which is the user's real working "
+    "tree and not a scratch space. Files that belong to the project "
+    "itself are of course written where they belong. "
+)
+
+
 def lane_system_prompt(lane):
     return (
         LANE_PROMPT_HEADER.format(prefix=lane.prefix)
@@ -238,6 +256,8 @@ def lane_system_prompt(lane):
         + LANE_ASK_RULE
         + LANE_SUDO_RULE
         + ATTACH_INSTRUCTIONS
+        + " "
+        + LANE_SCRATCH_RULE
     )
 
 
@@ -472,34 +492,69 @@ def route(content, state, lane_table):
     return key, body, lane_table.get(key)
 
 
+def media_note(msg_id, media_type, filename, timeout=120):
+    """The bracketed stand-in that puts an attached file into a prompt.
+
+    Downloads the file and describes it, so what reaches Claude is a
+    sentence plus a path rather than an opaque id. `timeout` is short on
+    the interjection path: describing a photo spawns a whole `claude -p`,
+    and that call runs between two reads of a resident's pipe, so a slow
+    one delays the progress notes of the turn it is trying to steer.
+    """
+    try:
+        dl = download_media(msg_id, CHAT_JID)
+        if not dl.get("success"):
+            return (f"[User attached a {media_type} file but download "
+                    f"failed: {dl.get('message')}]")
+        desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
+                              timeout=timeout)
+        if desc:
+            return (f"[User attached a {media_type} file "
+                    f"({filename or 'unnamed'}): {desc} -- saved locally at "
+                    f"{dl['path']} if you need to look yourself for more detail]")
+        return (f"[User attached a {media_type} file "
+                f"({filename or 'unnamed'}), saved locally at: {dl['path']}]")
+    except Exception as e:
+        return f"[User attached a {media_type} file but download failed: {e}]"
+
+
 def collect_interjections(key, state, lane_table, answered):
     """Messages that landed in the chat while lane `key` was mid-turn.
 
     Returns their text, oldest first, and records their ids in `answered` so
     the main loop skips them rather than running each a second time as a turn
-    of its own. Two kinds are deliberately left in the database for that loop
+    of its own. One kind is deliberately left in the database for that loop
     to pick up normally: a message addressed to a *different* lane, which has
-    nothing to do with the turn running, and one carrying media, which needs
-    a download and a description before it means anything -- work that would
-    stall the reader on a pipe the resident is filling.
+    nothing to do with the turn running.
+
+    A photo can steer a turn too -- "no, this one instead" is most of what an
+    attachment mid-turn ever means -- so media is downloaded and described
+    here like anywhere else, just on a shorter leash (see media_note).
     """
     extra = []
     for row in fetch_new_messages(CHAT_JID, state["last_timestamp"]):
-        msg_id, content, _ts, _is_from_me, media_type, _filename, _quoted = row
-        if msg_id in answered or media_type:
+        msg_id, content, _ts, _is_from_me, media_type, filename, _quoted = row
+        if msg_id in answered:
             continue
         text = (content or "").strip()
         # Our own progress notes are messages in this chat too, and feeding
         # one back would be a loop.
-        if not text or text.startswith(REPLY_PREFIX):
+        if text.startswith(REPLY_PREFIX):
+            continue
+        if not text and not media_type:
             continue
         lane_key, body = lanes.split_prefix(text, lane_table)
         if lane_key is not None and lane_key != key:
             continue
-        answered.add(msg_id)
         # Unaddressed text is sticky, so it belongs to this lane -- and keeps
         # its own text, for the same reason route() leaves it verbatim.
-        extra.append(body if lane_key == key else text)
+        body = body if lane_key == key else text
+        if media_type:
+            note = media_note(msg_id, media_type, filename,
+                              timeout=INTERJECT_MEDIA_TIMEOUT)
+            body = f"{note}\n{body}".strip()
+        answered.add(msg_id)
+        extra.append(body)
     return extra
 
 
@@ -601,8 +656,9 @@ def main():
                 if msg_id in answered:
                     # Answered mid-turn. Only the cursor is left to move, and
                     # moving it here rather than in the poll keeps the order
-                    # intact: a media message that the poll passed over sits
-                    # in front of this one and is still run first.
+                    # intact: anything the poll declined to take -- a message
+                    # for another lane -- sits in front of this one and is
+                    # still run first.
                     answered.discard(msg_id)
                     state["last_timestamp"] = ts
                     save_state(state)
@@ -624,28 +680,7 @@ def main():
                     if quoted_note:
                         prompt = f"{quoted_note}{prompt}".strip()
                     if has_media:
-                        try:
-                            dl = download_media(msg_id, CHAT_JID)
-                            if dl.get("success"):
-                                desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH)
-                                if desc:
-                                    note = (
-                                        f"[User attached a {media_type} file "
-                                        f"({filename or 'unnamed'}): {desc} -- saved locally at "
-                                        f"{dl['path']} if you need to look yourself for more detail]"
-                                    )
-                                else:
-                                    note = (
-                                        f"[User attached a {media_type} file "
-                                        f"({filename or 'unnamed'}), saved locally at: {dl['path']}]"
-                                    )
-                            else:
-                                note = (
-                                    f"[User attached a {media_type} file but download "
-                                    f"failed: {dl.get('message')}]"
-                                )
-                        except Exception as e:
-                            note = f"[User attached a {media_type} file but download failed: {e}]"
+                        note = media_note(msg_id, media_type, filename)
                         prompt = f"{note}\n{prompt}".strip()
 
                     log(f"New message [{msg_id}] -> {key}: {prompt[:200]}")
