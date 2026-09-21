@@ -11,6 +11,7 @@ a Claude that knows the wrong project, and the mistake is recorded in that
 project's transcript.
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -284,25 +285,41 @@ class DirectTurnArgsTest(unittest.TestCase):
     def run_turn(self, **kwargs):
         with unittest.mock.patch("subprocess.Popen",
                                  return_value=FakeProc([self.RESULT])) as popen:
-            reply = watcher.run_claude("hi", {}, False, lambda _n: None, **kwargs)
-        return popen.call_args[0][0], reply
+            reply, note = watcher.run_claude("hi", {}, False, lambda _n: None,
+                                             **kwargs)
+        return popen.call_args[0][0], reply, note
 
     def test_an_ordinary_turn_is_strict(self):
-        args, reply = self.run_turn()
+        args, reply, _note = self.run_turn()
         self.assertIn("--strict-mcp-config", args)
         self.assertEqual(reply, "ok")
         self.assertIn("No MCP servers are loaded",
                       args[args.index("--append-system-prompt") + 1])
 
     def test_an_escaped_turn_keeps_its_servers(self):
-        args, _reply = self.run_turn(with_mcp=True)
+        args, _reply, _note = self.run_turn(with_mcp=True)
         self.assertNotIn("--strict-mcp-config", args)
         self.assertIn("This one turn has the MCP servers loaded",
                       args[args.index("--append-system-prompt") + 1])
 
+    def test_the_usage_footer_comes_back_apart_from_the_reply(self):
+        """So the stored history keeps the answer and not the footer --
+        a footer in history is stale, and the model copies it into the
+        next answer, which then gets the live one appended under it."""
+        rate = json.dumps({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"unifiedWindows": {
+                "five_hour": {"utilization": 0.9}}},
+        }) + "\n"
+        with unittest.mock.patch("subprocess.Popen",
+                                 return_value=FakeProc([rate, self.RESULT])):
+            reply, note = watcher.run_claude("hi", {}, False, lambda _n: None)
+        self.assertEqual(reply, "ok")
+        self.assertTrue(note.startswith("(5h 90%"), note)
+
     def test_sudo_stays_blocked_either_way(self):
         for kwargs in ({}, {"with_mcp": True}):
-            args, _reply = self.run_turn(**kwargs)
+            args, _reply, _note = self.run_turn(**kwargs)
             self.assertIn(watcher.SUDO_DISALLOWED_TOOLS, args)
 
 
