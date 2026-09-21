@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""Watches the friend and small-group chats named in the roster (friends.py)
+and writes replies for them -- as drafts the owner reviews from the self-chat,
+or, for a 1:1 explicitly put on autopilot, sent straight through.
+
+It is the family watcher's sibling, and deliberately narrower in three ways.
+
+  Many chats, not one. The roster is reloaded every poll, so adding a chat or
+  flipping its mode from the self-chat takes effect on the next pass without
+  a restart.
+
+  Draft by default. A friend never agreed to be answered by a machine, so the
+  normal path is to queue the answer (drafts.py) and tell the owner, who reads
+  it, edits it if it is close, and sends it themselves. Autopilot exists, is
+  per-chat, and is refused for groups -- see friends.py for why.
+
+  A narrower grant. The family bot can read the owner's mailbox and write
+  their calendar because the family is in the room. These chats are other
+  people's; this one gets the public-information tools (transit, rail, ride),
+  the attachment makers, Read and WebFetch, and nothing that touches private
+  archives.
+
+Its replies are signed in the chat's own language -- "[ИИ] " in a Russian
+conversation, "[ШІ] " in a Ukrainian one -- and it skips any message already
+carrying one of those tags, in any language, so it never answers itself or
+another watcher (friends.AI_TAG_RE).
+"""
+
+import json
+import os
+import re
+import subprocess
+import sqlite3
+from datetime import datetime, timezone
+
+import auth_alert
+import drafts
+import friends
+from friends import is_ai_message, load_roster
+from wa_watcher_common import (
+    ATTACH_DIR,
+    ATTACH_INSTRUCTIONS,
+    AUTHORING_INSTRUCTIONS,
+    AUTHORING_TOOLS,
+    DB_PATH,
+    RAIL_INSTRUCTIONS,
+    RAIL_TOOLS,
+    RIDE_TOOLS,
+    TRANSIT_INSTRUCTIONS,
+    TRANSIT_TOOLS,
+    describe_media,
+    download_media,
+    extract_attachment,
+    fetch_history as _fetch_history,
+    fetch_message_by_id,
+    fetch_new_messages,
+    home_env,
+    log as _log,
+    ride_home_note,
+    ride_instructions,
+    save_state as _save_state,
+    send_reply as _send_reply,
+    start_wake_listener,
+    transit_home_note,
+)
+
+# Both overridable, so a dry run against a scratch roster (see
+# WHATSAPP_FRIENDS_FILE / WHATSAPP_DRAFTS_FILE) can rewind a cursor and
+# watch what the watcher does without moving the installed one's place in
+# the chat or scribbling in its log. Unset -- the service case -- these are
+# the real files.
+STATE_PATH = os.environ.get("WHATSAPP_FRIENDS_STATE") or os.path.expanduser(
+    "~/whatsapp-mcp/friend_ai_watcher_state.json")
+LOG_PATH = os.environ.get("WHATSAPP_FRIENDS_LOG") or os.path.expanduser(
+    "~/whatsapp-mcp/friend_ai_watcher.log")
+POLL_SECONDS = 25
+WAKE_PORT = 8093
+HISTORY_LIMIT = 30
+LANG_SAMPLE_LIMIT = 40  # messages read back to decide what language a chat is in
+MAX_TURN_ATTEMPTS = 3
+CLAUDE_TIMEOUT = 600
+
+# Where a draft notice goes. The self-chat is the owner's own review desk, and
+# the notice is tagged "[claude] " so the direct watcher skips it instead of
+# treating it as a question typed by the owner (direct_session_watcher.py's
+# REPLY_PREFIX filter). Unset, the watcher still drafts -- silently, and the
+# owner finds them by asking.
+NOTIFY_JID = os.environ.get("WHATSAPP_DIRECT_CHAT_JID", "").strip()
+NOTIFY_PREFIX = "[claude] [draft] "
+NOTIFY = os.environ.get("WHATSAPP_FRIENDS_NOTIFY", "1").strip() not in ("0", "no", "off")
+
+OWNER = os.environ.get("WHATSAPP_FRIENDS_OWNER", "").split("/")[0].strip() \
+    or os.environ.get("WHATSAPP_FAMILY_OWNER", "").split("/")[0].strip() \
+    or "the chat owner"
+
+HOME_ADDRESS, HOME_STOP = home_env("FRIENDS_")
+HOME_NOTE = transit_home_note(HOME_ADDRESS, HOME_STOP)
+RIDE_HOME_NOTE = ride_home_note(HOME_ADDRESS)
+
+REFERENCE_RE = re.compile(
+    r"\b(photo|picture|pic|image|video|pdf|document|doc|file|attachment)\b"
+    r"|\b(фото|картинк|снимок|видео|документ|файл|вложени)",
+    re.IGNORECASE,
+)
+HEDGE_RE = re.compile(
+    r"doesn'?t (call for|need|require) a (substantive )?(reply|response)"
+    r"|no reply (is )?needed"
+    r"|doesn'?t (really )?need a response",
+    re.IGNORECASE,
+)
+CLASSIFY_FAILED = object()
+
+DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
+ALLOWED_TOOLS = "Read WebFetch " + " ".join(
+    AUTHORING_TOOLS + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS
+)
+
+CLASSIFY_PROMPT = """You are writing a reply on behalf of {owner} in a WhatsApp conversation with {audience}. You are not a separate personality in the room and not a mascot: you write what {owner} would plausibly write, in {owner}'s voice, and every reply you produce is tagged as machine-written so nobody is deceived about it.
+
+{chat_note}
+
+Recent history of this conversation (oldest first):
+{history}
+
+New message from {who}: "{content}"
+{media_note}{past_media_note}{quoted_note}
+LANGUAGE. Write in the language this conversation is actually held in -- match what the people in it write, including which of Russian and Ukrainian is being used, and don't switch languages to be helpful. Getting this wrong is worse than a mediocre answer: the tag your reply is signed with is chosen from its language, and somebody who chose to be written to in their own language notices immediately.
+
+Judge honestly whether a reply is worth writing at all. Write one when it genuinely helps {who}: answers a real question, supplies information they asked for, moves a plan forward, or offers support that means something in this particular relationship. Do not write one for pure logistics and acknowledgments ("ok", "thanks", "see you"), a bare forwarded link with no comment, or generic warmth that adds nothing. When there is nothing worth saying, that is the right answer -- silence costs nothing here.
+
+{audience_note}
+
+Ground everything you say about an attachment in what is actually in the file, never in what the conversation implies it contains -- the attachment notes above are matched by a keyword heuristic, so what you were handed is often not what is being asked about. Check before you describe it, and say plainly when it is not the thing, or when you could not read it at all. If the new message contains a link, read it with WebFetch before answering about it.
+
+{tools_note}
+
+If a reply is worth writing, output ONLY that reply: what would actually be sent, plain text, no markdown, WhatsApp-length (a sentence or three unless the question genuinely needs more), in the language of the conversation.
+
+If no reply is worth writing, output exactly: SKIP
+
+Commit to one or the other. If your draft would need to explain why it isn't really necessary, that hedge IS the answer -- output SKIP instead of the hedge.
+
+Output nothing else."""
+
+AUTOPILOT_NOTE = (
+    "This chat is on autopilot: what you write is sent to {audience} "
+    "immediately, with no one reading it first. Hold yourself to what you "
+    "would be comfortable having sent unreviewed -- state facts you actually "
+    "checked, make no promises or commitments on {owner}'s behalf (a plan, a "
+    "time, money, an obligation), and when the honest answer needs {owner} "
+    "personally, say that {owner} will get back to them rather than "
+    "improvising something in their name. If a message is sensitive, "
+    "emotionally loaded, or about a decision that is {owner}'s to make, "
+    "output SKIP and let it wait for a person."
+)
+DRAFT_NOTE = (
+    "What you write here is a draft: {owner} reads it before anything is "
+    "sent, edits it if it is close, and drops it if it isn't. So write the "
+    "actual message you think should go, not a hedged summary of options -- "
+    "but don't take liberties you would not take unreviewed either, because "
+    "a draft that is easy to approve is one that needed no rewriting."
+)
+GROUP_NOTE = (
+    "This is a group: everyone in it reads what you write. Say nothing about "
+    "one member that they would not want the others to read, and nothing "
+    "about {owner}'s private business."
+)
+
+
+def log(msg):
+    return _log(LOG_PATH, msg)
+
+
+def load_state():
+    if os.path.exists(STATE_PATH):
+        try:
+            with open(STATE_PATH) as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
+    else:
+        state = {}
+    state.setdefault("chats", {})
+    return state
+
+
+def save_state(state):
+    _save_state(STATE_PATH, state)
+
+
+def chat_state(state, chat):
+    """This chat's cursor, watermarked at its newest message the first time.
+
+    Same "don't answer the backlog" rule every watcher here follows: a chat
+    added to the roster today starts from now, not from its whole history.
+    """
+    chats = state.setdefault("chats", {})
+    if chat.jid not in chats:
+        con = sqlite3.connect(DB_PATH)
+        row = con.execute(
+            "select timestamp from messages where chat_jid=? order by timestamp desc limit 1",
+            (chat.jid,),
+        ).fetchone()
+        con.close()
+        chats[chat.jid] = {
+            "last_timestamp": row[0] if row else "1970-01-01 00:00:00+00:00",
+            "attempts": {},
+        }
+        save_state(state)
+        log(f"Watching {chat.label} ({chat.jid}) from {chats[chat.jid]['last_timestamp']}")
+    chats[chat.jid].setdefault("attempts", {})
+    return chats[chat.jid]
+
+
+def speaker_name(roster, chat, sender, is_from_me):
+    """Who a history line is attributed to.
+
+    The owner by name, a person the roster knows by theirs, and anybody else
+    by the tail of their number -- enough for the model to tell two speakers
+    apart in a group without putting a full phone number in the prompt.
+    """
+    if is_from_me:
+        return OWNER
+    for person in roster.people.values():
+        if str(sender) in person.phones:
+            return person.name
+    if chat.kind == "dm":
+        return chat.label
+    return f"someone (…{str(sender)[-4:]})"
+
+
+def format_history(roster, chat, rows):
+    lines = []
+    for _id, sender, content, ts, is_from_me, media_type, filename in rows:
+        text = (content or "").strip()
+        if is_ai_message(text):
+            speaker = "AI (you, already sent)"
+            text = text.split("] ", 1)[-1]
+        else:
+            speaker = speaker_name(roster, chat, sender, is_from_me)
+        if media_type:
+            text = f"{text} [attached {media_type}: {filename or 'unnamed'}]".strip()
+        if text:
+            lines.append(f"{ts} {speaker}: {text}")
+    return "\n".join(lines) if lines else "(no earlier history available)"
+
+
+def language_samples(chat, extra=()):
+    """Text to read the chat's language off: what the owner wrote in it.
+
+    The owner's own messages are the signal that matters -- "where I answered
+    in these languages" is a fact about their side of the conversation, and a
+    friend who writes in two languages should still be answered in the one
+    the owner settled on.
+    """
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute(
+        "select content, is_from_me from messages where chat_jid=? and content!='' "
+        "order by timestamp desc limit ?",
+        (chat.jid, LANG_SAMPLE_LIMIT),
+    ).fetchall()
+    con.close()
+    mine = [c for c, mine_ in rows if mine_ and not is_ai_message(c)]
+    theirs = [c for c, mine_ in rows if not mine_ and not is_ai_message(c)]
+    return list(extra) + mine + theirs
+
+
+def build_media_note(chat_jid, msg_id, media_type):
+    if not media_type:
+        return ""
+    try:
+        dl = download_media(msg_id, chat_jid)
+        if dl.get("success"):
+            desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH)
+            if desc:
+                return f"(This message has an attached {media_type} file -- {desc})\n"
+            return (f"(This message has an attached {media_type} file, "
+                    f"saved locally at: {dl['path']})\n")
+        return (f"(This message has an attached {media_type} file, but "
+                f"downloading it failed: {dl.get('message')})\n")
+    except Exception as e:
+        return (f"(This message has an attached {media_type} file, but "
+                f"downloading it failed: {e})\n")
+
+
+def resolve_quoted_message(roster, chat, quoted_message_id):
+    if not quoted_message_id:
+        return ""
+    row = fetch_message_by_id(chat.jid, quoted_message_id)
+    if not row:
+        return "(This message replies to an earlier one that isn't in local history.)\n"
+    _id, sender, content, ts, is_from_me, media_type, filename = row
+    speaker = speaker_name(roster, chat, sender, is_from_me)
+    note = f"This message is a reply to an earlier one -- {ts} {speaker}: \"{(content or '').strip()}\""
+    if media_type:
+        try:
+            dl = download_media(_id, chat.jid)
+            if dl.get("success"):
+                desc = describe_media(_id, dl["path"], media_type, LOG_PATH)
+                note += (f" [attached {media_type}: {desc}]" if desc
+                         else f" [attached {media_type}, saved at: {dl['path']}]")
+        except Exception as e:
+            note += f" [attached {media_type}, download failed: {e}]"
+    return note + "\n"
+
+
+def maybe_fetch_referenced_media(chat, content, history_rows, limit=2):
+    if not content or not REFERENCE_RE.search(content):
+        return ""
+    media_rows = [r for r in history_rows if r[5]]
+    notes = []
+    for _id, sender, hcontent, ts, is_from_me, media_type, filename in media_rows[-limit:]:
+        try:
+            dl = download_media(_id, chat.jid)
+            if dl.get("success"):
+                desc = describe_media(_id, dl["path"], media_type, LOG_PATH)
+                notes.append(f"({ts}, {media_type} '{filename or 'unnamed'}': "
+                             f"{desc or dl['path']})")
+        except Exception as e:
+            log(f"Failed to fetch referenced media [{_id}] in {chat.label}: {e}")
+    if not notes:
+        return ""
+    return ("Past attachments this message might be referring to:\n"
+            + "\n".join(notes) + "\n")
+
+
+def classify_and_answer(chat, who, audience, content, history, media_note,
+                        past_media_note, quoted_note):
+    autopilot = chat.may_autopilot
+    audience_note = (AUTOPILOT_NOTE if autopilot else DRAFT_NOTE).format(
+        audience=audience, owner=OWNER)
+    if chat.kind == "group":
+        audience_note += " " + GROUP_NOTE.format(owner=OWNER)
+    chat_note = f"About this conversation: {chat.notes}" if chat.notes else ""
+    tools_note = (
+        f"You can look up bus and train times from a local copy of the "
+        f"timetables. {TRANSIT_INSTRUCTIONS} {RAIL_INSTRUCTIONS}{HOME_NOTE} "
+        f"When transit is not the answer, you can hand over a ride link with "
+        f"the trip filled in. {ride_instructions(['lyft', 'uber'])}"
+        f"{RIDE_HOME_NOTE}\n\n"
+        f"You can also attach a file to the reply. {ATTACH_INSTRUCTIONS} "
+        f"Attach only when the file is part of the answer, never as "
+        f"decoration. {AUTHORING_INSTRUCTIONS}\n\n"
+        f"You cannot read {OWNER}'s mail or calendar from here and you have no "
+        f"access to their other chats -- if answering would need any of that, "
+        f"say what you'd need rather than guessing, or output SKIP and let "
+        f"{OWNER} answer it themselves."
+    )
+    prompt = CLASSIFY_PROMPT.format(
+        owner=OWNER, audience=audience, who=who,
+        content=content.replace('"', "'"),
+        history=history, media_note=media_note, past_media_note=past_media_note,
+        quoted_note=quoted_note, chat_note=chat_note,
+        audience_note=audience_note, tools_note=tools_note,
+    )
+    try:
+        result = subprocess.run(
+            ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS,
+             "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"],
+            capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"claude -p timed out after {CLAUDE_TIMEOUT}s for {chat.label}")
+        return CLASSIFY_FAILED
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        payload = None
+    if result.returncode != 0 or (payload and payload.get("is_error")):
+        if payload:
+            reason = payload.get("result") or payload.get("subtype") or "unknown API error"
+            log(f"claude -p failed ({payload.get('api_error_status', result.returncode)}): {reason}")
+        else:
+            log(f"claude -p failed: {result.stderr.strip()[:300] or '(no output)'}")
+        auth_alert.report_failure_from_watcher(
+            f"{(payload or {}).get('result', '')}\n{result.stdout}\n{result.stderr}")
+        return CLASSIFY_FAILED
+    if payload is None:
+        log(f"claude -p returned non-JSON output: {result.stdout.strip()[:500]}")
+        return CLASSIFY_FAILED
+    cost = payload.get("total_cost_usd")
+    if cost is not None:
+        log(f"turn cost ({chat.label}): ${cost:.4f}")
+    out = (payload.get("result") or "").strip()
+    if not out or out.upper().startswith("SKIP"):
+        return None
+    if HEDGE_RE.search(out):
+        log(f"Treating as SKIP -- reply hedged about its own necessity: {out[:150]}")
+        return None
+    return out
+
+
+def should_quote(chat, trigger_ts):
+    """Whether the reply should be a WhatsApp quote-reply of the message.
+
+    In a group, always: several conversations run at once and an unquoted
+    answer attaches itself to whatever was said last. In a 1:1, only when
+    the conversation has moved on since -- quoting the message somebody just
+    sent, in a chat with two people in it, reads as pointed.
+    """
+    if chat.kind == "group":
+        return True
+    con = sqlite3.connect(DB_PATH)
+    row = con.execute(
+        "select count(*) from messages where chat_jid=? and timestamp>?",
+        (chat.jid, trigger_ts),
+    ).fetchone()
+    con.close()
+    return bool(row and row[0])
+
+
+def notify_owner(record, reason=""):
+    """Tell the self-chat a draft is waiting. Best-effort: a failed notice
+    must not lose the draft, which is already on disk by now."""
+    if not (NOTIFY and NOTIFY_JID):
+        return
+    text = " ".join((record.get("text") or "").split())
+    if len(text) > 300:
+        text = text[:299] + "…"
+    trigger = " ".join((record.get("trigger", {}).get("excerpt") or "").split())[:160]
+    lines = [f"draft {record['id']} for {record['chat_label']}"]
+    if trigger:
+        lines.append(f"they said: {trigger}")
+    lines.append(f"reply: {text}")
+    if record.get("attachment"):
+        lines.append(f"attachment: {record['attachment']}")
+    if reason:
+        lines.append(reason)
+    lines.append(f"send it with: wadraft send {record['id']}")
+    try:
+        _send_reply(NOTIFY_JID, NOTIFY_PREFIX, "\n".join(lines))
+    except Exception as e:
+        log(f"Could not notify the self-chat about {record['id']}: {e}")
+
+
+def handle_message(roster, chat, row):
+    msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
+    has_text = bool(content and content.strip())
+    display = content if has_text else "(no caption -- just an attached file)"
+    audience = chat.label if chat.kind == "dm" else f"the group \"{chat.label}\""
+    if is_from_me:
+        who = f"{OWNER} (the owner, writing in this chat)"
+    elif chat.kind == "group":
+        # fetch_new_messages doesn't carry `sender`, and in a group that is
+        # the one thing worth knowing about a message -- look it up by id.
+        full = fetch_message_by_id(chat.jid, msg_id)
+        who = speaker_name(roster, chat, full[1] if full else "", False)
+    else:
+        who = chat.label
+
+    quoted_note = resolve_quoted_message(roster, chat, quoted_message_id)
+    media_note = build_media_note(chat.jid, msg_id, media_type)
+    history_rows = _fetch_history(chat.jid, ts, HISTORY_LIMIT)
+    history = format_history(roster, chat, history_rows)
+    past_media_note = maybe_fetch_referenced_media(chat, content, history_rows)
+
+    answer = classify_and_answer(chat, who, audience, display, history,
+                                 media_note, past_media_note, quoted_note)
+    if answer is CLASSIFY_FAILED:
+        log(f"Classify call failed for {chat.label} -- no reply this turn")
+        return
+    if not answer:
+        log(f"Skipped [{chat.label}] nothing worth replying")
+        return
+
+    attach_path, attach_gif, answer = extract_attachment(answer, log)
+    lang = chat.language(language_samples(chat, extra=[answer, content or ""]))
+    prefix = friends.prefix_for(lang)
+    quote = should_quote(chat, ts)
+    trigger = {"id": msg_id, "ts": str(ts), "from": who,
+               "excerpt": (display or "")[:300]}
+
+    if chat.may_autopilot:
+        try:
+            result = _send_reply(chat.jid, prefix, answer, media_path=attach_path,
+                                 gif=attach_gif,
+                                 reply_to_message_id=msg_id if quote else None)
+            log(f"Autopilot sent to {chat.label} [{lang}]: {answer[:150]} -> {result}")
+            record = drafts.add(chat.jid, chat.label, answer, prefix=prefix,
+                                attachment=attach_path, gif=attach_gif,
+                                reply_to=msg_id if quote else None,
+                                trigger=trigger, lang=lang)
+            drafts.mark_sent(record["id"], (result or {}).get("message_id"))
+        except Exception as e:
+            log(f"Autopilot send failed for {chat.label}: {e} -- keeping it as a draft")
+            record = drafts.add(chat.jid, chat.label, answer, prefix=prefix,
+                                attachment=attach_path, gif=attach_gif,
+                                reply_to=msg_id if quote else None,
+                                trigger=trigger, lang=lang)
+            notify_owner(record, reason="(autopilot send failed -- it is a draft instead)")
+        return
+
+    record = drafts.add(chat.jid, chat.label, answer, prefix=prefix,
+                        attachment=attach_path, gif=attach_gif,
+                        reply_to=msg_id if quote else None,
+                        trigger=trigger, lang=lang)
+    log(f"Drafted {record['id']} for {chat.label} [{lang}]: {answer[:150]}")
+    notify_owner(record)
+
+
+def poll_chat(state, roster, chat):
+    cursor = chat_state(state, chat)
+    rows = fetch_new_messages(chat.jid, cursor["last_timestamp"])
+    for row in rows:
+        msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
+        has_text = bool(content and content.strip())
+        if (has_text or media_type) and not is_ai_message(content):
+            log(f"New in {chat.label} [{msg_id}] (from_me={is_from_me}): "
+                f"{(content or '(media)')[:150]}")
+            attempts = cursor.setdefault("attempts", {})
+            attempts[msg_id] = attempts.get(msg_id, 0) + 1
+            save_state(state)
+            if attempts[msg_id] > MAX_TURN_ATTEMPTS:
+                log(f"Giving up on [{msg_id}] in {chat.label} after "
+                    f"{MAX_TURN_ATTEMPTS} attempts that died before finishing")
+                attempts.pop(msg_id, None)
+                cursor["last_timestamp"] = ts
+                save_state(state)
+                continue
+            try:
+                handle_message(roster, chat, row)
+            finally:
+                cursor.setdefault("attempts", {}).pop(msg_id, None)
+        cursor["last_timestamp"] = ts
+        save_state(state)
+
+
+def main():
+    os.makedirs(ATTACH_DIR, exist_ok=True)
+    state = load_state()
+    wake_event = start_wake_listener(WAKE_PORT, LOG_PATH)
+    log(f"Friend AI watcher started, polling every {POLL_SECONDS}s "
+        f"(or immediately on webhook wake)")
+    seen_roster = None
+    while True:
+        try:
+            # Reloaded every pass on purpose: `wadraft watch` / `wadraft mode`
+            # edit this file from the self-chat, and a roster change the owner
+            # has to restart a service to apply is a roster change they will
+            # not make.
+            roster = load_roster()
+            summary = sorted((c.jid, c.mode) for c in roster.chats.values())
+            if summary != seen_roster:
+                active = roster.active()
+                log("Roster: " + (", ".join(
+                    f"{c.label}[{c.kind}/{c.mode}]" for c in roster.chats.values())
+                    or "(empty)"))
+                if any(c.mode == "auto" and c.kind == "group" for c in roster.chats.values()):
+                    log("Note: autopilot is refused for groups -- those chats draft instead")
+                seen_roster = summary
+            for chat in roster.active():
+                try:
+                    poll_chat(state, roster, chat)
+                except Exception as e:
+                    log(f"Error polling {chat.label}: {e}")
+        except Exception as e:
+            log(f"Watcher loop error: {e}")
+        wake_event.wait(timeout=POLL_SECONDS)
+        wake_event.clear()
+
+
+if __name__ == "__main__":
+    main()

@@ -22,3 +22,7 @@ lanes.json
 # talking to, and the lock that keeps it and a terminal off the same
 # transcript (see lane_runner.py).
 var/
+
+# The friend roster: real people, their numbers and their chats.
+# bin/wadraft writes it; friends.example.json is the template.
+friends.json

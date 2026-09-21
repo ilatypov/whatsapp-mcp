@@ -1,0 +1,268 @@
+"""The friend roster: which chats the friend watcher watches, how it answers
+them, and what language it signs its replies in.
+
+The family watcher drives one hardcoded group (a JID out of the environment).
+Friends are not one chat: they are a handful of 1:1s and a couple of groups
+that come and go, each wanting a different amount of autonomy -- some worth
+answering automatically, most worth drafting first and showing to the owner.
+So the roster is a file rather than an environment variable, and the owner
+edits it from the self-chat through bin/wadraft (see skills/whatsapp-drafts).
+
+    chats    jid -> label, kind (dm/group), mode, language, aliases
+    people   name -> the phone numbers that are them, and their 1:1 chat
+
+Modes, per chat:
+
+    off      watched for context, never answered and never drafted
+    draft    an answer is written and queued for review (the default)
+    auto     the answer is sent straight to the chat -- 1:1 only, see below
+
+`auto` is deliberately refused for groups. A draft that turns out wrong costs
+the owner a glance; a wrong message auto-posted to a group is read by everyone
+in it before anybody can retract it, and the person it is about is in the room.
+A group can still be watched and drafted -- it just cannot answer itself.
+
+The file names real people, their numbers and their chats, so it is not in
+this repo: it lives in a gitignored friends.json next to this module (override
+with WHATSAPP_FRIENDS_FILE), and friends.example.json is the tracked template.
+An absent file means an empty roster -- the watcher starts, watches nothing,
+and waits for the first `wadraft watch`.
+"""
+
+import json
+import os
+import re
+from pathlib import Path
+
+DEFAULT_ROSTER_PATH = Path(__file__).resolve().parent / "friends.json"
+
+MODES = ("off", "draft", "auto")
+KINDS = ("dm", "group")
+
+# What an AI reply is signed with, per language. The owner writes to these
+# people in their own language so they are understood best, and a reply that
+# opens with a bracket of Latin letters in an otherwise Russian conversation
+# reads as somebody else's bot wandering in. The tag still has to be a tag --
+# short, bracketed, and obviously not a human speaking.
+LANG_PREFIXES = {
+    "ru": "[ИИ] ",
+    "uk": "[ШІ] ",
+    "be": "[ШІ] ",
+    "en": "[ai] ",
+    "it": "[IA] ",
+    "es": "[IA] ",
+    "fr": "[IA] ",
+    "pt": "[IA] ",
+    "de": "[KI] ",
+    "pl": "[SI] ",
+}
+DEFAULT_LANG = "en"
+
+# Every tag any watcher in this repo signs with -- this one in any language,
+# the family bot's "[ai] ", the self-chat's "[claude] ", and a lane's tag
+# stacked after it. The watcher skips a message matching this instead of
+# answering it, which is the whole reason replies can be recorded in the
+# message store at all (see whatsapp-bridge/main.go's /api/send handler)
+# without the bots then talking to each other, or to themselves.
+#
+# It is one regex rather than a list of exact prefixes on purpose: the tag is
+# language-dependent now, so "which prefix did I use" is a question with a
+# different answer per chat, and a filter that only knows its own answer would
+# ingest another chat's reply the moment a roster language changed.
+AI_TAG_RE = re.compile(
+    r"^\[(?:ai|claude|ии|ші|шi|ia|ki|si)\]\s", re.IGNORECASE
+)
+
+CYRILLIC_RE = re.compile(r"[Ѐ-ӿ]")
+LATIN_RE = re.compile(r"[A-Za-z]")
+# Letters that exist in one of the two languages and not the other.
+UK_ONLY = set("іїєґ")
+RU_ONLY = set("ыэъё")
+# Short, extremely common words, for the case where a message is Cyrillic but
+# carries none of the letters above ("как дела" / "як справи" differ only in
+# one such letter, but "спасибо" / "дякую" do not overlap at all).
+UK_WORDS = ("дякую", "будь ласка", "добре", "зараз", "треба", "щось", "разом", "гаразд")
+RU_WORDS = ("спасибо", "пожалуйста", "хорошо", "сейчас", "надо", "что-то", "вместе", "ладно")
+
+
+def is_ai_message(content):
+    """True for a message one of these bots wrote, in any language."""
+    return bool(content and AI_TAG_RE.match(content.strip()))
+
+
+def detect_language(texts):
+    """Guess the language a chat is conducted in, from a few of its messages.
+
+    Covers the three this roster actually sees written by hand -- Russian,
+    Ukrainian and English -- and nothing else: a chat held in Italian or
+    Polish gets its tag by pinning `lang` in the roster, not from here.
+    Guessing a fourth language badly would sign a Russian reply "[IA]",
+    which is worse than the honest default.
+    """
+    blob = "\n".join(t for t in texts if t)
+    if not blob.strip():
+        return DEFAULT_LANG
+    cyr = len(CYRILLIC_RE.findall(blob))
+    lat = len(LATIN_RE.findall(blob))
+    if cyr < 3 or cyr * 2 < lat:
+        return DEFAULT_LANG
+    low = blob.lower()
+    uk = sum(low.count(ch) for ch in UK_ONLY) + 3 * sum(w in low for w in UK_WORDS)
+    ru = sum(low.count(ch) for ch in RU_ONLY) + 3 * sum(w in low for w in RU_WORDS)
+    if uk > ru:
+        return "uk"
+    # Cyrillic with no marker either way is far more often Russian than not,
+    # and the owner can pin the roster entry if a particular chat isn't.
+    return "ru"
+
+
+def prefix_for(lang):
+    return LANG_PREFIXES.get((lang or "").lower(), LANG_PREFIXES[DEFAULT_LANG])
+
+
+class FriendChat:
+    """One watched conversation."""
+
+    def __init__(self, jid, label="", kind="dm", mode="draft", lang="auto",
+                 aliases=(), notes=""):
+        self.jid = jid
+        self.label = label or jid
+        self.kind = kind if kind in KINDS else "dm"
+        self.mode = mode if mode in MODES else "draft"
+        self.lang = lang or "auto"
+        self.aliases = list(aliases or ())
+        self.notes = notes or ""
+
+    def __repr__(self):
+        return f"<FriendChat {self.label} {self.kind}/{self.mode}>"
+
+    @property
+    def may_autopilot(self):
+        """Autopilot is a 1:1 privilege. See the module docstring."""
+        return self.mode == "auto" and self.kind == "dm"
+
+    def language(self, samples=()):
+        """The chat's language: pinned in the roster, or read off the text."""
+        if self.lang and self.lang != "auto":
+            return self.lang
+        return detect_language(samples)
+
+    def prefix(self, samples=()):
+        return prefix_for(self.language(samples))
+
+    def to_json(self):
+        return {
+            "label": self.label,
+            "kind": self.kind,
+            "mode": self.mode,
+            "lang": self.lang,
+            "aliases": self.aliases,
+            "notes": self.notes,
+        }
+
+    def matches(self, term):
+        """Does this chat answer to `term` typed in the self-chat?"""
+        t = (term or "").strip().lower()
+        if not t:
+            return False
+        if t == self.jid.lower():
+            return True
+        names = [self.label.lower()] + [a.lower() for a in self.aliases]
+        return any(t == n or t in n for n in names)
+
+
+class Person:
+    """Somebody the owner talks to, and the numbers/chat that are them."""
+
+    def __init__(self, name, phones=(), aliases=(), dm=""):
+        self.name = name
+        self.phones = [str(p) for p in (phones or ())]
+        self.aliases = list(aliases or ())
+        self.dm = dm or ""
+
+    def to_json(self):
+        return {"phones": self.phones, "aliases": self.aliases, "dm": self.dm}
+
+    def matches(self, term):
+        t = (term or "").strip().lower()
+        if not t:
+            return False
+        names = [self.name.lower()] + [a.lower() for a in self.aliases]
+        return any(t == n or t in n for n in names) or t in self.phones
+
+
+class Roster:
+    def __init__(self, chats=None, people=None, path=None):
+        self.chats = chats or {}
+        self.people = people or {}
+        self.path = Path(path) if path else roster_path()
+
+    def active(self):
+        """Chats the watcher should actually read, newest cursor per chat."""
+        return [c for c in self.chats.values() if c.mode != "off"]
+
+    def find(self, term):
+        """Chats matching a name, alias or JID -- exact match wins outright."""
+        t = (term or "").strip().lower()
+        exact = [c for c in self.chats.values()
+                 if t == c.jid.lower() or t == c.label.lower()
+                 or t in [a.lower() for a in c.aliases]]
+        if exact:
+            return exact
+        return [c for c in self.chats.values() if c.matches(term)]
+
+    def find_people(self, term):
+        return [p for p in self.people.values() if p.matches(term)]
+
+    def to_json(self):
+        return {
+            "chats": {jid: c.to_json() for jid, c in self.chats.items()},
+            "people": {n: p.to_json() for n, p in self.people.items()},
+        }
+
+    def save(self, path=None):
+        target = Path(path) if path else self.path
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.to_json(), indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, target)
+
+
+def roster_path():
+    return Path(os.environ.get("WHATSAPP_FRIENDS_FILE") or DEFAULT_ROSTER_PATH)
+
+
+def load_roster(path=None):
+    """The roster, or an empty one when the file is absent or malformed.
+
+    Same reasoning as lanes.load_lanes: a config file that fails to parse
+    must not take the watcher down with it -- an empty roster answers
+    nothing, which is the safe failure for a bot that posts to other
+    people's chats.
+    """
+    target = Path(path) if path else roster_path()
+    try:
+        raw = json.loads(target.read_text())
+    except (OSError, ValueError):
+        return Roster(path=target)
+    chats = {}
+    for jid, row in (raw.get("chats") or {}).items():
+        row = row or {}
+        chats[jid] = FriendChat(
+            jid,
+            label=row.get("label", ""),
+            kind=row.get("kind", "dm"),
+            mode=row.get("mode", "draft"),
+            lang=row.get("lang", "auto"),
+            aliases=row.get("aliases", ()),
+            notes=row.get("notes", ""),
+        )
+    people = {}
+    for name, row in (raw.get("people") or {}).items():
+        row = row or {}
+        people[name] = Person(
+            name,
+            phones=row.get("phones", ()),
+            aliases=row.get("aliases", ()),
+            dm=row.get("dm", ""),
+        )
+    return Roster(chats, people, path=target)

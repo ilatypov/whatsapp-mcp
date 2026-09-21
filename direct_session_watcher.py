@@ -355,12 +355,30 @@ LANE_GENERATED_FILE_RULE = (
 )
 
 
+# The friend watcher writes replies for other people's chats and, unless a
+# 1:1 is explicitly on autopilot, sends none of them: they wait in a queue
+# for the owner, and this chat is where the owner reads them. The skill
+# describes the whole review flow; what the prompt has to carry is that the
+# queue exists at all, because "any drafts?" names nothing the model would
+# otherwise recognize as a tool.
+DRAFTS_RULE = (
+    "Replies the friend watcher wrote for other people's chats wait for you "
+    "in a review queue -- /home/user/whatsapp-mcp/bin/wadraft lists them "
+    "(`wadraft drafts`), shows one in full (`wadraft show <id>`), sends it "
+    "(`wadraft send <id>`), and also carries the roster of watched chats and "
+    "`wadraft who <name>`, which finds where a named person last wrote and "
+    "where a reply to them should go. Use the whatsapp-drafts skill for any "
+    "of that rather than working it out yourself: nothing is sent until you "
+    "run send, so read the draft out in full and wait for the user's word. "
+)
+
+
 def direct_system_prompt(with_mcp=False):
     """The direct lane's prompt. Only the MCP paragraph differs: the turn
     either has the connectors loaded, or has been told where the local
     replacements are."""
     return SYSTEM_PROMPT_BASE + "\n" + (
-        DIRECT_WITH_MCP_RULE if with_mcp else DIRECT_NO_MCP_RULE)
+        DIRECT_WITH_MCP_RULE if with_mcp else DIRECT_NO_MCP_RULE) + DRAFTS_RULE
 
 
 def lane_system_prompt(lane):

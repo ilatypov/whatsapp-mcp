@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Review desk for the friend watcher, driven from the self-chat.
+
+    wadraft chats                  which conversations are watched, and how
+    wadraft find <text>            chats on the phone, to add one
+    wadraft watch <jid|text>       start watching a chat
+    wadraft unwatch <name>         stop
+    wadraft mode <name> <mode>     off | draft | auto  (auto is 1:1 only)
+    wadraft lang <name> <code>     auto | ru | uk | en | ...
+    wadraft person <name> ...      record who a number belongs to
+    wadraft who <name>             where that person last wrote, and where to answer
+    wadraft drafts [--chat X]      what is waiting
+    wadraft show <id>              one draft in full, with its attachment
+    wadraft edit <id> <text>       rewrite it before sending
+    wadraft send <id>              send it
+    wadraft drop <id> [reason]     discard it
+
+Everything it prints is meant to be read out loud into a WhatsApp reply, so
+it stays plain and short. See skills/whatsapp-drafts/SKILL.md for how the
+self-chat session is expected to use it.
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import drafts
+import friend_lookup
+import friends
+from friends import FriendChat, Person, load_roster
+from wa_watcher_common import send_reply
+
+
+def die(msg, code=1):
+    print(msg)
+    sys.exit(code)
+
+
+def one_chat(roster, term):
+    hits = roster.find(term)
+    if not hits:
+        die(f"No watched chat matches '{term}'. `wadraft chats` lists them, "
+            f"`wadraft find {term}` looks for one to add.")
+    if len(hits) > 1:
+        die("That matches several: " + ", ".join(f"{c.label} ({c.jid})" for c in hits))
+    return hits[0]
+
+
+def cmd_chats(args, roster):
+    if not roster.chats:
+        print("No chats watched yet. `wadraft find <text>` then `wadraft watch <jid>`.")
+        return
+    waiting = {}
+    for d in drafts.pending():
+        waiting[d["chat_jid"]] = waiting.get(d["chat_jid"], 0) + 1
+    for chat in sorted(roster.chats.values(), key=lambda c: c.label.lower()):
+        # "auto" as a language and "auto" as a mode are different things, and
+        # printed side by side in one bracket they read as one word -- so a
+        # detected language is printed as what it was detected AS.
+        lang = (chat.lang if chat.lang != "auto"
+                else f"auto->{chat.language(friends_samples(chat))}")
+        mode = "AUTOPILOT" if chat.may_autopilot else chat.mode
+        line = f"{chat.label}  [{chat.kind}/{mode}]  lang {lang}"
+        if waiting.get(chat.jid):
+            line += f"  {waiting[chat.jid]} waiting"
+        if chat.aliases:
+            line += f"  aka {', '.join(chat.aliases)}"
+        print(line)
+        print(f"    {chat.jid}")
+        if chat.notes:
+            print(f"    note: {chat.notes}")
+    if roster.people:
+        print("people: " + ", ".join(sorted(roster.people)))
+
+
+def cmd_find(args, roster):
+    hits = friend_lookup.search_chats(args.text) if args.text else friend_lookup.recent_chats()
+    if not hits:
+        print("Nothing matches.")
+        return
+    for h in hits:
+        mark = " (watched)" if h["jid"] in roster.chats else ""
+        print(f"{h['name']}  [{h['kind']}]{mark}\n    {h['jid']}  last {h['last']}")
+
+
+def cmd_watch(args, roster):
+    jid = args.target
+    if "@" not in jid:
+        hits = friend_lookup.search_chats(jid)
+        if not hits:
+            die(f"No chat on the phone matches '{jid}'.")
+        if len(hits) > 1:
+            print("That matches several -- name the JID:")
+            for h in hits:
+                print(f"  {h['name']}  {h['jid']}")
+            sys.exit(1)
+        jid = hits[0]["jid"]
+        label = args.label or hits[0]["name"]
+    else:
+        label = args.label or jid
+    kind = args.kind or ("dm" if friend_lookup.is_dm(jid) else "group")
+    mode = args.mode or "draft"
+    if mode == "auto" and kind == "group":
+        die("Autopilot is refused for groups -- everyone in the room reads a "
+            "wrong answer before it can be pulled back. Watch it as draft.")
+    chat = FriendChat(jid, label=label, kind=kind, mode=mode,
+                      lang=args.lang or "auto", aliases=args.alias or [],
+                      notes=args.notes or "")
+    roster.chats[jid] = chat
+    roster.save()
+    detected = chat.language(friends_samples(chat))
+    print(f"Watching {chat.label} [{chat.kind}/{chat.mode}] -- {jid}")
+    print(f"  replies signed {friends.prefix_for(detected).strip()} "
+          f"({'pinned ' + chat.lang if chat.lang != 'auto' else 'detected ' + detected})")
+    if kind == "dm" and args.person:
+        phones = friend_lookup.counterpart_phones(jid)
+        roster.people[args.person] = Person(args.person, phones=phones, dm=jid)
+        roster.save()
+        print(f"  {args.person}: {', '.join(phones) or 'no numbers seen yet'}")
+
+
+def cmd_unwatch(args, roster):
+    chat = one_chat(roster, args.target)
+    del roster.chats[chat.jid]
+    roster.save()
+    print(f"Stopped watching {chat.label}.")
+
+
+def cmd_mode(args, roster):
+    chat = one_chat(roster, args.target)
+    if args.mode not in friends.MODES:
+        die(f"Mode must be one of: {', '.join(friends.MODES)}")
+    if args.mode == "auto" and chat.kind == "group":
+        die(f"{chat.label} is a group -- autopilot is refused there. It stays "
+            f"on {chat.mode}.")
+    chat.mode = args.mode
+    roster.save()
+    if chat.mode == "auto":
+        print(f"{chat.label} is on AUTOPILOT -- replies go straight to the chat, "
+              f"unreviewed. Turn it off with: wadraft mode {chat.label} draft")
+    elif chat.mode == "off":
+        print(f"{chat.label} is off -- still watched for context, never answered.")
+    else:
+        print(f"{chat.label} is on draft -- answers wait for you.")
+
+
+def cmd_lang(args, roster):
+    chat = one_chat(roster, args.target)
+    if args.lang != "auto" and args.lang not in friends.LANG_PREFIXES:
+        die("Known languages: auto, " + ", ".join(sorted(friends.LANG_PREFIXES)))
+    chat.lang = args.lang
+    roster.save()
+    print(f"{chat.label}: {chat.lang} "
+          f"(replies signed {chat.prefix(friends_samples(chat)).strip()})")
+
+
+def friends_samples(chat):
+    """Language samples for a chat, without importing the watcher itself."""
+    import sqlite3
+    from wa_watcher_common import DB_PATH
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute(
+        "select content from messages where chat_jid=? and content!='' "
+        "order by timestamp desc limit 40", (chat.jid,)).fetchall()
+    con.close()
+    return [r[0] for r in rows if not friends.is_ai_message(r[0])]
+
+
+def cmd_person(args, roster):
+    person = roster.people.get(args.name) or Person(args.name)
+    if args.phone:
+        person.phones = sorted(set(person.phones) | set(args.phone))
+    if args.alias:
+        person.aliases = sorted(set(person.aliases) | set(args.alias))
+    if args.dm:
+        person.dm = args.dm
+    if args.from_chat:
+        chat = one_chat(roster, args.from_chat)
+        person.phones = sorted(set(person.phones)
+                               | set(friend_lookup.counterpart_phones(chat.jid)))
+        if chat.kind == "dm" and not person.dm:
+            person.dm = chat.jid
+    roster.people[args.name] = person
+    roster.save()
+    print(f"{person.name}: numbers {', '.join(person.phones) or '(none)'}"
+          f"{'; 1:1 ' + person.dm if person.dm else '; no 1:1 recorded'}")
+
+
+def cmd_who(args, roster):
+    hits = friend_lookup.latest_from(args.name, roster)
+    if not hits:
+        print(f"Nothing from '{args.name}' in the watched chats.")
+    else:
+        print(f"Latest from {args.name}:")
+        for h in hits[: args.limit]:
+            body = h["content"] or f"({h['media_type'] or 'no text'})"
+            print(f"  {h['ts']}  in {h['label']} [{h['kind']}/{h['mode']}]: {body[:200]}")
+    dm = friend_lookup.dm_for(args.name, roster)
+    if dm and dm["watched"]:
+        print(f"1:1 with them: {dm['label']} ({dm['jid']}) -- watched.")
+    elif dm:
+        print(f"1:1 with them exists but is NOT watched: {dm['jid']}\n"
+              f"  add it with: wadraft watch {dm['jid']} --label '{args.name}'")
+    else:
+        print("No 1:1 with them found. If the answer shouldn't be read by the "
+              "group, start one on the phone first, then `wadraft find`.")
+    waiting = [d for d in drafts.pending()
+               if any(d["chat_jid"] == h["jid"] for h in hits)]
+    for d in waiting:
+        print("waiting: " + drafts.summarize(d))
+
+
+def cmd_drafts(args, roster):
+    records = drafts.load() if args.all else drafts.pending()
+    if args.chat:
+        chat = one_chat(roster, args.chat)
+        records = [d for d in records if d["chat_jid"] == chat.jid]
+    if not records:
+        print("No drafts waiting." if not args.all else "Nothing recorded yet.")
+        return
+    for d in records[-args.limit:]:
+        print(drafts.summarize(d))
+
+
+def cmd_show(args, roster):
+    d = drafts.get(args.id)
+    if not d:
+        die(f"No draft {args.id}.")
+    print(f"{d['id']}  {d['chat_label']}  [{d.get('lang') or '?'}]  {d['status']}")
+    trigger = d.get("trigger") or {}
+    if trigger:
+        print(f"in reply to {trigger.get('from', 'them')} at {trigger.get('ts', '?')}:")
+        print(f"  {trigger.get('excerpt', '')}")
+    print(f"would be sent as: {d.get('prefix', '')}<text below>"
+          + ("  (quoting their message)" if d.get("reply_to") else ""))
+    print("---")
+    print(d["text"])
+    print("---")
+    if d.get("attachment"):
+        exists = os.path.exists(d["attachment"])
+        print(f"attachment: {d['attachment']}" + ("" if exists else "  (MISSING)"))
+        print("  read it before approving -- ATTACH: that path to see it yourself")
+    if d.get("sent_id"):
+        print(f"sent at {d.get('sent_at')} as {d['sent_id']}")
+
+
+def cmd_edit(args, roster):
+    text = args.text
+    if args.file:
+        text = open(os.path.expanduser(args.file)).read().strip()
+    if not text:
+        die("Nothing to save -- pass the new text, or --file.")
+    d = drafts.update(args.id, text=text)
+    if not d:
+        die(f"No draft {args.id}.")
+    print(f"{args.id} rewritten:\n{d['text']}")
+
+
+def cmd_send(args, roster):
+    d = drafts.get(args.id)
+    if not d:
+        die(f"No draft {args.id}.")
+    if d["status"] != drafts.PENDING and not args.again:
+        die(f"{args.id} is already {d['status']}. `--again` sends it anyway.")
+    if args.text:
+        d = drafts.update(args.id, text=args.text)
+    chat = roster.chats.get(d["chat_jid"])
+    if chat:
+        lang = chat.language(friends_samples(chat) + [d["text"]])
+        prefix = friends.prefix_for(lang)
+    else:
+        lang, prefix = d.get("lang", ""), d.get("prefix") or friends.prefix_for("en")
+    quote = d.get("reply_to")
+    if args.no_reply:
+        quote = None
+    elif args.reply and not quote:
+        quote = (d.get("trigger") or {}).get("id")
+    attachment = d.get("attachment") if not args.no_file else None
+    try:
+        result = send_reply(d["chat_jid"], prefix, d["text"],
+                            media_path=attachment, gif=d.get("gif"),
+                            reply_to_message_id=quote)
+    except Exception as e:
+        die(f"Send failed: {e}")
+    drafts.mark_sent(args.id, (result or {}).get("message_id"))
+    print(f"Sent to {d['chat_label']} as {prefix.strip()}"
+          + (" (quoting their message)" if quote else "")
+          + (f" with {os.path.basename(attachment)}" if attachment else ""))
+
+
+def cmd_drop(args, roster):
+    d = drafts.mark_dropped(args.id, reason=args.reason or "")
+    if not d:
+        die(f"No draft {args.id}.")
+    print(f"Dropped {args.id}"
+          + (f" -- {args.reason}" if args.reason else "") + ".")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="wadraft", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("chats").set_defaults(fn=cmd_chats)
+
+    f = sub.add_parser("find"); f.add_argument("text", nargs="?", default="")
+    f.set_defaults(fn=cmd_find)
+
+    w = sub.add_parser("watch"); w.add_argument("target")
+    w.add_argument("--label"); w.add_argument("--kind", choices=friends.KINDS)
+    w.add_argument("--mode", choices=friends.MODES); w.add_argument("--lang")
+    w.add_argument("--alias", action="append"); w.add_argument("--notes")
+    w.add_argument("--person", help="record the other party under this name")
+    w.set_defaults(fn=cmd_watch)
+
+    u = sub.add_parser("unwatch"); u.add_argument("target"); u.set_defaults(fn=cmd_unwatch)
+
+    m = sub.add_parser("mode"); m.add_argument("target"); m.add_argument("mode")
+    m.set_defaults(fn=cmd_mode)
+
+    l = sub.add_parser("lang"); l.add_argument("target"); l.add_argument("lang")
+    l.set_defaults(fn=cmd_lang)
+
+    pe = sub.add_parser("person"); pe.add_argument("name")
+    pe.add_argument("--phone", action="append"); pe.add_argument("--alias", action="append")
+    pe.add_argument("--dm"); pe.add_argument("--from-chat")
+    pe.set_defaults(fn=cmd_person)
+
+    wh = sub.add_parser("who"); wh.add_argument("name")
+    wh.add_argument("--limit", type=int, default=5); wh.set_defaults(fn=cmd_who)
+
+    d = sub.add_parser("drafts"); d.add_argument("--chat"); d.add_argument("--all", action="store_true")
+    d.add_argument("--limit", type=int, default=20); d.set_defaults(fn=cmd_drafts)
+
+    s = sub.add_parser("show"); s.add_argument("id"); s.set_defaults(fn=cmd_show)
+
+    e = sub.add_parser("edit"); e.add_argument("id"); e.add_argument("text", nargs="?", default="")
+    e.add_argument("--file"); e.set_defaults(fn=cmd_edit)
+
+    sd = sub.add_parser("send"); sd.add_argument("id"); sd.add_argument("--text")
+    sd.add_argument("--reply", action="store_true", help="quote their message")
+    sd.add_argument("--no-reply", action="store_true", help="send without quoting")
+    sd.add_argument("--no-file", action="store_true", help="send the text without the attachment")
+    sd.add_argument("--again", action="store_true", help="send one already sent or dropped")
+    sd.set_defaults(fn=cmd_send)
+
+    dr = sub.add_parser("drop"); dr.add_argument("id"); dr.add_argument("reason", nargs="?")
+    dr.set_defaults(fn=cmd_drop)
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    roster = load_roster()
+    args.fn(args, roster)
+
+
+if __name__ == "__main__":
+    main()
