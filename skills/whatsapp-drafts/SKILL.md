@@ -74,7 +74,7 @@ change X"). If they want a change, `edit` it and show the new text before
 sending, unless the change they asked for is trivially exact.
 
 `send` decides the language tag itself from the final text (`[ии] ` for
-Russian, `[ШІ] ` for Ukrainian, `[ai] ` for English), so an edit that changes
+Russian, `[ші] ` for Ukrainian, `[ai] ` for English), so an edit that changes
 the language re-tags correctly. It quote-replies when the draft says to;
 `--reply` / `--no-reply` overrides.
 

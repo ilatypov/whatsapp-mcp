@@ -7,7 +7,7 @@
     "       draft an answer is written and queued for review (default)",
     "       auto  the answer is sent straight through -- 1:1 chats only",
     "lang:  auto  read off the conversation (ru / uk / en are detected)",
-    "       ru    pin it -- the reply is tagged [ии], [ШІ], [ai], ...",
+    "       ru    pin it -- the reply is tagged [ии], [ші], [ai], ...",
     "aliases: what you call the chat when you type at the self-chat.",
     "notes:   one line of context handed to the model about this chat.",
     "people:  which numbers are whom, so `wadraft who <name>` can find",

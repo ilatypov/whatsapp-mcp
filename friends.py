@@ -46,8 +46,8 @@ KINDS = ("dm", "group")
 # short, bracketed, and obviously not a human speaking.
 LANG_PREFIXES = {
     "ru": "[ии] ",
-    "uk": "[ШІ] ",
-    "be": "[ШІ] ",
+    "uk": "[ші] ",
+    "be": "[ші] ",
     "en": "[ai] ",
     "it": "[IA] ",
     "es": "[IA] ",

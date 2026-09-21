@@ -142,7 +142,7 @@ class WatcherDecisionTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         args, kwargs = self.sent[0]
         self.assertEqual(args[0], "a@lid")
-        self.assertEqual(args[1], "[ШІ] ")
+        self.assertEqual(args[1], "[ші] ")
         self.assertEqual(drafts.pending(), [])
         self.assertEqual(drafts.load()[0]["status"], drafts.SENT)
 

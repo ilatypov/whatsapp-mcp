@@ -53,7 +53,7 @@ class LanguageDetectionTests(unittest.TestCase):
 
     def test_prefixes_differ_per_language(self):
         self.assertEqual(friends.prefix_for("ru"), "[ии] ")
-        self.assertEqual(friends.prefix_for("uk"), "[ШІ] ")
+        self.assertEqual(friends.prefix_for("uk"), "[ші] ")
         self.assertEqual(friends.prefix_for("en"), "[ai] ")
         self.assertEqual(friends.prefix_for("klingon"), "[ai] ")
 
@@ -64,7 +64,10 @@ class AiTagTests(unittest.TestCase):
 
     def test_recognizes_every_watchers_tag(self):
         for text in ("[ai] hello", "[claude] hello", "[ии] привет",
-                     "[ШІ] привіт", "[IA] ciao", "[KI] hallo"):
+                     "[ші] привіт", "[IA] ciao", "[KI] hallo",
+                     # The tags were upper-case before; replies already sent
+                     # with those are still the bot's own.
+                     "[ИИ] привет", "[ШІ] привіт"):
             self.assertTrue(friends.is_ai_message(text), text)
 
     def test_leaves_ordinary_messages_alone(self):
@@ -128,7 +131,7 @@ class RosterTests(unittest.TestCase):
     def test_pinned_language_beats_the_text(self):
         chat = friends.FriendChat("a@lid", label="A", lang="uk")
         self.assertEqual(chat.language(["привет как дела, всё хорошо"]), "uk")
-        self.assertEqual(chat.prefix(["привет как дела"]), "[ШІ] ")
+        self.assertEqual(chat.prefix(["привет как дела"]), "[ші] ")
 
     def test_auto_language_reads_the_text(self):
         chat = friends.FriendChat("a@lid", label="A", lang="auto")
