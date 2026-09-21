@@ -11,8 +11,10 @@ message plausibly refers to a past attachment (photo/document/etc mentioned
 by content), the most recent matching ones are actually downloaded and
 described via a throwaway one-off classification call (cached by message ID
 in wa_watcher_common, shared with direct_session_watcher.py, so the same
-file is never redescribed). Skips its own "[ai] " replies so it never talks
-to itself. Only replies when
+file is never redescribed). The bridge records what it sends into the same
+DB (see its /api/send handler), so past replies come back with the history;
+the "[ai] " prefix is what keeps this watcher from answering them as if they
+were new messages, so it never talks to itself. Only replies when
 the reply would actually be useful to whoever sent the message -- no idle
 chatter, no filler, and never a reply to an old message unless the new
 message actually asks about it."""
@@ -316,16 +318,22 @@ def save_state(state):
 
 
 def format_history(rows, own_replies=()):
-    """Render recent chat history for the prompt. The bridge does not store
-    the messages it sends itself, so our own replies are absent from `rows`
-    -- without them the model has no idea what it already said and happily
-    says it again. record_own_reply keeps a local record of them; they are
-    merged back in here in chronological order, labelled so the prompt can
-    tell the model not to repeat them."""
+    """Render recent chat history for the prompt, including our own past
+    replies -- without them the model has no idea what it already said and
+    happily says it again.
+
+    The bridge now records what it sends (see the /api/send handler in
+    whatsapp-bridge/main.go), so a reply usually arrives here inside `rows`,
+    tagged with REPLY_PREFIX. record_own_reply's local list stays as the
+    fallback for replies sent before that change, and for anything the store
+    missed; entries already present in `rows` are dropped rather than shown
+    twice."""
     entries = []
+    stored_replies = set()
     for _id, sender, content, ts, is_from_me, media_type, filename in rows:
         if content and content.startswith(REPLY_PREFIX):
             speaker = "AI (you)"
+            stored_replies.add(content[len(REPLY_PREFIX):].strip())
         elif is_from_me:
             speaker = OWNER
         else:
@@ -342,6 +350,8 @@ def format_history(rows, own_replies=()):
             continue
         if oldest_ts and ts < oldest_ts:
             continue  # older than this window; the caller only asked for the tail
+        if text in stored_replies:
+            continue  # already in `rows` from the store -- don't show it twice
         entries.append((ts, f"{ts} AI (you): {text}"))
     entries.sort(key=lambda entry: entry[0])
     return "\n".join(line for _, line in entries) if entries else "(no earlier history available)"
@@ -446,9 +456,11 @@ def remember_seen_content(state, msg_id, content):
 
 def record_own_reply(state, text, reply_id=None):
     """Remember a reply we just sent, so format_history can show it back to
-    the model later -- the bridge keeps no record of its own outgoing
-    messages, so this local list is our only memory of what has already been
-    said. Bounded to OWN_REPLY_LIMIT, oldest dropped first."""
+    the model later. The bridge does record outgoing messages now, so this
+    list is a fallback rather than the only memory of what has been said --
+    it still covers replies sent before that change, and it is what
+    amend_own_reply rewrites when a reply gets edited in place. Bounded to
+    OWN_REPLY_LIMIT, oldest dropped first."""
     replies = state.setdefault("own_replies", [])
     replies.append({
         "ts": datetime.now(timezone.utc).replace(microsecond=0).isoformat(sep=" "),
