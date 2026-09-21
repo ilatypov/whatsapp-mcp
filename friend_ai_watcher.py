@@ -243,19 +243,50 @@ def speaker_name(roster, chat, sender, is_from_me):
     return f"someone (…{str(sender)[-4:]})"
 
 
-def format_history(roster, chat, rows):
+def fetch_linked_history(roster, chat, before_ts, limit):
+    """Recent messages of this chat, merged with the same person's other ones.
+
+    A friend with two WhatsApp identities holds one conversation across two
+    chats: they read an answer sent to the old JID and reply on the new one.
+    Fetching only `chat` hands the model half a thread -- a question with no
+    visible antecedent, or an offer it then makes twice. So every chat linked
+    to the same person (friends.Roster.identity_chats) is read, the rows are
+    interleaved by timestamp, and the newest `limit` of the merged stream are
+    kept -- the same budget as one chat, spent on whichever lines are actually
+    the most recent.
+
+    Each row is paired with the chat it came from, so the transcript can say
+    where a line was said and media can be downloaded from the right chat.
+    """
+    chats = roster.identity_chats(chat)
+    if len(chats) == 1:
+        return [(row, chat) for row in _fetch_history(chat.jid, before_ts, limit)]
+    pairs = []
+    for other in chats:
+        pairs.extend((row, other)
+                     for row in _fetch_history(other.jid, before_ts, limit))
+    pairs.sort(key=lambda pair: str(pair[0][3]))
+    return pairs[-limit:]
+
+
+def format_history(roster, chat, pairs):
     lines = []
-    for _id, sender, content, ts, is_from_me, media_type, filename in rows:
+    for row, origin in pairs:
+        _id, sender, content, ts, is_from_me, media_type, filename = row
         text = (content or "").strip()
         if is_ai_message(text):
             speaker = "AI (you, already sent)"
             text = text.split("] ", 1)[-1]
         else:
-            speaker = speaker_name(roster, chat, sender, is_from_me)
+            speaker = speaker_name(roster, origin, sender, is_from_me)
         if media_type:
             text = f"{text} [attached {media_type}: {filename or 'unnamed'}]".strip()
-        if text:
-            lines.append(f"{ts} {speaker}: {text}")
+        if not text:
+            continue
+        # Only mark the lines from elsewhere: in the common one-chat case the
+        # marker would be noise on every single line.
+        where = "" if origin.jid == chat.jid else f" (in the {origin.label} chat)"
+        lines.append(f"{ts} {speaker}{where}: {text}")
     return "\n".join(lines) if lines else "(no earlier history available)"
 
 
@@ -318,14 +349,17 @@ def resolve_quoted_message(roster, chat, quoted_message_id):
     return note + "\n"
 
 
-def maybe_fetch_referenced_media(chat, content, history_rows, limit=2):
+def maybe_fetch_referenced_media(chat, content, history_pairs, limit=2):
     if not content or not REFERENCE_RE.search(content):
         return ""
-    media_rows = [r for r in history_rows if r[5]]
+    media_pairs = [p for p in history_pairs if p[0][5]]
     notes = []
-    for _id, sender, hcontent, ts, is_from_me, media_type, filename in media_rows[-limit:]:
+    for row, origin in media_pairs[-limit:]:
+        _id, sender, hcontent, ts, is_from_me, media_type, filename = row
         try:
-            dl = download_media(_id, chat.jid)
+            # From the chat the file was actually sent in, which with a linked
+            # identity is not always the chat being answered.
+            dl = download_media(_id, origin.jid)
             if dl.get("success"):
                 desc = describe_media(_id, dl["path"], media_type, LOG_PATH)
                 notes.append(f"({ts}, {media_type} '{filename or 'unnamed'}': "
@@ -497,9 +531,9 @@ def handle_message(roster, chat, row):
     ensure_brief(roster, chat, audience)
     quoted_note = resolve_quoted_message(roster, chat, quoted_message_id)
     media_note = build_media_note(chat.jid, msg_id, media_type)
-    history_rows = _fetch_history(chat.jid, ts, HISTORY_LIMIT)
-    history = format_history(roster, chat, history_rows)
-    past_media_note = maybe_fetch_referenced_media(chat, content, history_rows)
+    history_pairs = fetch_linked_history(roster, chat, ts, HISTORY_LIMIT)
+    history = format_history(roster, chat, history_pairs)
+    past_media_note = maybe_fetch_referenced_media(chat, content, history_pairs)
 
     answer = classify_and_answer(chat, who, audience, display, history,
                                  media_note, past_media_note, quoted_note)

@@ -9,6 +9,7 @@
     wadraft mode <name> <mode>     off | draft | auto  (auto is 1:1 only)
     wadraft lang <name> <code>     auto | ru | uk | en | ...
     wadraft person <name> ...      record who a number belongs to
+    wadraft link <name> <chat>...  these chats are one human (histories merge)
     wadraft who <name>             where that person last wrote, and where to answer
     wadraft drafts [--chat X]      what is waiting
     wadraft show <id>              one draft in full, with its attachment
@@ -69,6 +70,12 @@ def cmd_chats(args, roster):
             line += f"  {waiting[chat.jid]} waiting"
         if chat.aliases:
             line += f"  aka {', '.join(chat.aliases)}"
+        if chat.person:
+            others = [c.label for c in roster.identity_chats(chat)
+                      if c.jid != chat.jid]
+            line += f"  is {chat.person}"
+            if others:
+                line += f" (one conversation with {', '.join(others)})"
         print(line)
         print(f"    {chat.jid}")
         if chat.notes:
@@ -125,9 +132,21 @@ def cmd_watch(args, roster):
             print(f"  no background: {record.get('reason', 'unknown')}")
     if kind == "dm" and args.person:
         phones = friend_lookup.counterpart_phones(jid)
-        roster.people[args.person] = Person(args.person, phones=phones, dm=jid)
+        existing = roster.people.get(args.person)
+        if existing:
+            existing.phones = sorted(set(existing.phones) | set(phones))
+            existing.dm = existing.dm or jid
+        else:
+            roster.people[args.person] = Person(args.person, phones=phones, dm=jid)
+        # Naming the person also links the chat to them, so a second identity
+        # of somebody already watched is read as one conversation.
+        chat.person = args.person
         roster.save()
         print(f"  {args.person}: {', '.join(phones) or 'no numbers seen yet'}")
+        siblings = [c for c in roster.identity_chats(chat) if c.jid != jid]
+        if siblings:
+            print("  same person as " + ", ".join(c.label for c in siblings)
+                  + " -- their histories are read as one conversation")
 
 
 def speaker_for(roster, chat):
@@ -194,18 +213,25 @@ def cmd_mode(args, roster):
     chat = one_chat(roster, args.target)
     if args.mode not in friends.MODES:
         die(f"Mode must be one of: {', '.join(friends.MODES)}")
+    # One person's two identities are one conversation, so they get one mode:
+    # leaving the second on draft answers half of what they write and queues
+    # the other half, which reads as the bot ignoring them at random.
+    targets = [c for c in roster.identity_chats(chat)
+               if not (args.mode == "auto" and c.kind == "group")]
     if args.mode == "auto" and chat.kind == "group":
         die(f"{chat.label} is a group -- autopilot is refused there. It stays "
             f"on {chat.mode}.")
-    chat.mode = args.mode
+    for c in targets:
+        c.mode = args.mode
     roster.save()
-    if chat.mode == "auto":
-        print(f"{chat.label} is on AUTOPILOT -- replies go straight to the chat, "
+    names = ", ".join(c.label for c in targets)
+    if args.mode == "auto":
+        print(f"{names} on AUTOPILOT -- replies go straight to the chat, "
               f"unreviewed. Turn it off with: wadraft mode {chat.label} draft")
-    elif chat.mode == "off":
-        print(f"{chat.label} is off -- still watched for context, never answered.")
+    elif args.mode == "off":
+        print(f"{names} off -- still watched for context, never answered.")
     else:
-        print(f"{chat.label} is on draft -- answers wait for you.")
+        print(f"{names} on draft -- answers wait for you.")
 
 
 def cmd_lang(args, roster):
@@ -238,16 +264,48 @@ def cmd_person(args, roster):
         person.aliases = sorted(set(person.aliases) | set(args.alias))
     if args.dm:
         person.dm = args.dm
-    if args.from_chat:
-        chat = one_chat(roster, args.from_chat)
+    for term in (args.from_chat or []):
+        chat = one_chat(roster, term)
         person.phones = sorted(set(person.phones)
                                | set(friend_lookup.counterpart_phones(chat.jid)))
         if chat.kind == "dm" and not person.dm:
             person.dm = chat.jid
+        chat.person = args.name
     roster.people[args.name] = person
     roster.save()
     print(f"{person.name}: numbers {', '.join(person.phones) or '(none)'}"
           f"{'; 1:1 ' + person.dm if person.dm else '; no 1:1 recorded'}")
+
+
+def cmd_link(args, roster):
+    """Declare that several chats are the same human -- or undo it.
+
+    The watcher merges the histories of chats naming one person, so this is
+    what makes a friend's second WhatsApp identity stop being a stranger with
+    no past. Nothing is guessed: the link exists only because it was typed.
+    """
+    chats = [one_chat(roster, t) for t in args.target]
+    for chat in chats:
+        chat.person = "" if args.unlink else args.name
+    person = roster.people.get(args.name) or Person(args.name)
+    if not args.unlink:
+        for chat in chats:
+            person.phones = sorted(set(person.phones)
+                                   | set(friend_lookup.counterpart_phones(chat.jid)))
+            if chat.kind == "dm" and not person.dm:
+                person.dm = chat.jid
+        roster.people[args.name] = person
+    roster.save()
+    if args.unlink:
+        print("Unlinked: " + ", ".join(c.label for c in chats))
+        return
+    linked = roster.identity_chats(chats[0])
+    print(f"{args.name} is one conversation across: "
+          + ", ".join(f"{c.label} [{c.kind}/{c.mode}]" for c in linked))
+    modes = {c.mode for c in linked}
+    if len(modes) > 1:
+        print("  note: these are not all on the same mode -- "
+              f"wadraft mode {args.name} <mode> sets them together")
 
 
 def cmd_who(args, roster):
@@ -395,8 +453,16 @@ def build_parser():
 
     pe = sub.add_parser("person"); pe.add_argument("name")
     pe.add_argument("--phone", action="append"); pe.add_argument("--alias", action="append")
-    pe.add_argument("--dm"); pe.add_argument("--from-chat")
+    pe.add_argument("--dm")
+    pe.add_argument("--from-chat", action="append",
+                    help="a chat that is this person (repeatable); links it")
     pe.set_defaults(fn=cmd_person)
+
+    lk = sub.add_parser("link"); lk.add_argument("name")
+    lk.add_argument("target", nargs="+")
+    lk.add_argument("--unlink", action="store_true",
+                    help="detach the named chats instead")
+    lk.set_defaults(fn=cmd_link)
 
     wh = sub.add_parser("who"); wh.add_argument("name")
     wh.add_argument("--limit", type=int, default=5); wh.set_defaults(fn=cmd_who)

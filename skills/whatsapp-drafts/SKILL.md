@@ -35,6 +35,7 @@ wadraft brief <name> [--rebuild] [--days 90]
 wadraft mode <name> off|draft|auto
 wadraft lang <name> auto|ru|uk|en
 wadraft person <name> [--phone N] [--alias A] [--dm <jid>] [--from-chat <name>]
+wadraft link <name> <chat> [<chat>...] [--unlink]
 ```
 
 ## What a newly watched chat knows
@@ -113,6 +114,27 @@ that person's number so `who` can find them later.
 
 New chats start on draft, and the watcher picks them up on its next poll —
 no restart.
+
+## One person, two WhatsApp identities
+
+WhatsApp often gives the same human a second identity — a `@lid` JID beside
+their number — and the two are separate chats in the store even though the
+person sees one thread: they read a reply sent to the old chat and answer on
+the new one. Searching by phone number will not find the `@lid` one, because
+it carries no number; compare the recent messages instead.
+
+`wadraft link <name> <chat> <chat>` declares them one human. The watcher then
+reads their histories as a single conversation — the rows are merged by
+timestamp into one transcript, lines from the other chat marked as such — so
+an answer is never written blind to what was said on the other side.
+`wadraft mode <name> <mode>` then moves every identity together, which
+matters most for autopilot: half a person on auto answers some of what they
+write and queues the rest. `--unlink` detaches. `watch --person <name>` links
+as it adds, so a second identity of somebody already watched joins their
+conversation immediately.
+
+Nothing is guessed: two chats are one person only because it was typed. Ask
+before linking if the evidence is a hunch rather than a match.
 
 ## Things to keep straight
 
