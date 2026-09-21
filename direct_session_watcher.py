@@ -160,6 +160,22 @@ WHATSAPP_FORMAT_RULES = (
     "than sending bare lines that WhatsApp will reformat. "
 )
 
+# What the user sees while a turn is still running: one short note per tool
+# call, built from the call's own arguments. Most tools name a file or a
+# pattern and read fine on their own; Bash carries a command line, which is
+# the wrong thing to put in a chat -- so the note uses the `description`
+# field, and this asks for it to be written. Shared, because a lane's calls
+# are narrated by the same reporter.
+TOOL_NOTE_RULE = (
+    "While a turn runs, the user watches it through one short note per tool "
+    "call, written from the call itself. Bash is the one that needs you: its "
+    "note is the `description` field verbatim, so put a description on every "
+    "Bash call -- a plain sentence saying what the command is for (\"Restart "
+    "the watcher service\"), never the command line restated. Without one "
+    "the note can only name the program being run, which tells the user "
+    "much less. A subagent's `description` is used the same way. "
+)
+
 # Why the reply must come back as text rather than be sent directly. Also
 # shared: a lane's reply is relayed by the same watcher, under one more tag.
 WHATSAPP_RELAY_RULE = (
@@ -176,6 +192,7 @@ SYSTEM_PROMPT_BASE = (
     "which is being used as a remote interface to this Claude Code session. "
     + WHATSAPP_FORMAT_RULES
     + WHATSAPP_RELAY_RULE
+    + TOOL_NOTE_RULE
     + "Normal actions (bash, file edits, writes) execute immediately, no "
     "confirmation needed -- just do the work and report what happened. "
     "The one exception is anything requiring sudo/su/pkexec/doas: that is "
@@ -346,6 +363,7 @@ def lane_system_prompt(lane):
         LANE_PROMPT_HEADER.format(prefix=lane.prefix)
         + WHATSAPP_FORMAT_RULES
         + WHATSAPP_RELAY_RULE
+        + TOOL_NOTE_RULE
         + LANE_TAG_RULE
         + LANE_ASK_RULE
         + LANE_NO_MCP_RULE
@@ -479,6 +497,41 @@ GENERIC_DETAIL_KEYS = (
 )
 
 
+# Words that start a command without being the point of it -- the scaffolding
+# in front of the program actually being run.
+COMMAND_SCAFFOLD = ("cd", "export", "set", "source", ".", "exec", "time")
+
+# A leading VAR=value, which is scaffolding of the same kind.
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def summarize_command(command):
+    """A command line reduced to the program it runs.
+
+    Only ever the fallback: a Bash call is supposed to carry a description,
+    and when it does that sentence is used instead. Pasting the line itself
+    is the wrong thing for a chat -- a pipeline or a heredoc is a screenful,
+    and the note is meant to be glanceable -- so keep the part that says what
+    is happening: a `cd` and a leading VAR=value are scaffolding, and the
+    first real program, with its subcommand where it has one, is the news.
+    """
+    text = " ".join(command.split())
+    for segment in re.split(r"\s*(?:&&|\|\||[|;])\s*", text):
+        words = segment.split()
+        while words and ASSIGNMENT.match(words[0]):
+            words.pop(0)
+        if not words or words[0] in COMMAND_SCAFFOLD:
+            continue
+        phrase = words[0].rsplit("/", 1)[-1]
+        # A subcommand ("git status") is worth the second word; a flag, a
+        # path or a quoted script body is not -- that is the command line
+        # again, which is what this is here to avoid.
+        if len(words) > 1 and re.fullmatch(r"[a-z][a-z0-9_-]{0,15}", words[1]):
+            phrase += " " + words[1]
+        return phrase
+    return text[:40]
+
+
 def tool_task(name, tool_input):
     """One phrase saying what this call is for, in the present tense."""
     if name in TOOL_OWN_DESCRIPTION:
@@ -488,7 +541,8 @@ def tool_task(name, tool_input):
         # No description written for us: fall back to the thing itself rather
         # than to a bare tool name, which would say nothing at all.
         if name == "Bash":
-            return "Running " + first_detail(tool_input, ("command",))
+            return "Running " + summarize_command(
+                first_detail(tool_input, ("command",)))
         return "Handing a subtask to " + (
             first_detail(tool_input, ("subagent_type",)) or "a subagent")
     if name == "Skill":

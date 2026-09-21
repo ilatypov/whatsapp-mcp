@@ -348,9 +348,30 @@ class ToolNoteTest(unittest.TestCase):
         self.assertIn("→ List files", note)
         self.assertNotIn("ls -la", note)
 
-    def test_a_bash_call_without_one_falls_back_to_the_command(self):
+    def test_a_bash_call_without_one_names_the_program_only(self):
         note = watcher.describe_tool_use(self.use("Bash", command="ls -la /tmp"))
-        self.assertIn("Running ls -la /tmp", note)
+        self.assertIn("Running ls", note)
+        self.assertNotIn("-la", note)
+
+    def test_the_fallback_skips_scaffolding_to_the_real_command(self):
+        note = watcher.describe_tool_use(self.use(
+            "Bash", command="cd /srv && PAGER=cat git log --oneline | head"))
+        self.assertIn("Running git log", note)
+        self.assertNotIn("/srv", note)
+        self.assertNotIn("--oneline", note)
+
+    def test_the_fallback_does_not_paste_a_script_body(self):
+        note = watcher.describe_tool_use(self.use(
+            "Bash", command="python3 - <<'PY'\nprint(secret)\nPY"))
+        self.assertIn("Running python3", note)
+        self.assertNotIn("secret", note)
+
+    def test_both_prompts_ask_for_a_bash_description(self):
+        for prompt in (watcher.direct_system_prompt(),
+                       watcher.lane_system_prompt(
+                           watcher.lanes.Lane("d", "/tmp", "d", "Demo"))):
+            self.assertIn("description", prompt)
+            self.assertIn("one short note per tool call", prompt)
 
     def test_a_read_reads_as_a_sentence(self):
         note = watcher.describe_tool_use(self.use("Read", file_path="/tmp/a.py"))
