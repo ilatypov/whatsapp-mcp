@@ -199,6 +199,19 @@ class LanePromptTest(unittest.TestCase):
         self.assertIn("ATTACH:", prompt)
         self.assertIn('"vz:"', prompt)
 
+    def test_a_lane_keeps_what_it_generates_with_the_project(self):
+        # Generated files belong beside the project, sent straight from
+        # there -- and the path has to be said, or the user cannot keep or
+        # delete the file without asking where it went.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lanes.json"
+            path.write_text('{"lanes": {"vz": {"dir": "' + tmp +
+                            '", "session": "abc"}}}')
+            lane = lanes.load_lanes(path)["vz"]
+        prompt = watcher.lane_system_prompt(lane)
+        self.assertIn("this project's own directory", prompt)
+        self.assertIn("Say the path in your reply", prompt)
+
     def test_a_lane_prompt_leaves_out_the_direct_lane_machinery(self):
         # A lane must not be told it has a text-only history to carry, nor
         # offered the "reply GO" escalation, which it cannot honour.
