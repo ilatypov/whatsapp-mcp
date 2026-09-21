@@ -142,11 +142,11 @@ class BriefStoreTest(unittest.TestCase):
         self.assertEqual(chat_brief.brief_note("nobody@s", self.path), "")
 
     def test_note_carries_the_text_and_says_when_it_was_read(self):
-        chat_brief.save_brief("c@s", {"text": "knows Bob", "days": 30,
+        chat_brief.save_brief("c@s", {"text": "knows Anna", "days": 30,
                                       "messages": 5, "built_at": NOW.isoformat()},
                               path=self.path)
         note = chat_brief.brief_note("c@s", self.path)
-        self.assertIn("knows Bob", note)
+        self.assertIn("knows Anna", note)
         self.assertIn("2026-09-21", note)
 
     def test_staleness(self):
@@ -164,26 +164,26 @@ class BriefStoreTest(unittest.TestCase):
         def fake(transcript, owner, audience, days, count, timeout=None):
             calls["transcript"] = transcript
             calls["audience"] = audience
-            return "Bob's Honda case is open."
+            return "Anna's move is still open."
 
         real, chat_brief.summarize = chat_brief.summarize, fake
         try:
             record = chat_brief.build_brief(
-                "c@s", "Owner", "Bob", speaker, db_path=self.db,
+                "c@s", "Owner", "Anna", speaker, db_path=self.db,
                 path=self.path, describe=False, now=NOW)
         finally:
             chat_brief.summarize = real
-        self.assertEqual(record["text"], "Bob's Honda case is open.")
+        self.assertEqual(record["text"], "Anna's move is still open.")
         self.assertEqual(record["messages"], 5)
         self.assertIn("m4", calls["transcript"])
-        self.assertEqual(calls["audience"], "Bob")
+        self.assertEqual(calls["audience"], "Anna")
         stored = json.load(open(self.path))
         self.assertIn("c@s", stored)
 
     def test_an_empty_window_is_reported_not_stored(self):
         make_db(self.db, [])
         record = chat_brief.build_brief(
-            "c@s", "Owner", "Bob", speaker, db_path=self.db,
+            "c@s", "Owner", "Anna", speaker, db_path=self.db,
             path=self.path, describe=False, now=NOW)
         self.assertEqual(record["text"], "")
         self.assertIn("no messages", record["reason"])
@@ -195,13 +195,45 @@ class BriefStoreTest(unittest.TestCase):
             lambda *a, **k: None
         try:
             record = chat_brief.build_brief(
-                "c@s", "Owner", "Bob", speaker, db_path=self.db,
+                "c@s", "Owner", "Anna", speaker, db_path=self.db,
                 path=self.path, describe=False, now=NOW)
         finally:
             chat_brief.summarize = real
         self.assertEqual(record["text"], "")
         self.assertIn("failed", record["reason"])
         self.assertFalse(Path(self.path).exists())
+
+
+class SummarizeModelTest(unittest.TestCase):
+    """The briefing is read by the same model that later drafts the replies."""
+
+    def run_summarize(self, **kwargs):
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stdout = json.dumps({"result": "a briefing"})
+
+        def fake_run(cmd, **_):
+            seen["cmd"] = cmd
+            return Done()
+
+        real, chat_brief.subprocess.run = chat_brief.subprocess.run, fake_run
+        try:
+            out = chat_brief.summarize("t", "Owner", "Anna", 30, 5, **kwargs)
+        finally:
+            chat_brief.subprocess.run = real
+        return seen["cmd"], out
+
+    def test_the_model_is_named_on_the_command_line(self):
+        cmd, out = self.run_summarize()
+        self.assertEqual(out, "a briefing")
+        self.assertIn("--model", cmd)
+        self.assertEqual(cmd[cmd.index("--model") + 1], chat_brief.CLAUDE_MODEL)
+
+    def test_the_caller_can_override_it(self):
+        cmd, _ = self.run_summarize(model="opus")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "opus")
 
 
 if __name__ == "__main__":

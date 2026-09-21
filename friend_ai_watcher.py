@@ -81,6 +81,14 @@ LANG_SAMPLE_LIMIT = 40  # messages read back to decide what language a chat is i
 MAX_TURN_ATTEMPTS = 3
 CLAUDE_TIMEOUT = 600
 
+# Which model drafts. A friend reply is a short, well-scoped piece of writing
+# against a prompt that already carries the history and the briefing, and
+# there are many chats: Sonnet answers these as well as a larger model and
+# leaves the bigger budget for the self-chat, which reasons about the machine
+# itself. Override for one run with WHATSAPP_FRIENDS_MODEL (the briefing
+# builder reads the same name, see chat_brief.py).
+CLAUDE_MODEL = os.environ.get("WHATSAPP_FRIENDS_MODEL", "").strip() or "sonnet"
+
 # Where a draft notice goes. The self-chat is the owner's own review desk, and
 # the notice is tagged "[claude] " so the direct watcher skips it instead of
 # treating it as a question typed by the owner (direct_session_watcher.py's
@@ -392,7 +400,8 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     )
     try:
         result = subprocess.run(
-            ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS,
+            ["claude", "-p", prompt, "--model", CLAUDE_MODEL,
+             "--allowedTools", ALLOWED_TOOLS,
              "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"],
             capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
         )
