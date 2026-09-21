@@ -54,6 +54,8 @@ from wa_watcher_common import (
     fetch_message_by_id,
     fetch_new_messages,
     load_state as _load_state,
+    rate_limit_note,
+    rate_limit_summary,
     log as _log,
     require_chat_jid,
     revoke_message,
@@ -427,17 +429,23 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
     final_text = None
     last_text = None
     cost_usd = None
+    rate_info = None
+
+    def with_rate(text):
+        """Append the usage footer, when this turn's reading warrants one."""
+        note = rate_limit_note(rate_info)
+        return f"{text}\n\n{note}" if note else text
     try:
         for line in proc.stdout:
             if time.time() > deadline:
                 proc.kill()
                 if last_text:
-                    return (
+                    return with_rate(
                         f"{last_text}\n\n(turn exceeded {CLAUDE_TIMEOUT}s and was "
                         f"stopped there -- above is the last partial output; "
                         f"this exchange is still recorded in history for the next message)"
                     )
-                return (
+                return with_rate(
                     f"(turn exceeded {CLAUDE_TIMEOUT}s and was stopped before "
                     f"producing any reply text -- this exchange is still recorded "
                     f"in history for the next message)"
@@ -457,6 +465,11 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
                         on_progress(describe_tool_use(item))
                     elif item.get("type") == "text" and item.get("text", "").strip():
                         last_text = item["text"].strip()
+            elif etype == "rate_limit_event":
+                # The account's own usage, already on the wire before every
+                # result -- the same pair of numbers the status line shows,
+                # which a plain shell has no way to ask for.
+                rate_info = event.get("rate_limit_info")
             elif etype == "result":
                 final_text = (event.get("result") or "").strip()
                 cost_usd = event.get("total_cost_usd")
@@ -465,6 +478,9 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
 
     if cost_usd is not None:
         log(f"turn cost: ${cost_usd:.4f}")
+    rate_summary = rate_limit_summary(rate_info)
+    if rate_summary:
+        log(f"rate limits: {rate_summary}")
 
     if proc.returncode != 0 and not final_text:
         stderr = proc.stderr.read().strip()
@@ -478,7 +494,7 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress):
     # place the failure was visible was the text we were about to send.
     if final_text:
         auth_alert.report_failure_from_watcher(final_text)
-    return final_text or "(no response)"
+    return with_rate(final_text or "(no response)")
 
 
 def route(content, state, lane_table):
