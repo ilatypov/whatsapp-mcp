@@ -198,6 +198,12 @@ class Resident:
             "--permission-mode", "bypassPermissions",
             "--autocompact", AUTOCOMPACT_TOKENS,
             "--disallowedTools", SUDO_DISALLOWED_TOOLS,
+            # No MCP at all: not the local servers, not the account's
+            # claude.ai connectors. Worth ~90 MB of this resident's RSS and
+            # ~8k tokens of tool schemas on every turn -- and a lane turn is
+            # usually cold-cache, so those tokens are paid at full price. The
+            # lane prompt says where the local replacements are.
+            "--strict-mcp-config",
             "--append-system-prompt", self.system_prompt,
         ] + self.lane.claude_args()
         # Binary pipes, unbuffered: the reads are raw and the line splitting

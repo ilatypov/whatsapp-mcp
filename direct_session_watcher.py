@@ -40,6 +40,7 @@ import lanes
 from wa_watcher_common import (
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
+    DB_PATH,
     TRANSIT_INSTRUCTIONS,
     RAIL_INSTRUCTIONS,
     home_env,
@@ -217,6 +218,34 @@ LANE_TAG_RULE = (
     "at a glance which project answered -- you do not need to add one. "
 )
 
+# A lane runs with --strict-mcp-config: no local MCP servers and none of the
+# account's claude.ai connectors. That is ~90 MB of resident memory and ~8k
+# tokens of tool schemas off every turn, and lane turns are usually
+# cold-cache, which is exactly when those tokens are paid in full. Nothing a
+# lane needs is lost -- but it has to be told where the replacements are,
+# since the tools it would reach for are simply absent from its list.
+LANE_NO_MCP_RULE = (
+    "No MCP servers are loaded in this lane -- not the whatsapp one, and "
+    "none of the claude.ai connectors (Gmail, Drive, Calendar, Wolfram and "
+    "the rest). Do not plan around a tool whose name starts with mcp__; it "
+    "is not there. What you would have used them for has a local command "
+    "instead, and these are better anyway because they run against this "
+    "machine's own copies: WhatsApp history is a sqlite file at "
+    + DB_PATH + " (use Python's sqlite3 module -- the CLI binary is not "
+    "installed), whose `messages` table has columns id, chat_jid, sender, "
+    "content, timestamp, is_from_me, media_type, filename, "
+    "quoted_message_id, edited_at. Mail -- reading, searching, sending, "
+    "replying -- is the local mail store under ~/mail/bin (mail-search, "
+    "mail-show, mail-send, mail-reply); see the mail-search skill. Google "
+    "Drive is ~/spells/bin/gdrive_sync.py, which has search, download, sync "
+    "and delete subcommands and its own OAuth credential; see the "
+    "gdrive-sync skill. Skills are still loaded normally, so anything one "
+    "of them describes is available to you. If a task genuinely needs a "
+    "connector with no local equivalent -- Calendar is the real one -- say "
+    "so in your reply rather than improvising around it. "
+)
+
+
 LANE_SUDO_RULE = (
     "Privilege escalation (sudo/su/pkexec/doas) is blocked here and cannot be "
     "approved from the chat. If a task genuinely needs one, say which command "
@@ -262,6 +291,7 @@ def lane_system_prompt(lane):
         + WHATSAPP_RELAY_RULE
         + LANE_TAG_RULE
         + LANE_ASK_RULE
+        + LANE_NO_MCP_RULE
         + LANE_SUDO_RULE
         + ATTACH_INSTRUCTIONS
         + " "
