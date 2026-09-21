@@ -1,0 +1,28 @@
+[Unit]
+Description=Friend and small-group WhatsApp AI watcher (drafts, per-chat autopilot)
+After=whatsapp-mcp.service
+Requires=whatsapp-mcp.service
+PartOf=whatsapp-mcp.service
+OnFailure=whatsapp-restart-all.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/whatsapp-mcp
+EnvironmentFile=%h/whatsapp-mcp/.env
+ExecStartPre=%h/whatsapp-mcp/systemd/wait-for-bridge.sh
+# The wrapper fetches the Claude token from the keyring; .env names
+# where it lives but never holds it. See systemd/with-claude-token.
+ExecStart=%h/whatsapp-mcp/systemd/with-claude-token /usr/bin/python3 %h/whatsapp-mcp/friend_ai_watcher.py
+Restart=no
+
+# Same cgroup cap and same reasoning as family-ai.service: a runaway tool
+# inside one turn is killed by this cgroup's own OOM killer rather than by
+# the kernel's machine-wide one, which would otherwise take the bridge and
+# the other watchers with it (OnFailure=whatsapp-restart-all).
+MemoryHigh=500M
+MemoryMax=700M
+
+[Install]
+WantedBy=default.target

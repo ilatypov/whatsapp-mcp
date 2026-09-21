@@ -1,0 +1,102 @@
+---
+name: whatsapp-drafts
+description: This skill should be used when the user asks about the friend/group watcher or the replies it writes for other people's chats -- "any drafts?", "what did the watcher write to X", "show me that draft", "send it", "fix it and send", "which chats are watched", "watch this chat", "stop watching", "put X on autopilot", "turn autopilot off", "what did <name> say", "answer <name>", or names a person and asks where to reply to them. Covers the draft queue, the watched-chat roster, per-chat language and autopilot, and looking a conversation up by the other party's name.
+---
+
+# Friend-chat drafts
+
+The friend watcher (`friend_ai_watcher.py`) reads the chats on its roster and
+writes a reply for each message worth answering. In a chat on **draft** mode —
+the default — it does not send: it queues the reply here and posts a short
+notice in the self-chat. In a chat on **autopilot** it sends immediately.
+Autopilot is refused for groups, and that refusal is not negotiable from here.
+
+Everything is driven by one command. Always call it by absolute path:
+
+```
+/home/user/whatsapp-mcp/bin/wadraft
+```
+
+## The commands
+
+```
+wadraft chats
+wadraft drafts [--chat <name>] [--all]
+wadraft show <id>
+wadraft edit <id> "new text"
+wadraft send <id> [--reply|--no-reply] [--no-file]
+wadraft drop <id> [reason]
+wadraft who <name>
+wadraft find <text>
+wadraft watch <jid|text> [--label L] [--mode draft|auto] [--lang ru] [--person Name]
+wadraft unwatch <name>
+wadraft mode <name> off|draft|auto
+wadraft lang <name> auto|ru|uk|en
+wadraft person <name> [--phone N] [--alias A] [--dm <jid>] [--from-chat <name>]
+```
+
+## Reviewing a draft
+
+Always `show` before sending — the one-line listing is not enough to approve
+by. Then report it to the user in the reply, in full, inside a fenced block,
+with who it is for and what they had said. Do not paraphrase the draft: they
+are approving the exact words that will land in someone else's chat.
+
+If the draft carries an attachment, `show` prints its path. Look at it with
+Read before you say anything about it, and put the file in front of the user
+too — a line `ATTACH: <that path>` in your reply sends it along. Never
+describe an attachment you have not opened.
+
+Then wait. Send only on a clear instruction ("send it", "yes", "send but
+change X"). If they want a change, `edit` it and show the new text before
+sending, unless the change they asked for is trivially exact.
+
+`send` decides the language tag itself from the final text (`[ИИ] ` for
+Russian, `[ШІ] ` for Ukrainian, `[ai] ` for English), so an edit that changes
+the language re-tags correctly. It quote-replies when the draft says to;
+`--reply` / `--no-reply` overrides.
+
+## Answering a person by name
+
+`wadraft who <name>` finds the latest message from that person across the
+watched chats and prints, separately, the 1:1 with them — whether it is
+watched, not watched, or not found at all.
+
+Use both halves. Where they last wrote is not always where the answer belongs:
+**if the reply would embarrass, expose or upset them in front of a group —
+money, health, a mistake, anything about another member, anything they said
+in the group they would not want quoted back — answer in the 1:1 instead.**
+If that 1:1 exists but is not on the roster, add it (`wadraft watch <jid>
+--label <name>`) and say you did. If there is no 1:1 at all, say so and do
+not answer in the group; that is the user's call to make.
+
+## Autopilot
+
+`wadraft mode <name> auto` puts a 1:1 on autopilot: every message worth
+answering is answered without review. Say plainly what that means when the
+user turns it on, and that a group cannot have it. `wadraft mode <name>
+draft` turns it back off; `off` keeps the chat watched for context but
+silent.
+
+A chat on autopilot still records what it sent — `wadraft drafts --all
+--chat <name>` shows those with a ✓, which is how "what has it been telling
+her" gets answered.
+
+## Adding a chat
+
+`wadraft find <text>` searches the chats on the phone (group names match
+well; a 1:1 is usually just a number, so search a phone fragment). Then
+`wadraft watch <jid> --label <name> --person <name>`, which also records
+that person's number so `who` can find them later.
+
+New chats start on draft, and the watcher picks them up on its next poll —
+no restart.
+
+## Things to keep straight
+
+- Nothing here is sent until `send` runs. A draft sitting in the queue has
+  not been seen by anyone but the user.
+- The watcher answers other people's chats. When in doubt about whether a
+  reply should go at all, ask rather than send.
+- The roster and the queue are the watcher's own files; do not hand-edit
+  `friends.json` or `var/drafts.json` when a `wadraft` subcommand does it.
