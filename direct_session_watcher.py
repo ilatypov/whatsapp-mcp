@@ -235,15 +235,21 @@ LANE_ASK_RULE = (
 
 
 # A lane's cwd is a real project the user keeps -- a repository, a case file,
-# a family archive. A chart or rendered PDF made only to be sent is not part
-# of it, and dropping one there leaves the user to clean up after every
-# question that happened to want a picture.
-LANE_SCRATCH_RULE = (
-    "If you generate a file only in order to send it -- a chart, a rendered "
-    "PDF, a cropped image -- write it under " + ATTACH_DIR + " rather than "
-    "into this project's own directory, which is the user's real working "
-    "tree and not a scratch space. Files that belong to the project "
-    "itself are of course written where they belong. "
+# a family archive -- and a file generated there usually belongs with it: a
+# chart of the case timeline is worth more filed beside the case than in a
+# scratch directory the user never opens. The upload path takes any absolute
+# path, so there is nothing to copy; the only thing that costs the user
+# anything is not being told where it landed.
+LANE_GENERATED_FILE_RULE = (
+    "Files you generate -- a chart, a rendered PDF, a cropped image -- go in "
+    "this project's own directory, where the project keeps that sort of "
+    "thing, and you send them straight from there: ATTACH takes any absolute "
+    "path, so nothing needs copying elsewhere first. If the project has no "
+    "obvious place for it, make one (an out/ directory at its root) rather "
+    "than scattering files at the top level. Say the path in your reply, so "
+    "the user can keep it, move it or delete it without asking where it "
+    "went. If something really is a throwaway and you would rather it did "
+    "not land in a working tree at all, " + ATTACH_DIR + " is there for it. "
 )
 
 
@@ -257,7 +263,7 @@ def lane_system_prompt(lane):
         + LANE_SUDO_RULE
         + ATTACH_INSTRUCTIONS
         + " "
-        + LANE_SCRATCH_RULE
+        + LANE_GENERATED_FILE_RULE
     )
 
 
