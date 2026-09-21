@@ -409,58 +409,116 @@ def save_state(state):
     _save_state(STATE_PATH, state)
 
 
-# Where each tool keeps the one thing worth naming in a progress note. Tried
-# in order, so Bash shows its description rather than a long command line,
-# and anything not listed here -- a skill, a connector tool -- still gets a
-# note from whichever of these keys it happens to carry.
-TOOL_DETAIL_KEYS = (
-    "description", "command", "file_path", "notebook_path", "path",
-    "pattern", "query", "url", "skill", "subagent_type", "prompt", "name",
-)
-
 # How many notes one turn may send before the rest are left to the log. Every
 # call is logged either way; this only bounds what arrives as WhatsApp
 # messages, since a turn that reads thirty files would otherwise bury its own
 # answer under thirty notifications.
 MAX_PROGRESS_NOTES = 20
 
+# What each tool is *doing*, as a phrase someone reading the chat can follow.
+# The value is (verb, key): the verb says the task, the key names the one
+# argument worth showing with it -- a path, a pattern, a url. A note is meant
+# to read like a line of narration, not like the call that produced it, so
+# nothing here prints an argument list or a tool's raw name.
+TOOL_PHRASES = {
+    "Read": ("Reading", "file_path"),
+    "Write": ("Writing", "file_path"),
+    "Edit": ("Editing", "file_path"),
+    "NotebookEdit": ("Editing", "notebook_path"),
+    "Glob": ("Looking for files matching", "pattern"),
+    "Grep": ("Searching for", "pattern"),
+    "WebFetch": ("Reading", "url"),
+    "WebSearch": ("Searching the web for", "query"),
+    "ToolSearch": ("Looking up a tool for", "query"),
+    "TodoWrite": ("Updating its task list", None),
+    "ExitPlanMode": ("Putting up a plan", None),
+    "BashOutput": ("Checking on a background command", None),
+    "KillShell": ("Stopping a background command", None),
+}
+
+# Tools whose own input already carries a sentence written for a human. Bash
+# is the one that matters -- its description ("Show working tree status") is
+# better than any verb we could put in front of the command line.
+TOOL_OWN_DESCRIPTION = ("Bash", "Task", "Agent")
+
 
 def tool_display_name(name):
-    """mcp__claude_ai_Gmail__search_threads -> Gmail/search_threads.
+    """mcp__claude_ai_Gmail__search_threads -> Gmail, search threads.
 
-    The raw names are long enough to wrap on a phone and the prefix carries
-    no information once you know a connector answered.
+    Returns (server, action) with the transport spelling taken off: the
+    mcp__ prefix carries no information once you know a connector answered,
+    and the underscores would be eaten by WhatsApp's italics anyway.
     """
     if not name.startswith("mcp__"):
-        return name
+        return None, name
     parts = name[len("mcp__"):].split("__")
     if len(parts) < 2:
-        return name
+        return None, name
     server = parts[0]
     if server.startswith("claude_ai_"):
         server = server[len("claude_ai_"):]
-    return f"{server}/{'__'.join(parts[1:])}"
+    action = " ".join("__".join(parts[1:]).split("_")).strip()
+    return server.replace("_", " "), action
+
+
+def first_detail(tool_input, keys):
+    for key in keys:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
+
+# Fallback order for a tool nobody here has heard of -- a connector tool, a
+# skill's own tool. Whichever of these it happens to carry is the closest
+# thing it has to saying what it is about.
+GENERIC_DETAIL_KEYS = (
+    "description", "query", "prompt", "command", "file_path", "path",
+    "pattern", "url", "name",
+)
+
+
+def tool_task(name, tool_input):
+    """One phrase saying what this call is for, in the present tense."""
+    if name in TOOL_OWN_DESCRIPTION:
+        said = first_detail(tool_input, ("description",))
+        if said:
+            return said
+        # No description written for us: fall back to the thing itself rather
+        # than to a bare tool name, which would say nothing at all.
+        if name == "Bash":
+            return "Running " + first_detail(tool_input, ("command",))
+        return "Handing a subtask to " + (
+            first_detail(tool_input, ("subagent_type",)) or "a subagent")
+    if name == "Skill":
+        return f"Using the {first_detail(tool_input, ('skill',))} skill".strip()
+    if name in TOOL_PHRASES:
+        verb, key = TOOL_PHRASES[name]
+        detail = first_detail(tool_input, (key,)) if key else ""
+        if name == "Grep":
+            where = first_detail(tool_input, ("path", "glob"))
+            if detail and where:
+                return f"{verb} {detail} in {where}"
+        return f"{verb} {detail}".strip()
+    server, action = tool_display_name(name)
+    detail = first_detail(tool_input, GENERIC_DETAIL_KEYS)
+    if server:
+        phrase = f"Asking {server} to {action}"
+    else:
+        phrase = f"Running {action}"
+    return f"{phrase}: {detail}" if detail else phrase
 
 
 def describe_tool_use(item):
-    name = item.get("name", "?")
-    tool_input = item.get("input", {}) or {}
-    detail = ""
-    for key in TOOL_DETAIL_KEYS:
-        value = tool_input.get(key)
-        if isinstance(value, str) and value.strip():
-            detail = value
-            break
-    name = tool_display_name(name)
-    detail = " ".join(detail.split())[:120]
-    # A progress note is a turn with no prose in it -- just a tool call. Fence
+    task = tool_task(item.get("name", "?"), item.get("input", {}) or {})
+    task = " ".join(task.split())[:140]
+    # A progress note is a turn with no prose in it -- just the one line. Fence
     # it: WhatsApp leaves nothing inside a fence interpreted, so the paths and
-    # snake_case names in `detail` survive with their underscores intact, and
-    # the note reads as machinery rather than as something we said.
+    # snake_case names in a task survive with their underscores intact, and the
+    # note reads as machinery rather than as something we said.
     # Nothing in the note is columnar, so let WhatsApp wrap it: hard-wrapping
     # would split a path across lines and cost the one-tap copy.
-    body = f"→ {name}: {detail}" if detail else f"→ {name}"
-    return "```\n" + body + "\n```"
+    return "```\n" + f"→ {task}" + "\n```"
 
 
 def tool_reporter(on_progress):

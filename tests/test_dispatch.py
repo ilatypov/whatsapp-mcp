@@ -307,7 +307,7 @@ class DirectTurnArgsTest(unittest.TestCase):
 
 
 class ToolNoteTest(unittest.TestCase):
-    """Every tool call is reported, not just the four that write files."""
+    """A note says what the turn is doing, not which call it made."""
 
     @staticmethod
     def use(name, **inp):
@@ -316,27 +316,48 @@ class ToolNoteTest(unittest.TestCase):
     def test_a_bash_call_prefers_its_description(self):
         note = watcher.describe_tool_use(
             self.use("Bash", command="ls -la /tmp", description="List files"))
-        self.assertIn("Bash: List files", note)
+        self.assertIn("→ List files", note)
+        self.assertNotIn("ls -la", note)
 
-    def test_a_read_is_named_by_its_path(self):
+    def test_a_bash_call_without_one_falls_back_to_the_command(self):
+        note = watcher.describe_tool_use(self.use("Bash", command="ls -la /tmp"))
+        self.assertIn("Running ls -la /tmp", note)
+
+    def test_a_read_reads_as_a_sentence(self):
         note = watcher.describe_tool_use(self.use("Read", file_path="/tmp/a.py"))
-        self.assertIn("Read: /tmp/a.py", note)
+        self.assertIn("→ Reading /tmp/a.py", note)
+        self.assertNotIn("Read:", note)
 
-    def test_a_search_is_named_by_its_pattern(self):
-        self.assertIn("Grep: def route",
-                      watcher.describe_tool_use(self.use("Grep", pattern="def route")))
-        self.assertIn("WebSearch: via rail",
-                      watcher.describe_tool_use(self.use("WebSearch", query="via rail")))
+    def test_a_search_says_what_it_is_looking_for(self):
+        self.assertIn("Searching for def route in lib",
+                      watcher.describe_tool_use(
+                          self.use("Grep", pattern="def route", path="lib")))
+        self.assertIn("Searching the web for via rail",
+                      watcher.describe_tool_use(
+                          self.use("WebSearch", query="via rail")))
 
-    def test_a_connector_tool_loses_its_prefix(self):
+    def test_a_connector_tool_is_named_in_words(self):
         note = watcher.describe_tool_use(
             self.use("mcp__claude_ai_Gmail__search_threads", query="from:john"))
-        self.assertIn("Gmail/search_threads: from:john", note)
+        self.assertIn("Asking Gmail to search threads: from:john", note)
         self.assertNotIn("mcp__", note)
 
-    def test_a_tool_with_nothing_to_say_still_shows_its_name(self):
+    def test_a_skill_is_named_as_a_skill(self):
+        self.assertIn("Using the dataviz skill",
+                      watcher.describe_tool_use(self.use("Skill", skill="dataviz")))
+
+    def test_a_subagent_says_what_it_was_given(self):
+        self.assertIn("→ Find the config",
+                      watcher.describe_tool_use(
+                          self.use("Task", description="Find the config",
+                                   prompt="...", subagent_type="Explore")))
+        self.assertIn("Handing a subtask to Explore",
+                      watcher.describe_tool_use(
+                          self.use("Task", prompt="...", subagent_type="Explore")))
+
+    def test_a_tool_with_nothing_to_say_still_says_something(self):
         note = watcher.describe_tool_use(self.use("TodoWrite", todos=[]))
-        self.assertIn("TodoWrite", note)
+        self.assertIn("Updating its task list", note)
 
     def test_every_note_is_fenced(self):
         note = watcher.describe_tool_use(self.use("Read", file_path="/a/b_c.py"))
