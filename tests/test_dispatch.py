@@ -421,13 +421,13 @@ class ToolNoteTest(unittest.TestCase):
         report(self.use("Read", file_path="/tmp/b.py"))
         self.assertEqual(len(sent), 2)
 
-    def test_a_flood_says_so_once_and_goes_quiet(self):
+    def test_a_long_turn_keeps_reporting(self):
         sent = []
         report = watcher.tool_reporter(sent.append)
-        for i in range(watcher.MAX_PROGRESS_NOTES + 10):
+        for i in range(60):
             report(self.use("Read", file_path=f"/tmp/{i}.py"))
-        self.assertEqual(len(sent), watcher.MAX_PROGRESS_NOTES + 1)
-        self.assertIn("log only", sent[-1])
+        self.assertEqual(len(sent), 60)
+        self.assertIn("/tmp/59.py", sent[-1])
 
 
 if __name__ == "__main__":
