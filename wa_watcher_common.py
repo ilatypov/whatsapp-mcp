@@ -491,6 +491,27 @@ def rate_limit_note(info, now=None):
     return "(" + "; ".join(parts) + ")"
 
 
+# A footer the model wrote itself, imitating one it saw on its own past
+# reply. History is supposed to hold the bare answer, but one stale footer
+# that got in (or a lane session, which keeps its own output verbatim) is
+# enough to teach the shape, and from then on it writes one every turn and
+# the live note lands under it -- two footers, the top one wrong. Cutting a
+# footer-shaped last line off the model's text breaks that loop: ours is
+# added afterwards, so nothing real is lost.
+_RATE_FOOTER_RE = re.compile(r"\n\s*\((?:5h|7d)\s+\d{1,3}%[^()\n]*\)\s*$")
+
+
+def strip_rate_footer(text):
+    """`text` without any trailing usage footer(s) the model wrote itself."""
+    if not text:
+        return text
+    while True:
+        trimmed = _RATE_FOOTER_RE.sub("", text)
+        if trimmed == text:
+            return text.rstrip()
+        text = trimmed
+
+
 def rate_limit_summary(info):
     """Both windows as one log line, whatever the numbers -- for the log."""
     if not isinstance(info, dict):

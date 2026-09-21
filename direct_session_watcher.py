@@ -64,6 +64,7 @@ from wa_watcher_common import (
     fetch_new_messages,
     load_state as _load_state,
     rate_limit_note,
+    strip_rate_footer,
     rate_limit_summary,
     log as _log,
     require_chat_jid,
@@ -648,9 +649,11 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
         must not reach state["history"]: a stored footer is stale by the
         next turn, and the model, reading it as its own past output, copies
         it into the new answer -- which then gets the live one appended
-        under it, and the reply ends in two footers.
+        under it, and the reply ends in two footers. One that already got
+        in teaches the model the shape, so the text is stripped of a
+        self-written footer as well -- otherwise the loop feeds itself.
         """
-        return text, rate_limit_note(rate_info)
+        return strip_rate_footer(text), rate_limit_note(rate_info)
     try:
         for line in proc.stdout:
             if time.time() > deadline:

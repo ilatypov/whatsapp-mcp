@@ -42,7 +42,8 @@ import subprocess
 import time
 
 import lanes
-from wa_watcher_common import rate_limit_note, rate_limit_summary
+from wa_watcher_common import (rate_limit_note, rate_limit_summary,
+                               strip_rate_footer)
 
 # How long a resident may sit unused before it is shut down. Long enough to
 # cover a back-and-forth with pauses for reading, short enough that three
@@ -370,6 +371,10 @@ class Resident:
                 late = "\n\n".join(stale)
                 reply = (f"(answered after the last reply had already gone out:"
                          f"\n\n{late}\n)\n\n{reply}")
+            # A lane session sees its own past replies verbatim, footer and
+            # all, so it learns to write one itself; drop that before adding
+            # the live one, or every reply carries two.
+            reply = strip_rate_footer(reply)
             note = rate_limit_note(rate.get("info"))
             return f"{reply}\n\n{note}" if note else reply
 

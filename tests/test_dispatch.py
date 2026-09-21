@@ -317,6 +317,18 @@ class DirectTurnArgsTest(unittest.TestCase):
         self.assertEqual(reply, "ok")
         self.assertTrue(note.startswith("(5h 90%"), note)
 
+    def test_a_footer_the_model_wrote_itself_is_cut_off(self):
+        """One stale footer in history teaches the shape, and from then on
+        the model writes its own and the live one lands underneath it."""
+        result = json.dumps({
+            "type": "result",
+            "result": "ok\n\n(5h 71% \u00b7 resets 11:10 AM)",
+        }) + "\n"
+        with unittest.mock.patch("subprocess.Popen",
+                                 return_value=FakeProc([result])):
+            reply, _note = watcher.run_claude("hi", {}, False, lambda _n: None)
+        self.assertEqual(reply, "ok")
+
     def test_sudo_stays_blocked_either_way(self):
         for kwargs in ({}, {"with_mcp": True}):
             args, _reply, _note = self.run_turn(**kwargs)
