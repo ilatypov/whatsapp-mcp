@@ -27,7 +27,12 @@ which is the only way to reach a connector with no local equivalent
 
 Replies are prefixed "[claude] " and that prefix is used to make sure the
 watcher never reacts to its own messages (self-chat is always is_from_me=1,
-so that flag alone can't distinguish prompt from reply).
+so that flag alone can't distinguish prompt from reply). The bridge records
+what it sends into the same messages.db this poller reads (see its /api/send
+handler), so the local mirror holds both halves of the conversation rather
+than only the questions -- which makes the prefix load-bearing rather than
+belt-and-braces: it is the only thing standing between a stored reply and
+the watcher answering itself.
 
 Attached/quoted media is downloaded and kept, but described via a throwaway
 one-off classification call (wa_watcher_common.describe_media, cached by

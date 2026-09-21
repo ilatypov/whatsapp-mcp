@@ -620,6 +620,28 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	return "", "", "", "", nil, nil, nil, 0
 }
 
+// Classify a file we are about to send ourselves, mirroring the media_type
+// vocabulary extractMediaInfo uses for incoming messages ("image", "video",
+// "audio", "document"). Used when recording an outgoing message in the local
+// store: the send path picks its WhatsApp media type from the same file
+// extension (see sendWhatsAppMessage), so the two stay in step.
+func outgoingMediaInfo(mediaPath string) (mediaType string, filename string) {
+	if mediaPath == "" {
+		return "", ""
+	}
+	filename = filepath.Base(mediaPath)
+	switch strings.ToLower(strings.TrimPrefix(filepath.Ext(mediaPath), ".")) {
+	case "jpg", "jpeg", "png", "gif", "webp":
+		return "image", filename
+	case "mp4", "avi", "mov":
+		return "video", filename
+	case "ogg":
+		return "audio", filename
+	default:
+		return "document", filename
+	}
+}
+
 // Extract the ID of the message being replied to (quoted), if any. WhatsApp
 // carries this in ContextInfo, which lives on whichever specific message
 // type wrapper is actually populated (text, image, video, etc.).
@@ -1288,6 +1310,40 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 		success, message, messageID := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.GifPlayback)
 		fmt.Println("Message sent", success, message, messageID)
 
+		// Record what we just sent in the local message store. WhatsApp does
+		// not echo our own sends back to us as events.Message, so without
+		// this the local mirror of a chat holds only the incoming half of the
+		// conversation -- every question, none of the answers -- and anything
+		// reading messages.db later (search, an export, a watcher building
+		// history) sees a monologue.
+		//
+		// This does NOT reopen the feedback loop that kept AI replies out of
+		// the store in the first place: a watcher finds work by polling this
+		// same table, so a reply landing in it would be read back as if the
+		// user had typed it. What keeps that from happening is the tag every
+		// watcher prefixes its replies with ("[claude] " for the direct
+		// session, "[ai] " for the family watcher, plus a lane's own tag) --
+		// each one already skips rows whose content starts with its prefix,
+		// so a stored reply is seen and discarded rather than answered. The
+		// tag is load-bearing for that reason: in a self-chat is_from_me is 1
+		// on questions and answers alike and cannot tell them apart.
+		//
+		// Best-effort, like the reply link below: the send already succeeded
+		// on the WhatsApp side, so a store failure must not fail the request.
+		if success && messageID != "" {
+			mediaType, filename := outgoingMediaInfo(req.MediaPath)
+			// Timestamp in UTC to match the format handleMessage stores for
+			// incoming messages -- watchers compare these as strings, so a
+			// local-zone offset here would sort wrong against the rest.
+			if err := messageStore.StoreMessage(
+				messageID, req.Recipient, client.Store.ID.User, req.Message,
+				time.Now().UTC(), true, mediaType, filename,
+				"", "", nil, nil, nil, 0, "",
+			); err != nil {
+				logger.Warnf("Failed to store outgoing message %s in chat %s: %v", messageID, req.Recipient, err)
+			}
+		}
+
 		// If the caller told us which question this message answers, record
 		// the link so a watcher can later revoke this reply if the question
 		// gets deleted. Best-effort: a failure here shouldn't fail the send,
@@ -1364,6 +1420,15 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 			return
 		}
 
+		// Same reasoning as the edit handler above: outgoing messages are
+		// recorded at send time, so a revoked one needs its row marked
+		// deleted or the store keeps showing a message the chat no longer
+		// has. Best-effort -- and a no-op error for anything sent before
+		// outgoing messages were recorded, which has no row to mark.
+		if err := messageStore.MarkMessageDeleted(req.MessageID, req.Recipient, time.Now().UTC()); err != nil {
+			logger.Warnf("Revoked message %s in chat %s but failed to mark the stored copy deleted: %v", req.MessageID, req.Recipient, err)
+		}
+
 		logger.Infof("Revoked message %s in chat %s", req.MessageID, req.Recipient)
 		json.NewEncoder(w).Encode(RevokeMessageResponse{Success: true, Message: fmt.Sprintf("Revoked message %s", req.MessageID)})
 	})
@@ -1418,6 +1483,14 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(EditMessageResponse{Success: false, Message: fmt.Sprintf("Error editing message: %v", err)})
 			return
+		}
+
+		// Keep the local row in step with what the chat now reads. Outgoing
+		// messages are recorded at send time (see /api/send above), so an
+		// edited reply would otherwise leave stale text behind in the store.
+		// Best-effort: the edit already went out on the WhatsApp side.
+		if err := messageStore.UpdateMessageContent(req.MessageID, req.Recipient, req.Message, time.Now().UTC()); err != nil {
+			logger.Warnf("Edited message %s in chat %s but failed to update the stored copy: %v", req.MessageID, req.Recipient, err)
 		}
 
 		logger.Infof("Edited message %s in chat %s", req.MessageID, req.Recipient)
