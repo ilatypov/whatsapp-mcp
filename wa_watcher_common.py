@@ -4,6 +4,7 @@ factors out that boilerplate so each watcher's main loop can stay focused on
 its own reply logic and its own session/safety model, which are deliberately
 different from one watcher to the next."""
 
+import datetime
 import json
 import os
 import re
@@ -435,6 +436,77 @@ DESCRIBE_MEDIA_PROMPT = (
     "note what's there. Be concise but don't drop specifics that might "
     "matter later. No preamble, just the description."
 )
+
+
+# When a turn's rate-limit reading is worth putting in front of the user
+# rather than only in the log. A footer on every reply is noise you stop
+# reading in a day, and then it says nothing on the one morning it matters --
+# so it appears only once there is something to act on: half the five-hour
+# window gone, or most of the week's.
+RATE_FIVE_HOUR_FLOOR = 0.50
+RATE_SEVEN_DAY_FLOOR = 0.80
+
+
+def _rate_reset_clock(epoch, now=None):
+    """"7:10 AM" for a reset later today, "Tue 5:00 PM" for a later one."""
+    try:
+        when = datetime.datetime.fromtimestamp(int(epoch))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+    now = now or datetime.datetime.now()
+    clock = when.strftime("%-I:%M %p")
+    return clock if when.date() == now.date() else f"{when:%a} {clock}"
+
+
+def rate_limit_note(info, now=None):
+    """One short line about the account's usage, or None to stay quiet.
+
+    `info` is the `rate_limit_info` of a stream-json `rate_limit_event`, which
+    every turn emits just before its result -- the same numbers the status
+    line shows, already on the wire, so nothing has to be asked for. Returns
+    None below the thresholds above, which is most of the time.
+    """
+    if not isinstance(info, dict):
+        return None
+    windows = info.get("unifiedWindows") or {}
+    blocked = info.get("status") not in (None, "allowed")
+    parts = []
+    for key, label, floor in (("five_hour", "5h", RATE_FIVE_HOUR_FLOOR),
+                              ("seven_day", "7d", RATE_SEVEN_DAY_FLOOR)):
+        window = windows.get(key) or {}
+        used = window.get("utilization")
+        if not isinstance(used, (int, float)):
+            continue
+        # A refused turn is shown whatever the number says: being told the
+        # window is full is the whole point of the footer.
+        if used < floor and not blocked:
+            continue
+        piece = f"{label} {round(used * 100)}%"
+        clock = _rate_reset_clock(window.get("resetsAt"), now)
+        if clock:
+            piece += f" \u00b7 resets {clock}"
+        parts.append(piece)
+    if not parts:
+        return None
+    return "(" + "; ".join(parts) + ")"
+
+
+def rate_limit_summary(info):
+    """Both windows as one log line, whatever the numbers -- for the log."""
+    if not isinstance(info, dict):
+        return None
+    windows = info.get("unifiedWindows") or {}
+    parts = []
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        used = (windows.get(key) or {}).get("utilization")
+        if isinstance(used, (int, float)):
+            parts.append(f"{label} {round(used * 100)}%")
+    if not parts:
+        return None
+    status = info.get("status")
+    if status and status != "allowed":
+        parts.append(str(status))
+    return " ".join(parts)
 
 
 def require_chat_jid(var_name):

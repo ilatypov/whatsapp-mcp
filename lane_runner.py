@@ -42,6 +42,7 @@ import subprocess
 import time
 
 import lanes
+from wa_watcher_common import rate_limit_note, rate_limit_summary
 
 # How long a resident may sit unused before it is shut down. Long enough to
 # cover a back-and-forth with pauses for reading, short enough that three
@@ -346,6 +347,7 @@ class Resident:
         next_poll = time.time()
         last_text = None
         denied = []
+        rate = {}
 
         def finish(reply):
             if denied:
@@ -358,11 +360,12 @@ class Resident:
                 # around the block and never mentioned it.
                 if "denied" not in reply.lower():
                     reply = f"{reply}\n\n(blocked mid-turn: {shown})"
-            if not stale:
-                return reply
-            late = "\n\n".join(stale)
-            return (f"(answered after the last reply had already gone out:\n\n"
-                    f"{late}\n)\n\n{reply}")
+            if stale:
+                late = "\n\n".join(stale)
+                reply = (f"(answered after the last reply had already gone out:"
+                         f"\n\n{late}\n)\n\n{reply}")
+            note = rate_limit_note(rate.get("info"))
+            return f"{reply}\n\n{note}" if note else reply
 
         while True:
             if interjections is not None and time.time() >= next_poll:
@@ -435,6 +438,13 @@ class Resident:
                         on_progress(item)
                     elif item.get("type") == "text" and item.get("text", "").strip():
                         last_text = item["text"].strip()
+            elif etype == "rate_limit_event":
+                # Arrives just before the result: the account's usage, which
+                # finish() turns into a footer once it is worth reading.
+                rate["info"] = event.get("rate_limit_info")
+                summary = rate_limit_summary(rate["info"])
+                if summary:
+                    self.log(f"[{self.lane.prefix}] rate limits: {summary}")
             elif etype == "result":
                 self.last_used = time.time()
                 cost = event.get("total_cost_usd")

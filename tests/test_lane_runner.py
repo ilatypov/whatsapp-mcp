@@ -109,6 +109,18 @@ while True:
                 if mode == "denied_explained" else "echo: " + text)
         print(json.dumps({"type": "result", "result": said}), flush=True)
         continue
+    if mode in ("usage_high", "usage_low"):
+        # The account's usage, which every real turn reports just before its
+        # result -- high enough to be worth a footer, or not.
+        used = 0.81 if mode == "usage_high" else 0.11
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed",
+            "unifiedWindows": {
+                "five_hour": {"utilization": used, "resetsAt": int(time.time()) + 600},
+                "seven_day": {"utilization": 0.2, "resetsAt": int(time.time()) + 600},
+            }}}), flush=True)
+        print(json.dumps({"type": "result", "result": "echo: " + text}), flush=True)
+        continue
     if mode == "crash":
         sys.stderr.write("fake claude fell over\n")
         sys.exit(9)
@@ -439,6 +451,22 @@ class UserMessageTest(unittest.TestCase):
         self.assertNotIn("\n", line)
         self.assertEqual(
             json.loads(line)["message"]["content"][0]["text"], text)
+
+
+class UsageFooterTests(ResidentTestCase):
+    """The usage line a lane reply carries when the window is running down."""
+
+    def test_a_high_reading_is_appended_to_the_reply(self):
+        res = self.resident("usage_high")
+        reply = res.ask("hello", lambda item: None)
+        self.assertTrue(reply.startswith("echo: hello"))
+        self.assertIn("5h 81%", reply)
+        self.assertTrue(any("rate limits: 5h 81%" in line for line in self.logged))
+
+    def test_a_low_reading_only_reaches_the_log(self):
+        res = self.resident("usage_low")
+        self.assertEqual(res.ask("hello", lambda item: None), "echo: hello")
+        self.assertTrue(any("rate limits: 5h 11%" in line for line in self.logged))
 
 
 if __name__ == "__main__":
