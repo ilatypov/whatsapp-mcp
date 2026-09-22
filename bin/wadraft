@@ -91,7 +91,14 @@ def cmd_find(args, roster):
         return
     for h in hits:
         mark = " (watched)" if h["jid"] in roster.chats else ""
-        print(f"{h['name']}  [{h['kind']}]{mark}\n    {h['jid']}  last {h['last']}")
+        print(f"{h['name']}  [{h['kind']}]{mark}")
+        last = f"last {h['last']}" if h["last"] else "no messages stored here"
+        print(f"    {h['jid']}  {last}")
+        if h.get("other"):
+            where = "watched" if h["other"] in roster.chats else (
+                "their live chat" if h["other_known"] and not h["known"]
+                else "same person")
+            print(f"    also {h['other']}  ({where})")
 
 
 def cmd_watch(args, roster):
@@ -99,21 +106,37 @@ def cmd_watch(args, roster):
     if "@" not in jid:
         hits = friend_lookup.search_chats(jid)
         if not hits:
-            die(f"No chat on the phone matches '{jid}'.")
-        if len(hits) > 1:
+            die(f"No chat and no contact on the phone matches '{jid}'.")
+        # Two halves of one person are not a choice to put to the owner: the
+        # matches are grouped by lid pairing first, and only a genuinely
+        # different conversation makes it ambiguous.
+        groups = []
+        for h in hits:
+            both = {h["jid"]} | ({h["other"]} if h["other"] else set())
+            for group in groups:
+                if group & both:
+                    group |= both
+                    break
+            else:
+                groups.append(both)
+        if len(groups) > 1:
             print("That matches several -- name the JID:")
             for h in hits:
-                print(f"  {h['name']}  {h['jid']}")
+                print(f"  {h['name']}  {h['jid']}"
+                      + ("" if h["last"] else "  (no messages stored here)"))
             sys.exit(1)
-        jid = hits[0]["jid"]
-        label = args.label or hits[0]["name"]
+        # Prefer the identity their messages actually arrive on.
+        live = [h for h in hits if h["known"]] or hits
+        jid = live[0]["jid"]
+        label = args.label or live[0]["name"]
     else:
-        label = args.label or jid
+        label = args.label or friend_lookup.address_book().get(jid) or jid
     kind = args.kind or ("dm" if friend_lookup.is_dm(jid) else "group")
     mode = args.mode or "draft"
     if mode == "auto" and kind == "group":
         die("Autopilot is refused for groups -- everyone in the room reads a "
             "wrong answer before it can be pulled back. Watch it as draft.")
+    other = friend_lookup.identity_map().get(jid)
     chat = FriendChat(jid, label=label, kind=kind, mode=mode,
                       lang=args.lang or "auto", aliases=args.alias or [],
                       notes=args.notes or "")
@@ -147,6 +170,10 @@ def cmd_watch(args, roster):
         if siblings:
             print("  same person as " + ", ".join(c.label for c in siblings)
                   + " -- their histories are read as one conversation")
+    if other and other not in roster.chats:
+        print(f"  the same number also reaches them at {other} -- add it with:")
+        print(f"    wadraft watch {other} --label {label} --person "
+              f"{args.person or label}")
 
 
 def speaker_for(roster, chat):

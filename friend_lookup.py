@@ -16,10 +16,19 @@ it is about reads it in front of the group. So the lookup always reports the
 the cue to add one rather than answer in the room.
 """
 
+import os
 import sqlite3
 
 from friends import is_ai_message
 from wa_watcher_common import DB_PATH
+
+# The bridge's own whatsmeow store, next to the message mirror. It holds two
+# things the message mirror does not: the phone's address book, and the map
+# between a contact's phone number and the @lid identity WhatsApp now
+# delivers their messages under. Without it a chat that has never received a
+# message here is invisible -- there is no row to match a name against -- and
+# a live @lid chat looks like a bare number belonging to nobody.
+CONTACTS_DB_PATH = os.path.join(os.path.dirname(DB_PATH), "whatsapp.db")
 
 # A 1:1 chat's JID, as opposed to a group's (@g.us) or a status feed's.
 DM_SUFFIXES = ("@lid", "@s.whatsapp.net", "@c.us")
@@ -31,6 +40,80 @@ def _connect():
 
 def is_dm(jid):
     return bool(jid) and jid.endswith(DM_SUFFIXES) and jid != "status@broadcast"
+
+
+def _contacts_connect():
+    return sqlite3.connect(f"file:{CONTACTS_DB_PATH}?mode=ro", uri=True)
+
+
+def address_book():
+    """{jid: name} -- the phone's contact list as the bridge stored it.
+
+    A contact is known here long before they ever message this machine, so
+    this is the only way to find somebody by the name the owner sees on
+    their phone. The saved name wins over the one the contact chose for
+    themselves, since that is the name the owner typed.
+    """
+    try:
+        con = _contacts_connect()
+    except sqlite3.Error:
+        return {}
+    try:
+        rows = con.execute(
+            "select their_jid, first_name, full_name, push_name, business_name "
+            "from whatsmeow_contacts").fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    book = {}
+    for jid, first, full, push, biz in rows:
+        name = next((n.strip() for n in (full, biz, push, first)
+                     if n and n.strip()), "")
+        if name and (jid not in book or len(name) > len(book[jid])):
+            book[jid] = name
+    return book
+
+
+def _jid(value, suffix):
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    return value if "@" in value else f"{value}{suffix}"
+
+
+def identity_map():
+    """{jid: the same person's other JID} -- both directions.
+
+    WhatsApp delivers most incoming messages under an @lid identity while
+    everything sent from here addresses the phone number, so one human owns
+    two chats. The bridge records the pairing; reading it means the link is
+    known rather than guessed from what the two chats talk about.
+    """
+    try:
+        con = _contacts_connect()
+    except sqlite3.Error:
+        return {}
+    try:
+        rows = con.execute("select lid, pn from whatsmeow_lid_map").fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    pairs = {}
+    for lid, phone in rows:
+        lid, phone = _jid(lid, "@lid"), _jid(phone, "@s.whatsapp.net")
+        if lid and phone:
+            pairs[lid] = phone
+            pairs[phone] = lid
+    return pairs
+
+
+def identity_jids(jid, pairs=None):
+    """Every JID that reaches the same person, this one first."""
+    pairs = identity_map() if pairs is None else pairs
+    other = pairs.get(jid)
+    return [jid, other] if other else [jid]
 
 
 def person_for(term, roster):
@@ -131,44 +214,93 @@ def dm_for(term, roster):
     return None
 
 
-def search_chats(text, limit=15):
-    """Chats on the phone whose stored name matches -- for `wadraft watch`.
-
-    Group names are real subjects and match well; a 1:1's name is usually a
-    number, so a phone fragment is the way to find one.
-    """
+def _local_chats():
+    """{jid: last_message_time} for every chat the mirror has seen, plus the
+    name the mirror stored (a group subject, or a bare number for a 1:1)."""
     con = _connect()
     try:
         rows = con.execute(
             "select jid, name, last_message_time from chats "
-            "where jid like ? or name like ? "
-            "order by last_message_time desc limit ?",
-            (f"%{text}%", f"%{text}%", limit),
-        ).fetchall()
+            "where jid != 'status@broadcast'").fetchall()
     finally:
         con.close()
-    return [{"jid": j, "name": n or j, "last": str(t),
-             "kind": "dm" if is_dm(j) else "group"} for j, n, t in rows]
+    return {j: (n or "", str(t or "")) for j, n, t in rows}
+
+
+def _hit(jid, book, local, pairs):
+    name, last = local.get(jid, ("", ""))
+    other = pairs.get(jid)
+    return {
+        "jid": jid,
+        # The address book wins: the mirror's name for a 1:1 is its number.
+        "name": book.get(jid) or (book.get(other) if other else "") or name or jid,
+        "last": last,
+        "kind": "dm" if is_dm(jid) else "group",
+        "known": jid in local,
+        "contact": jid in book or (other in book if other else False),
+        "other": other or "",
+        "other_known": bool(other) and other in local,
+    }
+
+
+def search_chats(text, limit=15):
+    """Conversations matching a typed fragment -- for `wadraft watch`.
+
+    Searched in both places, because neither is complete on its own: the
+    message mirror knows only chats that have received something since the
+    bridge was installed, and the address book knows no @lid identity by
+    name. A contact found by name therefore drags in the @lid chat their
+    messages actually arrive on, which is the one worth watching.
+
+    Matching is done in Python rather than SQL LIKE so that a Cyrillic name
+    matches case-insensitively too.
+    """
+    needle = (text or "").strip().lower()
+    book, local, pairs = address_book(), _local_chats(), identity_map()
+    found = set()
+    for jid, (name, _last) in local.items():
+        # A live @lid chat's own name is a bare number and it may have no
+        # address-book row of its own, so the contact behind its paired
+        # phone number is part of what this chat answers to.
+        other = pairs.get(jid, "")
+        haystack = " ".join((jid, name, book.get(jid, ""),
+                             book.get(other, "") if other else "")).lower()
+        if needle in haystack:
+            found.add(jid)
+    for jid, name in book.items():
+        if needle in name.lower() or needle in jid.lower():
+            found.add(jid)
+            other = pairs.get(jid)
+            if other:
+                found.add(other)
+    hits = [_hit(jid, book, local, pairs) for jid in found]
+    # A chat with no local history sorts last: it is real, but there is
+    # nothing here to ground a reply in and it may be the dead half of a pair.
+    hits.sort(key=lambda h: (h["last"] or ""), reverse=True)
+    return hits[:limit]
 
 
 def recent_chats(limit=20):
-    con = _connect()
-    try:
-        rows = con.execute(
-            "select jid, name, last_message_time from chats "
-            "where jid != 'status@broadcast' "
-            "order by last_message_time desc limit ?",
-            (limit,),
-        ).fetchall()
-    finally:
-        con.close()
-    return [{"jid": j, "name": n or j, "last": str(t),
-             "kind": "dm" if is_dm(j) else "group"} for j, n, t in rows]
+    """The most recently active chats, named from the address book.
+
+    Most of them are @lid chats whose stored name is a meaningless number;
+    resolving each through the lid map to the contact behind it is what
+    makes the list readable.
+    """
+    book, local, pairs = address_book(), _local_chats(), identity_map()
+    jids = sorted(local, key=lambda j: local[j][1] or "", reverse=True)
+    return [_hit(j, book, local, pairs) for j in jids[:limit]]
 
 
 def counterpart_phones(chat_jid, limit=5):
     """The numbers that speak in a chat other than the owner's own -- the
-    cheap way to fill in a Person's `phones` when adding a 1:1."""
+    cheap way to fill in a Person's `phones` when adding a 1:1.
+
+    For a 1:1 the chat's own number counts even when nothing has arrived
+    yet, and so does the other half of its lid pairing: the same human
+    speaks as one number here and the other one there, and a Person that
+    knows both is what lets a name resolve across their two chats.
+    """
     con = _connect()
     try:
         rows = con.execute(
@@ -178,4 +310,10 @@ def counterpart_phones(chat_jid, limit=5):
         ).fetchall()
     finally:
         con.close()
-    return [str(s) for s, _c in rows if s]
+    phones = [str(s) for s, _c in rows if s]
+    if is_dm(chat_jid):
+        for jid in identity_jids(chat_jid):
+            number = jid.split("@")[0]
+            if number and number not in phones:
+                phones.append(number)
+    return phones
