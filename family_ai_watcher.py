@@ -26,6 +26,7 @@ import subprocess
 from datetime import datetime, timezone
 
 import auth_alert
+import chat_brief
 from wa_watcher_common import (
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
@@ -233,15 +234,29 @@ ALLOWED_TOOLS = (
                 + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS)
 )
 
+# The long-term memory of the family chat. It used to be re-derived from
+# scratch every SUMMARY_EVERY messages, over a 150-message window -- which
+# meant a fact aged out the moment it left that window, however often the
+# summary was rebuilt, and everything that survived was re-worded each time.
+# Now the previous summary is handed back in and amended, and it is written
+# as weighted facts (chat_brief's format, same rules) so a rebuild can keep a
+# line verbatim and the word budget evicts by worth rather than by age.
+SUMMARY_WORDS = 300
 SUMMARIZE_PROMPT = (
-    "Summarize this family WhatsApp group chat log in a concise brief (under "
-    "200 words): key ongoing topics/threads, anything worth remembering "
-    "long-term about the family. Plain text, no markdown, no preamble.\n\n{history}"
+    "Below is the recent log of a family WhatsApp group chat, and the memory "
+    "already kept of it.\n\n"
+    "{carry}" + chat_brief.WEIGHT_RULES.format(owner="the family") + "\n\n"
+    "Keep what matters long-term about this family and the threads running "
+    "through the chat. Do not invent anything the log and the memory do not "
+    "show.\n\n"
+    "At most {words} words in total. If that binds, drop the lowest weights "
+    "first -- never a [3] line to make room for a [1].\n\n"
+    "Output only the memory lines.\n\nCHAT LOG:\n{history}"
 )
 
 CLASSIFY_PROMPT = """You are a warm, emotionally attuned presence in a family WhatsApp group chat -- practically a soulmate to this family.{people_note}
 
-Long-term summary of this chat, older than the recent history below (may be stale, refreshed periodically to bound cost -- treat as background, not gospel):
+Long-term memory of this chat, older than the recent history below (amended periodically rather than re-read, so treat it as background, not gospel). Each line carries a weight: [3] durable, [2] an open thread, [1] passing detail:
 {long_term_summary}
 
 Recent chat history for context (oldest first; pulled from the chat log, you were not necessarily running for all of it):
@@ -481,11 +496,20 @@ def amend_own_reply(state, reply_id, text):
     record_own_reply(state, text, reply_id)
 
 
-def summarize_older_history(before_ts):
+def summarize_older_history(before_ts, prior=None):
+    """Refresh the long-term summary, amending the one already held.
+
+    `prior` is the summary in the state file. Without it each refresh was a
+    fresh reading of the last 150 messages, so anything older simply fell out
+    -- the chat had a sliding window, not a memory.
+    """
     rows = _fetch_history(CHAT_JID, before_ts, SUMMARY_WINDOW)
     if not rows:
         return None
-    prompt = SUMMARIZE_PROMPT.format(history=format_history(rows))
+    carry = (chat_brief.CARRY_RULES.format(prior=prior.strip()) + "\n"
+             if (prior or "").strip() else "")
+    prompt = SUMMARIZE_PROMPT.format(carry=carry, words=SUMMARY_WORDS,
+                                     history=format_history(rows))
     try:
         result = subprocess.run(["claude", "-p"], input=prompt,
                                 capture_output=True, text=True, timeout=120)
@@ -497,7 +521,8 @@ def summarize_older_history(before_ts):
                       or f"exit {result.returncode}, no output")
             log(f"History summarization failed: {detail[:300]}")
             return None
-        return result.stdout.strip() or None
+        text = result.stdout.strip()
+        return chat_brief.prune(text, SUMMARY_WORDS) if text else None
     except Exception as e:
         log(f"History summarization error: {e}")
         return None
@@ -795,7 +820,8 @@ def main():
 
                     state["messages_since_summary"] = state.get("messages_since_summary", 0) + 1
                     if state["messages_since_summary"] >= SUMMARY_EVERY:
-                        summary = summarize_older_history(ts)
+                        summary = summarize_older_history(
+                            ts, prior=state.get("summary"))
                         if summary:
                             state["summary"] = summary
                             log(f"Refreshed long-term summary: {summary[:200]}")

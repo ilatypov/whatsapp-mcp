@@ -66,3 +66,58 @@ class FormatHistoryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SummaryCarryTest(unittest.TestCase):
+    """The family's long-term summary amends itself rather than starting over.
+
+    It used to be re-derived from the last 150 messages every 20 messages,
+    which made it a sliding window wearing a memory's name: a fact fell out
+    the moment it left the window, however often the summary was refreshed.
+    """
+
+    def run_summary(self, prior=None, stdout="[3] Grandma is in Kyiv."):
+        seen = {}
+
+        class Done:
+            returncode = 0
+
+        Done.stdout = stdout
+
+        def fake_run(cmd, **kw):
+            seen["input"] = kw.get("input", "")
+            return Done()
+
+        rows = [row("1", "999", "hello", "2026-01-01 10:00:00+00:00")]
+        real_fetch = watcher._fetch_history
+        real_run = watcher.subprocess.run
+        watcher._fetch_history = lambda *a, **k: rows
+        watcher.subprocess.run = fake_run
+        try:
+            out = watcher.summarize_older_history("2026-01-02 00:00:00+00:00",
+                                                  prior=prior)
+        finally:
+            watcher._fetch_history = real_fetch
+            watcher.subprocess.run = real_run
+        return seen["input"], out
+
+    def test_the_previous_summary_is_handed_back_in(self):
+        prompt, _ = self.run_summary(prior="[3] Grandma lives in Kyiv.")
+        self.assertIn("PREVIOUS MEMORY", prompt)
+        self.assertIn("Grandma lives in Kyiv.", prompt)
+        self.assertIn("exactly as it is worded", prompt)
+
+    def test_the_first_summary_has_nothing_to_carry(self):
+        prompt, _ = self.run_summary()
+        self.assertNotIn("PREVIOUS MEMORY", prompt)
+        self.assertIn("[3] durable", prompt)
+
+    def test_the_word_budget_is_enforced_not_just_asked_for(self):
+        long_one = "\n".join(["[3] " + "kept " * 10, "[1] " + "dropped " * 40])
+        real, watcher.SUMMARY_WORDS = watcher.SUMMARY_WORDS, 15
+        try:
+            _, out = self.run_summary(stdout=long_one)
+        finally:
+            watcher.SUMMARY_WORDS = real
+        self.assertIn("kept", out)
+        self.assertNotIn("dropped", out)
