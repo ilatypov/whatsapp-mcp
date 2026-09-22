@@ -487,7 +487,8 @@ def summarize_older_history(before_ts):
         return None
     prompt = SUMMARIZE_PROMPT.format(history=format_history(rows))
     try:
-        result = subprocess.run(["claude", "-p", prompt], capture_output=True, text=True, timeout=120)
+        result = subprocess.run(["claude", "-p"], input=prompt,
+                                capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
             # The CLI reports some failures -- a hit rate limit above all --
             # on stdout rather than stderr, so falling back to it keeps those
@@ -538,8 +539,10 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         people_note=PEOPLE_NOTE,
     )
     result = subprocess.run(
-        ["claude", "-p", prompt, "--allowedTools", ALLOWED_TOOLS,
+        ["claude", "-p", "--allowedTools", ALLOWED_TOOLS,
          "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"],
+        # Stdin, not argv: the family chat's history is in here.
+        input=prompt,
         capture_output=True,
         text=True,
         # Generous, because an attachment run is not just thinking time: the
