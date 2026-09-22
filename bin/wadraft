@@ -198,22 +198,25 @@ def speaker_for(roster, chat):
     return name
 
 
-def build_chat_brief(roster, chat, days=None):
+def build_chat_brief(roster, chat, days=None, fresh=False):
     owner = os.environ.get("WHATSAPP_FRIENDS_OWNER", "").split("/")[0].strip() \
         or "the chat owner"
     audience = chat.label if chat.kind == "dm" else f'the group "{chat.label}"'
+    held = None if fresh else chat_brief.get_brief(chat.jid)
+    carrying = " and amending what is already known" if (held or {}).get("text") else ""
     print(f"  reading the last {days or chat_brief.DEFAULT_DAYS} days of "
-          f"{chat.label} -- a minute or two...")
+          f"{chat.label}{carrying} -- a minute or two...")
     return chat_brief.build_brief(
         chat.jid, owner, audience, speaker_for(roster, chat),
-        days=days or chat_brief.DEFAULT_DAYS,
+        days=days or chat_brief.DEFAULT_DAYS, fresh=fresh,
     )
 
 
 def cmd_brief(args, roster):
     chat = one_chat(roster, args.target)
-    if args.rebuild or args.days:
-        record = build_chat_brief(roster, chat, days=args.days)
+    if args.rebuild or args.days or args.fresh:
+        record = build_chat_brief(roster, chat, days=args.days,
+                                  fresh=args.fresh)
         if not record.get("text"):
             die(f"No briefing: {record.get('reason', 'unknown')}")
     else:
@@ -222,8 +225,14 @@ def cmd_brief(args, roster):
             die(f"No briefing for {chat.label} yet -- "
                 f"run: wadraft brief {chat.label} --rebuild")
     stale = " (stale)" if chat_brief.is_stale(record) else ""
+    facts = chat_brief.parse_weighted(record.get("text", ""))
+    weights = ", ".join(f"{sum(1 for w, _t in facts if w == n)}x[{n}]"
+                        for n in (3, 2, 1))
+    gen = record.get("generation")
+    lineage = f", generation {gen}" if gen and gen > 1 else ""
     print(f"{chat.label}: {record['messages']} messages over {record['days']} "
-          f"days, read {record['built_at'][:16]}{stale}")
+          f"days, read {record['built_at'][:16]}{stale}{lineage}")
+    print(f"  {len(facts)} facts: {weights}")
     print()
     print(record["text"])
 
@@ -469,6 +478,9 @@ def build_parser():
 
     b = sub.add_parser("brief"); b.add_argument("target")
     b.add_argument("--rebuild", action="store_true")
+    b.add_argument("--fresh", action="store_true",
+                   help="rebuild from the window alone, discarding what is "
+                        "already known about this chat")
     b.add_argument("--days", type=int)
     b.set_defaults(fn=cmd_brief)
 

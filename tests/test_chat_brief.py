@@ -181,6 +181,16 @@ class BriefStoreTest(unittest.TestCase):
         self.assertIn("knows Anna", note)
         self.assertIn("2026-09-21", note)
 
+    def test_note_explains_the_weights_and_the_span_it_covers(self):
+        chat_brief.save_brief(
+            "c@s", {"text": "[3] knows Anna", "days": 14, "messages": 5,
+                    "built_at": NOW.isoformat(),
+                    "first_built_at": (NOW - timedelta(days=200)).isoformat()},
+            path=self.path)
+        note = chat_brief.brief_note("c@s", self.path)
+        self.assertIn("[3] durable", note)
+        self.assertIn("since 2026-03-05", note)
+
     def test_staleness(self):
         fresh = {"built_at": (NOW - timedelta(days=3)).isoformat()}
         old = {"built_at": (NOW - timedelta(days=200)).isoformat()}
@@ -193,10 +203,12 @@ class BriefStoreTest(unittest.TestCase):
         make_db(self.db, [msg(i, 3, f"m{i}") for i in range(5)])
         calls = {}
 
-        def fake(transcript, owner, audience, days, count, timeout=None):
+        def fake(transcript, owner, audience, days, count, timeout=None,
+                 prior=None):
             calls["transcript"] = transcript
             calls["audience"] = audience
-            return "Anna's move is still open."
+            calls["prior"] = prior
+            return "[2] Anna's move is still open."
 
         real, chat_brief.summarize = chat_brief.summarize, fake
         try:
@@ -205,12 +217,79 @@ class BriefStoreTest(unittest.TestCase):
                 path=self.path, describe=False, now=NOW)
         finally:
             chat_brief.summarize = real
-        self.assertEqual(record["text"], "Anna's move is still open.")
+        self.assertEqual(record["text"], "[2] Anna's move is still open.")
+        self.assertIsNone(calls["prior"])
+        self.assertEqual(record["generation"], 1)
+        self.assertFalse(record["carried"])
         self.assertEqual(record["messages"], 5)
         self.assertIn("m4", calls["transcript"])
         self.assertEqual(calls["audience"], "Anna")
         stored = json.load(open(self.path))
         self.assertIn("c@s", stored)
+
+    def test_a_rebuild_is_handed_what_the_chat_already_knows(self):
+        """The point of the carry: a fortnight cannot see last spring."""
+        make_db(self.db, [msg(i, 3, f"m{i}") for i in range(5)])
+        chat_brief.save_brief(
+            "c@s", {"text": "[3] Anna is a nurse in Guelph.", "days": 14,
+                    "messages": 40, "built_at": (NOW - timedelta(days=200)).isoformat(),
+                    "generation": 1},
+            path=self.path)
+        seen = {}
+
+        def fake(transcript, owner, audience, days, count, timeout=None,
+                 prior=None):
+            seen["prior"] = prior
+            return "[3] Anna is a nurse in Guelph.\n[2] Asked about the move."
+
+        real, chat_brief.summarize = chat_brief.summarize, fake
+        try:
+            record = chat_brief.build_brief(
+                "c@s", "Owner", "Anna", speaker, db_path=self.db,
+                path=self.path, describe=False, now=NOW)
+        finally:
+            chat_brief.summarize = real
+        self.assertIn("nurse in Guelph", seen["prior"])
+        self.assertEqual(record["generation"], 2)
+        self.assertTrue(record["carried"])
+        self.assertEqual(record["first_built_at"][:10], "2026-03-05")
+
+    def test_fresh_discards_what_was_known(self):
+        make_db(self.db, [msg(i, 3, f"m{i}") for i in range(5)])
+        chat_brief.save_brief("c@s", {"text": "[3] old memory", "days": 14,
+                                      "messages": 4, "built_at": NOW.isoformat()},
+                              path=self.path)
+        seen = {}
+
+        def fake(transcript, owner, audience, days, count, timeout=None,
+                 prior=None):
+            seen["prior"] = prior
+            return "[2] rewritten"
+
+        real, chat_brief.summarize = chat_brief.summarize, fake
+        try:
+            chat_brief.build_brief(
+                "c@s", "Owner", "Anna", speaker, db_path=self.db,
+                path=self.path, describe=False, now=NOW, fresh=True)
+        finally:
+            chat_brief.summarize = real
+        self.assertIsNone(seen["prior"])
+
+    def test_a_failed_rebuild_leaves_the_old_memory_alone(self):
+        make_db(self.db, [msg(1, 2, "hello")])
+        chat_brief.save_brief("c@s", {"text": "[3] worth keeping", "days": 14,
+                                      "messages": 4, "built_at": NOW.isoformat()},
+                              path=self.path)
+        real, chat_brief.summarize = chat_brief.summarize, lambda *a, **k: None
+        try:
+            record = chat_brief.build_brief(
+                "c@s", "Owner", "Anna", speaker, db_path=self.db,
+                path=self.path, describe=False, now=NOW)
+        finally:
+            chat_brief.summarize = real
+        self.assertEqual(record["text"], "")
+        self.assertEqual(chat_brief.get_brief("c@s", self.path)["text"],
+                         "[3] worth keeping")
 
     def test_an_empty_window_is_reported_not_stored(self):
         make_db(self.db, [])
@@ -234,6 +313,43 @@ class BriefStoreTest(unittest.TestCase):
         self.assertEqual(record["text"], "")
         self.assertIn("failed", record["reason"])
         self.assertFalse(Path(self.path).exists())
+
+
+class WeightTest(unittest.TestCase):
+    """Weights are what make a rebuild safe and a budget honest."""
+
+    def test_unweighted_lines_are_read_as_the_middle(self):
+        facts = chat_brief.parse_weighted("[3] durable\nplain prose\n- bullet")
+        self.assertEqual(facts[0], (3, "durable"))
+        self.assertEqual(facts[1], (2, "plain prose"))
+        self.assertEqual(facts[2], (2, "bullet"))
+
+    def test_pruning_drops_the_cheapest_not_the_oldest(self):
+        text = "\n".join([
+            "[3] " + "durable " * 20,
+            "[2] " + "open " * 20,
+            "[1] " + "passing " * 20,
+        ])
+        out = chat_brief.prune(text, words=45)
+        self.assertIn("durable", out)
+        self.assertIn("open", out)
+        self.assertNotIn("passing", out)
+
+    def test_a_durable_fact_outlives_every_other_weight(self):
+        text = "\n".join(["[3] " + "durable " * 10] +
+                         ["[2] " + "open " * 10] * 3 +
+                         ["[1] " + "passing " * 10] * 3)
+        out = chat_brief.prune(text, words=12)
+        self.assertEqual(out, ("[3] " + "durable " * 10).strip())
+
+    def test_a_memory_inside_budget_is_untouched(self):
+        text = "[3] one fact\n[1] another"
+        self.assertEqual(chat_brief.prune(text, words=100), text)
+
+    def test_the_carry_block_quotes_the_previous_memory(self):
+        block = chat_brief.CARRY_RULES.format(prior="[3] Anna is a nurse.")
+        self.assertIn("[3] Anna is a nurse.", block)
+        self.assertIn("exactly as it is worded", block)
 
 
 class SummarizeModelTest(unittest.TestCase):
@@ -266,6 +382,43 @@ class SummarizeModelTest(unittest.TestCase):
     def test_the_caller_can_override_it(self):
         cmd, _ = self.run_summarize(model="opus")
         self.assertEqual(cmd[cmd.index("--model") + 1], "opus")
+
+
+class SummarizePromptTest(unittest.TestCase):
+    """What the rebuild call is actually asked to do."""
+
+    def prompt_for(self, **kwargs):
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stdout = json.dumps({"result": "[2] a briefing"})
+
+        def fake_run(cmd, **kw):
+            seen["input"] = kw.get("input", "")
+            return Done()
+
+        real, chat_brief.subprocess.run = chat_brief.subprocess.run, fake_run
+        try:
+            chat_brief.summarize("transcript here", "Owner", "Anna", 14, 5,
+                                 **kwargs)
+        finally:
+            chat_brief.subprocess.run = real
+        return seen["input"]
+
+    def test_without_a_prior_it_does_not_mention_one(self):
+        prompt = self.prompt_for()
+        self.assertNotIn("PREVIOUS MEMORY", prompt)
+        self.assertIn("[3] durable", prompt)
+
+    def test_with_a_prior_it_is_told_to_amend_rather_than_rewrite(self):
+        prompt = self.prompt_for(prior="[3] Anna is a nurse in Guelph.")
+        self.assertIn("PREVIOUS MEMORY", prompt)
+        self.assertIn("Anna is a nurse in Guelph.", prompt)
+        self.assertIn("Never delete a [3] line", prompt)
+
+    def test_an_empty_prior_is_not_a_carry(self):
+        self.assertNotIn("PREVIOUS MEMORY", self.prompt_for(prior="   "))
 
 
 if __name__ == "__main__":
