@@ -4,12 +4,14 @@ factors out that boilerplate so each watcher's main loop can stay focused on
 its own reply logic and its own session/safety model, which are deliberately
 different from one watcher to the next."""
 
+import contextlib
 import datetime
 import json
 import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -24,6 +26,81 @@ WEBHOOK_API_URL = "http://localhost:8080/api/webhooks"
 MEDIA_CACHE_PATH = os.path.expanduser("~/whatsapp-mcp/media_descriptions.json")
 WHISPER_VENV_PYTHON = os.path.expanduser("~/whatsapp-mcp/.whisper-venv/bin/python3")
 WHISPER_SCRIPT = os.path.expanduser("~/whatsapp-mcp/whisper_transcribe.py")
+
+class PipeReader:
+    """One pipe of a `claude` process, reassembled into lines as bytes arrive.
+
+    The splitting is done here rather than left to a file object because the
+    turn loops wait on select(), and select() only knows what the kernel
+    still holds: bytes a BufferedReader has already pulled into its own
+    buffer are invisible to it, so a turn whose events all landed in one read
+    would sit waiting for data that was already in hand. Reading the fd
+    directly means nothing is buffered anywhere the loop cannot see -- a
+    complete line is never left in self.buf, and what is left there is by
+    definition not a line yet.
+    """
+
+    CHUNK = 65536
+
+    def __init__(self, stream, tag):
+        self.fd = stream.fileno()
+        self.tag = tag
+        self.buf = b""
+        self.eof = False
+
+    def read(self):
+        """One read()'s worth of complete lines; sets eof when the pipe ends."""
+        try:
+            chunk = os.read(self.fd, self.CHUNK)
+        except InterruptedError:
+            return []
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self.eof = True
+            rest, self.buf = self.buf.strip(), b""
+            return [rest.decode("utf-8", "replace")] if rest else []
+        self.buf += chunk
+        *lines, self.buf = self.buf.split(b"\n")
+        return [line.decode("utf-8", "replace") for line in lines]
+
+
+def user_message_json(text):
+    """One user message in the CLI's stream-json input format."""
+    return json.dumps({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+    })
+
+
+def write_prompt_file(text):
+    """A 0600 temp file holding `text`, for a `claude` that outlives this call.
+
+    Everything in a command line is world-readable in `ps` for as long as the
+    process lives, and a watcher's system prompt quotes the chat it belongs
+    to. mkstemp already creates 0600, so only the path is ever visible. The
+    caller owns the file and must remove it (see system_prompt_file for the
+    scoped version).
+    """
+    fd, path = tempfile.mkstemp(prefix="wa-sysprompt-", suffix=".txt")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return path
+
+
+@contextlib.contextmanager
+def system_prompt_file(text):
+    """write_prompt_file for one turn: yields the flag pair to splice into
+    the argument list, and removes the file when the turn ends."""
+    path = write_prompt_file(text)
+    try:
+        yield ["--append-system-prompt-file", path]
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
 
 # How a watcher's model asks for a file to be attached to its reply: a line
 # of its own, anywhere in the answer. Shared by both watchers so the prompt
@@ -675,9 +752,11 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
         prompt = DESCRIBE_MEDIA_PROMPT.format(media_type=media_type, path=path)
         try:
             result = subprocess.run(
-                ["claude", "-p", prompt, "--allowedTools", "Read"]
+                ["claude", "-p", "--allowedTools", "Read"]
                 + (["--model", model] if model else []),
-                capture_output=True, text=True, timeout=timeout,
+                # On stdin, not in argv: a prompt naming a chat's files has
+                # no business sitting in `ps` output.
+                input=prompt, capture_output=True, text=True, timeout=timeout,
             )
             if result.returncode != 0:
                 log(log_path, f"Media description failed for [{message_id}]: {result.stderr.strip()[:300]}")

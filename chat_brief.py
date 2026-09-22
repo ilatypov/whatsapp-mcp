@@ -246,9 +246,11 @@ def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
                                  transcript=transcript)
     try:
         result = subprocess.run(
-            ["claude", "-p", prompt, "--model", model or CLAUDE_MODEL,
+            ["claude", "-p", "--model", model or CLAUDE_MODEL,
              "--output-format", "json"],
-            capture_output=True, text=True, timeout=timeout,
+            # The transcript goes in on stdin: a month of someone's chat
+            # must not be readable in `ps` for the length of the call.
+            input=prompt, capture_output=True, text=True, timeout=timeout,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return None

@@ -42,8 +42,9 @@ import subprocess
 import time
 
 import lanes
-from wa_watcher_common import (rate_limit_note, rate_limit_summary,
-                               strip_rate_footer)
+from wa_watcher_common import (PipeReader, rate_limit_note,
+                               rate_limit_summary, strip_rate_footer,
+                               user_message_json, write_prompt_file)
 
 # How long a resident may sit unused before it is shut down. Long enough to
 # cover a back-and-forth with pauses for reading, short enough that three
@@ -86,51 +87,6 @@ SUDO_DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 
 class LaneHeld(Exception):
     """The lane's lock is held elsewhere -- i.e. the user is in tmux."""
-
-
-class _Reader:
-    """One pipe of the resident, reassembled into lines as bytes arrive.
-
-    The splitting is done here rather than left to a file object because the
-    turn loop waits on select(), and select() only knows what the kernel
-    still holds: bytes a BufferedReader has already pulled into its own
-    buffer are invisible to it, so a turn whose events all landed in one read
-    would sit waiting for data that was already in hand. Reading the fd
-    directly means nothing is buffered anywhere the loop cannot see -- a
-    complete line is never left in self.buf, and what is left there is by
-    definition not a line yet.
-    """
-
-    CHUNK = 65536
-
-    def __init__(self, stream, tag):
-        self.fd = stream.fileno()
-        self.tag = tag
-        self.buf = b""
-        self.eof = False
-
-    def read(self):
-        """One read()'s worth of complete lines; sets eof when the pipe ends."""
-        try:
-            chunk = os.read(self.fd, self.CHUNK)
-        except InterruptedError:
-            return []
-        except OSError:
-            chunk = b""
-        if not chunk:
-            self.eof = True
-            rest, self.buf = self.buf.strip(), b""
-            return [rest.decode("utf-8", "replace")] if rest else []
-        self.buf += chunk
-        *lines, self.buf = self.buf.split(b"\n")
-        return [line.decode("utf-8", "replace") for line in lines]
-
-
-def _user_message(text):
-    return json.dumps({
-        "type": "user",
-        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
-    })
 
 
 class Resident:
@@ -190,6 +146,21 @@ class Resident:
                     return
                 self.pending.extend((reader.tag, ln) for ln in reader.read())
 
+    def _write_system_prompt(self):
+        """Drop the old file (a restart writes a fresh one) and return the
+        path to the new one. Removed for good in stop()."""
+        self._drop_system_prompt()
+        self.sysprompt_path = write_prompt_file(self.system_prompt)
+        return self.sysprompt_path
+
+    def _drop_system_prompt(self):
+        path, self.sysprompt_path = getattr(self, "sysprompt_path", None), None
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     def start(self):
         args = [
             "claude", "-p",
@@ -205,10 +176,12 @@ class Resident:
             # usually cold-cache, so those tokens are paid at full price. The
             # lane prompt says where the local replacements are.
             "--strict-mcp-config",
-            "--append-system-prompt", self.system_prompt,
+            # Through a file, not argv: a resident lives for hours and its
+            # whole command line is readable in `ps` for all of them.
+            "--append-system-prompt-file", self._write_system_prompt(),
         ] + self.lane.claude_args()
         # Binary pipes, unbuffered: the reads are raw and the line splitting
-        # is _Reader's, so a text wrapper would only add a buffer nobody can
+        # is PipeReader's, so a text wrapper would only add a buffer nobody can
         # see into.
         self.proc = subprocess.Popen(
             args, cwd=self.lane.dir, stdin=subprocess.PIPE,
@@ -217,8 +190,8 @@ class Resident:
         self.last_used = time.time()
         self.pending = collections.deque()
         self.stderr_tail = []
-        self.readers = [_Reader(self.proc.stdout, "out"),
-                        _Reader(self.proc.stderr, "err")]
+        self.readers = [PipeReader(self.proc.stdout, "out"),
+                        PipeReader(self.proc.stderr, "err")]
         try:
             lanes.pid_path(self.lane.prefix).write_text(str(self.proc.pid))
         except OSError:
@@ -233,6 +206,7 @@ class Resident:
         proc, self.proc = self.proc, None
         readers, self.readers = self.readers, []
         self.pending = collections.deque()
+        self._drop_system_prompt()
         try:
             lanes.pid_path(self.lane.prefix).unlink()
         except OSError:
@@ -271,7 +245,7 @@ class Resident:
 
     def _write(self, text):
         """Put one user message on the resident's stdin."""
-        self.proc.stdin.write((_user_message(text) + "\n").encode())
+        self.proc.stdin.write((user_message_json(text) + "\n").encode())
         self.proc.stdin.flush()
 
     def _interject(self, text):
