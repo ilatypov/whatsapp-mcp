@@ -44,6 +44,7 @@ instead of being paid for once."""
 import json
 import os
 import re
+import select
 import subprocess
 import time
 
@@ -52,6 +53,7 @@ import lane_runner
 import lanes
 from wa_watcher_common import (
     ATTACH_DIR,
+    PipeReader,
     ATTACH_INSTRUCTIONS,
     DB_PATH,
     TRANSIT_INSTRUCTIONS,
@@ -77,6 +79,8 @@ from wa_watcher_common import (
     save_state as _save_state,
     send_reply as _send_reply,
     start_wake_listener,
+    system_prompt_file,
+    user_message_json,
 )
 
 STATE_PATH = os.path.expanduser("~/whatsapp-mcp/direct_session_watcher_state.json")
@@ -90,6 +94,12 @@ CLAUDE_TIMEOUT = 900
 # pipe, so it is capped well under the 120 s a first-turn attachment gets:
 # better a bare path than a turn that goes quiet for two minutes.
 INTERJECT_MEDIA_TIMEOUT = 45
+# How often a running turn looks for a message that arrived after it started,
+# and how long its read waits before looking again. The whole value of an
+# interjection is landing before the thing it wants changed, so both are
+# short -- an idle select() costs nothing.
+INTERJECT_SECONDS = 2
+POLL_TICK = 0.5
 # Reset the lightweight history (with a carried-over summary) after this many
 # turns. Under the old -r-resumed design this had to stay low (25) because
 # every turn re-sent the *entire* tool-call transcript, so cost grew fast.
@@ -649,11 +659,12 @@ def summarize_session(state):
         return None
     prompt = SUMMARIZE_PROMPT.format(history=render_turns(history))
     args = [
-        "claude", "-p", prompt,
+        "claude", "-p",
         "--disallowedTools", "Bash Edit Write NotebookEdit",
     ]
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(args, input=prompt, capture_output=True,
+                                text=True, timeout=120)
         if result.returncode != 0:
             # The CLI reports some failures -- a hit rate limit above all --
             # on stdout rather than stderr, so falling back to it keeps those
@@ -669,7 +680,17 @@ def summarize_session(state):
 
 
 def run_claude(message, state, allow_sudo_this_turn, on_progress,
-               with_mcp=False):
+               with_mcp=False, interjections=None):
+    """One direct turn, driven over the CLI's stream-json stdin.
+
+    `interjections` is an optional callable polled while the turn runs;
+    whatever it returns is pushed into this same turn as another user
+    message, the way a lane's resident already takes one -- so a second
+    message sent while the first is still being answered steers it instead
+    of queueing behind it. An argv prompt is written once and cannot do
+    that; stdin stays open for as long as the turn does. It also keeps the
+    prompt, which is this whole conversation, out of `ps`.
+    """
     if state.get("summary"):
         message = (
             f"(Context was reset earlier to save tokens. Summary of the "
@@ -680,11 +701,11 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
     full_message = format_history_for_prompt(state.get("history") or []) + message
 
     args = [
-        "claude", "-p", full_message,
+        "claude", "-p",
+        "--input-format", "stream-json",
         "--permission-mode", "bypassPermissions",
         "--output-format", "stream-json",
         "--verbose",
-        "--append-system-prompt", direct_system_prompt(with_mcp),
     ]
     if not with_mcp:
         # No MCP unless this turn asked for it: the whatsapp server and the
@@ -701,8 +722,6 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
     # the next turn's context, only the plain-text history above does.
 
     report_tool = tool_reporter(on_progress)
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    deadline = time.time() + CLAUDE_TIMEOUT
     final_text = None
     last_text = None
     cost_usd = None
@@ -720,55 +739,127 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
         self-written footer as well -- otherwise the loop feeds itself.
         """
         return strip_rate_footer(text), rate_limit_note(rate_info)
-    try:
-        for line in proc.stdout:
-            if time.time() > deadline:
-                proc.kill()
-                if last_text:
+
+    # Binary pipes, unbuffered, for the same reason the lane runner uses
+    # them: the loop waits on select(), which cannot see bytes a text
+    # wrapper has already swallowed into a buffer of its own.
+    with system_prompt_file(direct_system_prompt(with_mcp)) as sysprompt_args:
+        proc = subprocess.Popen(args + sysprompt_args, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                bufsize=0)
+        stdin_open = True
+
+        def send(text):
+            """Put one user message on the running turn's stdin."""
+            proc.stdin.write((user_message_json(text) + "\n").encode())
+            proc.stdin.flush()
+
+        def close_stdin():
+            nonlocal stdin_open
+            if stdin_open:
+                stdin_open = False
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        send(full_message)
+        deadline = time.time() + CLAUDE_TIMEOUT
+        # Polled from the start, not after the first gap: two messages sent a
+        # second apart should land in one turn rather than queue, which is
+        # what sending the second one meant.
+        next_poll = time.time()
+        readers = [PipeReader(proc.stdout, "out"), PipeReader(proc.stderr, "err")]
+        stderr_tail = []
+        try:
+            while True:
+                if interjections is not None and stdin_open and time.time() >= next_poll:
+                    next_poll = time.time() + INTERJECT_SECONDS
+                    try:
+                        extra = interjections()
+                    except Exception as e:  # a poll failure must not end the turn
+                        log(f"interjection poll failed: {e}")
+                        extra = []
+                    for more in extra:
+                        try:
+                            send(more)
+                        except OSError as e:
+                            log(f"interjection not delivered: {e}")
+                            break
+                        log(f"interjected mid-turn: {more[:120]}")
+                        deadline = max(deadline, time.time() + CLAUDE_TIMEOUT)
+                if time.time() > deadline:
+                    proc.kill()
+                    if last_text:
+                        return with_rate(
+                            f"{last_text}\n\n(turn exceeded {CLAUDE_TIMEOUT}s and was "
+                            f"stopped there -- above is the last partial output; "
+                            f"this exchange is still recorded in history for the next message)"
+                        )
                     return with_rate(
-                        f"{last_text}\n\n(turn exceeded {CLAUDE_TIMEOUT}s and was "
-                        f"stopped there -- above is the last partial output; "
-                        f"this exchange is still recorded in history for the next message)"
+                        f"(turn exceeded {CLAUDE_TIMEOUT}s and was stopped before "
+                        f"producing any reply text -- this exchange is still recorded "
+                        f"in history for the next message)"
                     )
-                return with_rate(
-                    f"(turn exceeded {CLAUDE_TIMEOUT}s and was stopped before "
-                    f"producing any reply text -- this exchange is still recorded "
-                    f"in history for the next message)"
-                )
-            line = line.strip()
-            if not line:
-                continue
+                live = [r for r in readers if not r.eof]
+                if not live:
+                    break
+                ready = select.select([r.fd for r in live], [], [], POLL_TICK)[0]
+                lines = []
+                for reader in live:
+                    if reader.fd in ready:
+                        got = reader.read()
+                        if reader.tag == "err":
+                            stderr_tail = (stderr_tail + got)[-40:]
+                        else:
+                            lines += got
+                for line in lines:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    etype = event.get("type")
+                    if etype == "assistant":
+                        for item in event.get("message", {}).get("content", []):
+                            if item.get("type") == "tool_use":
+                                report_tool(item)
+                            elif item.get("type") == "text" and item.get("text", "").strip():
+                                last_text = item["text"].strip()
+                    elif etype == "rate_limit_event":
+                        # The account's own usage, already on the wire before every
+                        # result -- the same pair of numbers the status line shows,
+                        # which a plain shell has no way to ask for.
+                        rate_info = event.get("rate_limit_info")
+                    elif etype == "result":
+                        # A stream-json turn does not end at its result: the
+                        # process sits waiting for more input, so stdin is
+                        # closed here to let it go. An interjection written in
+                        # the gap just before this arrived is answered by a
+                        # second result, which is kept too rather than dropped
+                        # -- hence the join instead of an assignment.
+                        text = (event.get("result") or "").strip()
+                        final_text = f"{final_text}\n\n{text}" if final_text else text
+                        cost_usd = (cost_usd or 0) + (event.get("total_cost_usd") or 0)
+                        close_stdin()
+        finally:
+            close_stdin()
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
-            etype = event.get("type")
-            if etype == "assistant":
-                for item in event.get("message", {}).get("content", []):
-                    if item.get("type") == "tool_use":
-                        report_tool(item)
-                    elif item.get("type") == "text" and item.get("text", "").strip():
-                        last_text = item["text"].strip()
-            elif etype == "rate_limit_event":
-                # The account's own usage, already on the wire before every
-                # result -- the same pair of numbers the status line shows,
-                # which a plain shell has no way to ask for.
-                rate_info = event.get("rate_limit_info")
-            elif etype == "result":
-                final_text = (event.get("result") or "").strip()
-                cost_usd = event.get("total_cost_usd")
-    finally:
-        proc.wait(timeout=10)
-
-    if cost_usd is not None:
+    if cost_usd:
         log(f"turn cost: ${cost_usd:.4f}")
     rate_summary = rate_limit_summary(rate_info)
     if rate_summary:
         log(f"rate limits: {rate_summary}")
 
     if proc.returncode != 0 and not final_text:
-        stderr = proc.stderr.read().strip()
+        stderr = "\n".join(stderr_tail).strip()
         log(f"claude -p failed (sudo_allowed={allow_sudo_this_turn}): {stderr[:500]}")
         auth_alert.report_failure_from_watcher(stderr)
         return f"(error running claude: {stderr[:200]})", None
@@ -1023,32 +1114,38 @@ def main():
                         except Exception as e:
                             log(f"Failed to send progress note: {e}")
 
+                    answered.add(msg_id)
+                    # What the turn picked up after it started. Kept because
+                    # the direct history has to record the whole question
+                    # that was answered, not just the part of it that
+                    # happened to arrive first.
+                    picked_up = []
+
+                    def interjections(_key=key, _table=lane_table):
+                        extra = collect_interjections(_key, state, _table,
+                                                      answered)
+                        if extra:
+                            picked_up.extend(extra)
+                            on_progress("picked that up mid-turn"
+                                        if len(extra) == 1 else
+                                        f"picked up {len(extra)} more mid-turn")
+                        return extra
+
                     if lane is not None:
-                        answered.add(msg_id)
-
-                        def interjections(_key=key, _table=lane_table):
-                            extra = collect_interjections(_key, state, _table,
-                                                          answered)
-                            if extra:
-                                on_progress("picked that up mid-turn"
-                                            if len(extra) == 1 else
-                                            f"picked up {len(extra)} more mid-turn")
-                            return extra
-
                         # A lane's footer is added by the runner itself,
                         # after its session has produced the text, so none of
                         # it reaches the session either way.
                         rate_note = None
                         reply = run_lane(runner, lane, prompt, on_progress,
                                          interjections)
-                        # Its own id was only in there to keep the poll from
-                        # feeding the turn its own question; the cursor moves
-                        # past it below, so nothing needs to remember it.
-                        answered.discard(msg_id)
                     else:
                         reply, rate_note = run_claude(
                             prompt, state, allow_sudo, on_progress,
-                            with_mcp=with_mcp)
+                            with_mcp=with_mcp, interjections=interjections)
+                    # Its own id was only in there to keep the poll from
+                    # feeding the turn its own question; the cursor moves
+                    # past it below, so nothing needs to remember it.
+                    answered.discard(msg_id)
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)
 
                     if lane is None:
@@ -1059,7 +1156,8 @@ def main():
                         # used for cross-turn context -- just what was said, none
                         # of the tool calls/output that happened along the way.
                         state.setdefault("history", []).append(
-                            {"user": prompt, "assistant": reply_text}
+                            {"user": "\n\n".join([prompt] + picked_up),
+                             "assistant": reply_text}
                         )
 
                     # The footer goes on the message only, after the
