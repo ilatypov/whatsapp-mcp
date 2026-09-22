@@ -1,4 +1,4 @@
-"""A one-time reading of a chat's recent past, kept as a short briefing.
+"""A chat's own memory: read from its recent past, carried across rebuilds.
 
 Adding a chat to the friend roster used to start the watcher from a standing
 stop: the cursor watermarks at the newest message (deliberately -- nobody
@@ -14,6 +14,16 @@ in every later prompt. It is a fixed cost paid at watch time, not per message:
 the transcript is read by one `claude -p` call, and what the drafting prompt
 carries afterwards is the briefing, not the fortnight.
 
+It is not a one-shot read any more. A rebuild -- because the briefing aged
+out, or because it was asked for -- is handed the memory the chat already
+has, and amends it rather than writing it again from a fortnight that cannot
+see last spring. To make that safe the memory is a list of weighted facts
+rather than prose: [3] durable, [2] an open thread, [1] passing detail. A
+line nothing new touches is kept verbatim (a re-worded summary of a summary
+loses a name per generation), a closed thread is dropped, and when the word
+budget binds it is the cheapest lines that go, not the oldest -- so what the
+chat established in its first month outlives every rebuild after it.
+
 Budget is enforced here rather than trusted to the window: a busy group is
 capped by message count, by how many attachments are opened, and by raw
 characters, whichever binds first, and every cap is an environment variable
@@ -25,6 +35,7 @@ again when it comes up in a later draft.
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -67,29 +78,117 @@ MAX_CHARS = _env_int("WHATSAPP_BRIEF_MAX_CHARS", 24_000)
 # every six weeks pays for the same facts over and over; a third of a year
 # is still well short of the point where it is a briefing about somebody else.
 STALE_DAYS = _env_int("WHATSAPP_BRIEF_STALE_DAYS", 120)
-BRIEF_WORDS = _env_int("WHATSAPP_BRIEF_WORDS", 200)
+# The budget a briefing rides on in every later prompt. It was 200 while a
+# briefing was a one-shot read of a fortnight; now that a rebuild carries the
+# previous one forward, the same number would mean every rebuild evicting
+# something to make room, so it buys a little more. Still small next to the
+# thirty messages of live history beside it.
+BRIEF_WORDS = _env_int("WHATSAPP_BRIEF_WORDS", 300)
 CLAUDE_TIMEOUT = 900
 # Same model the watcher drafts with (friend_ai_watcher.CLAUDE_MODEL), and
 # the same override, so a chat is read and answered by one model rather than
 # briefed by one and drafted by another.
 CLAUDE_MODEL = os.environ.get("WHATSAPP_FRIENDS_MODEL", "").strip() or "sonnet"
 
-BRIEF_PROMPT = """Below is a transcript of a WhatsApp conversation between {owner} and {audience}, covering the last {days} days ({count} messages). You are reading it once so that a future assistant, drafting replies in this chat, knows what it is walking into.
+# The shape a briefing is written in, shared with the family watcher's rolling
+# summary (family_ai_watcher.SUMMARIZE_PROMPT quotes it) so both memories are
+# read, pruned and carried forward by the same rules.
+#
+# One fact per line, each line opening with a weight. The weight is what makes
+# a rebuild safe: prose can only be rewritten, and a rewrite of a summary is a
+# lossy copy of a lossy copy -- three rebuilds and the person's surname is
+# gone. Lines can be kept verbatim instead, and when the budget binds the
+# thing that gets dropped is chosen by what it is worth rather than by how old
+# it is. Durable facts therefore survive any number of rebuilds; a resolved
+# errand falls out of the memory the way it falls out of the conversation.
+WEIGHT_RULES = """Write the memory as one fact per line, plain text, no markdown, each line beginning with a weight in square brackets:
 
-Write a briefing of at most {words} words, in English, plain text, no markdown. Cover only what the transcript actually shows:
+[3] durable -- who they are, family, health, work, where they live, money owed or owing, standing arrangements, how {owner} writes here. True until something contradicts it.
+[2] live -- a thread that is open right now: asked and unanswered, promised and undone, a date coming up. True until it is resolved.
+[1] passing -- colour, one-offs, recent detail that is useful this week and forgettable next month.
 
-- Who {audience} is to {owner}, as far as the messages reveal it.
-- Threads still open: what was asked and not answered, promised and not done, planned and not yet happened, with the dates attached.
-- Facts that would be embarrassing to ask again -- names, places, health, work, family, money, anything already established.
-- How {owner} writes here: which language, how long, how formal, how they open and close.
-- Anything a stand-in should not touch, or should leave to {owner} personally.
+Put the highest weights first. Keep each line to one fact, and attach the date when the fact has one."""
 
-Do not invent, do not smooth over a gap, and do not guess at what a message implies. If the transcript does not say, leave it out. If there is very little here, say so in a sentence rather than padding.
+CARRY_RULES = """The memory below is what is already known about this conversation. It is the starting point, not a draft to be rewritten: the transcript amends it, it does not replace it.
 
-Output only the briefing.
+- Keep every line the transcript says nothing about, exactly as it is worded. Do not re-phrase, re-order or tidy a line you have no new information about -- rewording is how a memory decays.
+- Correct a line in place when the transcript contradicts it.
+- Raise a weight when something turns out to matter more than it looked; lower it when a thread goes quiet.
+- Delete a [2] line when the transcript shows the thread closed -- answered, done, or the date passed. Delete a [1] line once it has stopped being useful. Never delete a [3] line because it was not mentioned again; silence is not a contradiction, and a durable fact is durable precisely because nobody repeats it.
+- Add what the transcript newly shows.
+
+PREVIOUS MEMORY:
+{prior}
+"""
+
+BRIEF_PROMPT = """Below is a transcript of a WhatsApp conversation between {owner} and {audience}, covering the last {days} days ({count} messages). You are reading it so that a future assistant, drafting replies in this chat, knows what it is walking into.
+
+{carry}{weights}
+
+Cover what matters for drafting: who {audience} is to {owner}; threads still open, with their dates; facts it would be embarrassing to ask again; how {owner} writes here -- language, length, formality, openings and closings; and anything a stand-in should leave to {owner} personally.
+
+Do not invent, do not smooth over a gap, and do not guess at what a message implies. If neither the transcript nor the memory says, leave it out.
+
+At most {words} words in total. If that binds, drop the lowest weights first -- never a [3] line to make room for a [1].
+
+Output only the memory lines.
 
 TRANSCRIPT:
 {transcript}"""
+
+
+WEIGHT_RE = re.compile(r"^\s*\[([123])\]\s*(.+?)\s*$")
+
+
+def parse_weighted(text):
+    """Split a memory into (weight, line) pairs, keeping unweighted lines.
+
+    A line the model wrote without a marker is not thrown away -- it is read
+    as a [2], the middle, so a briefing written before weights existed still
+    works and a malformed rebuild degrades rather than empties.
+    """
+    facts = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = WEIGHT_RE.match(line)
+        if m:
+            facts.append((int(m.group(1)), m.group(2)))
+        else:
+            facts.append((2, line.lstrip("-* ").strip()))
+    return facts
+
+
+def render_weighted(facts):
+    return "\n".join(f"[{w}] {t}" for w, t in facts)
+
+
+def prune(text, words=None):
+    """Hold a memory to its word budget, dropping the cheapest facts first.
+
+    The prompt asks for this, and a model asked for a word count will miss it;
+    the cost is paid on every message in that chat afterwards, so the budget
+    is enforced here as well. Within one weight the last-listed line goes
+    first -- the memory is written highest weight first, so the tail of a
+    weight is where the least settled version of it sits.
+    """
+    words = words or BRIEF_WORDS
+    facts = parse_weighted(text)
+    total = sum(len(t.split()) for _w, t in facts)
+    if total <= words:
+        return render_weighted(facts)
+    keep = list(facts)
+    for weight in (1, 2, 3):
+        for i in range(len(keep) - 1, -1, -1):
+            if total <= words:
+                break
+            if keep[i][0] == weight:
+                total -= len(keep[i][1].split())
+                keep.pop(i)
+        if total <= words:
+            break
+    return render_weighted(keep)
 
 
 def load_briefs(path=None):
@@ -139,9 +238,18 @@ def brief_note(jid, path=None):
     text = (record or {}).get("text", "").strip()
     if not text:
         return ""
-    return ("Background on this conversation, read once from its recent "
-            f"history ({record.get('days')} days to {record.get('built_at', '')[:10]}) "
-            "and not re-read since -- treat it as context, not as today's news:\n"
+    since = record.get("first_built_at") or record.get("built_at") or ""
+    span = f"since {since[:10]}, " if since[:10] != record.get("built_at", "")[:10] else ""
+    # The weights are only explained when they are actually there: a briefing
+    # written before this format exists on disk as prose, and telling the
+    # model to read weights off it would be describing something it cannot see.
+    weighted = re.search(r"^\s*\[[123]\]", text, re.M)
+    key = (" Each line carries a weight: [3] durable, [2] an open thread, "
+           "[1] passing detail." if weighted else "")
+    return ("Background on this conversation -- a memory built from its own "
+            f"history ({span}last updated {record.get('built_at', '')[:10]}) "
+            "and not re-read since, so treat it as context rather than as "
+            f"today's news.{key}\n"
             f"{text}\n")
 
 
@@ -239,10 +347,18 @@ def format_transcript(rows, speaker_for, chat_jid=None, describe=True,
 
 
 def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
-              model=None):
-    """One throwaway `claude -p` over the transcript. Returns text or None."""
+              model=None, prior=None):
+    """One throwaway `claude -p` over the transcript. Returns text or None.
+
+    `prior` is the memory this chat already has. Passing it turns the call
+    from a fresh reading into an amendment: what is already known survives
+    the rebuild whether or not the new window happens to mention it.
+    """
+    carry = CARRY_RULES.format(prior=prior.strip()) + "\n" if (prior or "").strip() else ""
     prompt = BRIEF_PROMPT.format(owner=owner, audience=audience, days=days,
                                  count=count, words=BRIEF_WORDS,
+                                 carry=carry,
+                                 weights=WEIGHT_RULES.format(owner=owner),
                                  transcript=transcript)
     try:
         result = subprocess.run(
@@ -265,13 +381,21 @@ def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
 
 def build_brief(chat_jid, owner, audience, speaker_for, days=DEFAULT_DAYS,
                 db_path=None, path=None, log_path=None, describe=True,
-                now=None, store=True):
+                now=None, store=True, fresh=False):
     """Read the window, describe its attachments, summarize, store, return.
+
+    A rebuild carries the chat's existing memory into the call unless `fresh`
+    says to start over. That matters most for the facts the new window cannot
+    see: a chat briefed in September and rebuilt in January reads a fortnight
+    of January, and without the carry everything learned in September would be
+    lost for no reason other than that nobody repeated it.
 
     Returns the stored record, or a record with an empty text and a `reason`
     when there was nothing to read or the summarizing call failed -- the
     caller decides whether that is worth telling anyone about.
     """
+    previous = None if fresh else (get_brief(chat_jid, path) or {})
+    prior_text = (previous or {}).get("text", "")
     rows, used = fetch_for_brief(chat_jid, days, db_path=db_path, now=now)
     built_at = (now or datetime.now(timezone.utc)).isoformat()
     if not rows:
@@ -282,19 +406,27 @@ def build_brief(chat_jid, owner, audience, speaker_for, days=DEFAULT_DAYS,
     if not transcript.strip():
         return {"text": "", "days": used, "messages": len(rows),
                 "built_at": built_at, "reason": "nothing readable in the window"}
-    text = summarize(transcript, owner, audience, used, len(rows))
+    text = summarize(transcript, owner, audience, used, len(rows),
+                     prior=prior_text or None)
     if not text:
+        # A failed rebuild must not cost the chat the memory it already had:
+        # the old record stays on disk untouched, and the caller is told why.
         return {"text": "", "days": used, "messages": len(rows),
                 "built_at": built_at, "reason": "the summarizing call failed"}
     record = {
-        "text": text,
+        "text": prune(text),
         "days": used,
         "messages": len(rows),
         "chars": len(transcript),
         "oldest": rows[0][3],
         "newest": rows[-1][3],
         "built_at": built_at,
+        "generation": (previous or {}).get("generation", 0) + 1,
+        "carried": bool(prior_text),
     }
+    if prior_text:
+        record["first_built_at"] = (previous or {}).get("first_built_at") \
+            or (previous or {}).get("built_at")
     if store:
         save_brief(chat_jid, record, path)
     return record
