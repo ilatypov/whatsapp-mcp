@@ -447,7 +447,7 @@ class KillResidentTest(ResidentTestCase):
 
 class UserMessageTest(unittest.TestCase):
     def test_framing_matches_what_the_cli_reads(self):
-        event = json.loads(lane_runner._user_message("hi"))
+        event = json.loads(lane_runner.user_message_json("hi"))
         self.assertEqual(event["type"], "user")
         self.assertEqual(event["message"]["role"], "user")
         self.assertEqual(event["message"]["content"],
@@ -457,7 +457,7 @@ class UserMessageTest(unittest.TestCase):
         # A WhatsApp message with a fence in it is multi-line, and the
         # protocol is line-delimited -- so this is the one that would bite.
         text = "look at\nthis\n```\ncode\n```"
-        line = lane_runner._user_message(text)
+        line = lane_runner.user_message_json(text)
         self.assertNotIn("\n", line)
         self.assertEqual(
             json.loads(line)["message"]["content"][0]["text"], text)

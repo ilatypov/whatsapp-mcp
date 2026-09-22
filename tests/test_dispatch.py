@@ -263,14 +263,41 @@ class McpEscapeTest(unittest.TestCase):
 
 
 class FakeProc:
-    """Just enough of a `claude -p` to let run_claude finish a turn."""
+    """Just enough of a `claude -p` to let run_claude finish a turn.
 
-    def __init__(self, lines):
-        self.stdout = iter(lines)
-        self.stderr = unittest.mock.Mock(read=lambda: "")
+    Real pipes, because the turn is driven by select() on the process's own
+    file descriptors and fed through its stdin -- neither of which an
+    iterator of strings can stand in for.
+    """
+
+    def __init__(self, lines, stderr=b""):
+        self.stdout, out_w = self._pipe("".join(lines).encode())
+        self.stderr, err_w = self._pipe(stderr)
+        in_r, in_w = os.pipe()
+        self._in_r = os.fdopen(in_r, "rb", 0)  # held open, or writes EPIPE
+        self.stdin = os.fdopen(in_w, "wb", 0)
+        self.received = b""
         self.returncode = 0
 
+    @staticmethod
+    def _pipe(data):
+        r, w = os.pipe()
+        os.write(w, data)
+        os.close(w)  # the reader sees EOF right after the canned output
+        return os.fdopen(r, "rb", 0), w
+
+    def sent(self):
+        """Every user message the turn pushed, in order."""
+        return [json.loads(line)["message"]["content"][0]["text"]
+                for line in self.received.decode().splitlines() if line]
+
     def wait(self, timeout=None):
+        # run_claude closes its end of stdin before waiting, so this read
+        # ends rather than hanging -- and it is the only chance to take
+        # what was written before the descriptors go.
+        self.received = self._in_r.read()
+        for f in (self.stdout, self.stderr, self._in_r):
+            f.close()
         return 0
 
     def kill(self):
@@ -283,24 +310,47 @@ class DirectTurnArgsTest(unittest.TestCase):
     RESULT = '{"type": "result", "result": "ok"}\n'
 
     def run_turn(self, **kwargs):
-        with unittest.mock.patch("subprocess.Popen",
-                                 return_value=FakeProc([self.RESULT])) as popen:
+        """Returns the launch as seen from inside Popen.
+
+        The system prompt is read there and not after: it is handed over in
+        a temp file now (argv is public in `ps`), and the file is gone by
+        the time the turn returns.
+        """
+        seen = {}
+
+        def fake_popen(args, **_kw):
+            seen["args"] = args
+            path = args[args.index("--append-system-prompt-file") + 1]
+            with open(path) as f:
+                seen["system_prompt"] = f.read()
+            return FakeProc([self.RESULT])
+
+        with unittest.mock.patch("subprocess.Popen", side_effect=fake_popen):
             reply, note = watcher.run_claude("hi", {}, False, lambda _n: None,
                                              **kwargs)
-        return popen.call_args[0][0], reply, note
+        return seen, reply, note
 
     def test_an_ordinary_turn_is_strict(self):
-        args, reply, _note = self.run_turn()
-        self.assertIn("--strict-mcp-config", args)
+        seen, reply, _note = self.run_turn()
+        self.assertIn("--strict-mcp-config", seen["args"])
         self.assertEqual(reply, "ok")
-        self.assertIn("No MCP servers are loaded",
-                      args[args.index("--append-system-prompt") + 1])
+        self.assertIn("No MCP servers are loaded", seen["system_prompt"])
 
     def test_an_escaped_turn_keeps_its_servers(self):
-        args, _reply, _note = self.run_turn(with_mcp=True)
-        self.assertNotIn("--strict-mcp-config", args)
+        seen, _reply, _note = self.run_turn(with_mcp=True)
+        self.assertNotIn("--strict-mcp-config", seen["args"])
         self.assertIn("This one turn has the MCP servers loaded",
-                      args[args.index("--append-system-prompt") + 1])
+                      seen["system_prompt"])
+
+    def test_the_prompt_never_reaches_the_command_line(self):
+        """Anything in argv is readable in `ps` by anyone on the machine,
+        and this prompt is the whole conversation."""
+        seen, _reply, _note = self.run_turn()
+        self.assertNotIn("--append-system-prompt", seen["args"])
+        self.assertIn("--input-format", seen["args"])
+        for arg in seen["args"]:
+            self.assertNotIn("No MCP servers are loaded", arg)
+            self.assertNotIn("hi", arg.split("/")[-1].split("-"))
 
     def test_the_usage_footer_comes_back_apart_from_the_reply(self):
         """So the stored history keeps the answer and not the footer --
@@ -329,10 +379,31 @@ class DirectTurnArgsTest(unittest.TestCase):
             reply, _note = watcher.run_claude("hi", {}, False, lambda _n: None)
         self.assertEqual(reply, "ok")
 
+    def test_a_message_that_lands_mid_turn_joins_the_same_turn(self):
+        """The point of an interjection is arriving before the thing it
+        wants changed, so it is pushed into the running turn rather than
+        queued behind it as a turn of its own."""
+        proc = FakeProc([self.RESULT])
+        waiting = [["no, the other one"]]
+        with unittest.mock.patch("subprocess.Popen", return_value=proc):
+            reply, _note = watcher.run_claude(
+                "hi", {}, False, lambda _n: None,
+                interjections=lambda: waiting.pop(0) if waiting else [])
+        self.assertEqual(reply, "ok")
+        sent = proc.sent()
+        self.assertTrue(sent[0].endswith("hi"), sent[0])
+        self.assertEqual(sent[1], "no, the other one")
+
+    def test_a_turn_with_nobody_interjecting_sends_one_message(self):
+        proc = FakeProc([self.RESULT])
+        with unittest.mock.patch("subprocess.Popen", return_value=proc):
+            watcher.run_claude("hi", {}, False, lambda _n: None)
+        self.assertEqual(len(proc.sent()), 1)
+
     def test_sudo_stays_blocked_either_way(self):
         for kwargs in ({}, {"with_mcp": True}):
-            args, _reply, _note = self.run_turn(**kwargs)
-            self.assertIn(watcher.SUDO_DISALLOWED_TOOLS, args)
+            seen, _reply, _note = self.run_turn(**kwargs)
+            self.assertIn(watcher.SUDO_DISALLOWED_TOOLS, seen["args"])
 
 
 class ToolNoteTest(unittest.TestCase):

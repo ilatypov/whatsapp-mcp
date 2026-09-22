@@ -434,10 +434,12 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     )
     try:
         result = subprocess.run(
-            ["claude", "-p", prompt, "--model", CLAUDE_MODEL,
+            ["claude", "-p", "--model", CLAUDE_MODEL,
              "--allowedTools", ALLOWED_TOOLS,
              "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"],
-            capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
+            # The prompt carries the chat's own words and its briefing, so
+            # it goes in on stdin rather than into `ps`.
+            input=prompt, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
         log(f"claude -p timed out after {CLAUDE_TIMEOUT}s for {chat.label}")
