@@ -10,6 +10,7 @@ import datetime
 import os
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -17,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 os.environ.setdefault("WHATSAPP_DIRECT_CHAT_JID", "test@s.whatsapp.net")
 
+import wa_watcher_common  # noqa: E402
 from wa_watcher_common import rate_limit_note, rate_limit_summary  # noqa: E402
 
 
@@ -71,6 +73,32 @@ class RateLimitNoteTests(unittest.TestCase):
         broken = info(0.9, 0.1)
         broken["unifiedWindows"]["five_hour"]["resetsAt"] = "not a time"
         self.assertEqual(rate_limit_note(broken), "(5h 90%)")
+
+
+class ResetClockZoneTests(unittest.TestCase):
+    """The reset is one instant; which clock it is named in is not.
+
+    This host runs on UTC and the people reading these replies do not, so a
+    reset rendered from the host clock tells a reader several zones away to
+    wait hours longer than they actually have to.
+    """
+
+    def clock(self, epoch, zone):
+        with unittest.mock.patch.object(wa_watcher_common, "LOCAL_TZ_NAME", zone):
+            return wa_watcher_common._rate_reset_clock(epoch)
+
+    def test_the_reset_is_named_in_the_owners_zone(self):
+        # 2026-09-22 22:50 UTC is 12:50 AM in Berlin and 7:50 AM in Tokyo.
+        epoch = int(datetime.datetime(2026, 9, 22, 22, 50,
+                                      tzinfo=datetime.timezone.utc).timestamp())
+        self.assertIn("12:50 AM", self.clock(epoch, "Europe/Berlin"))
+        self.assertIn("7:50 AM", self.clock(epoch, "Asia/Tokyo"))
+
+    def test_a_zone_the_system_does_not_know_falls_back_to_the_host_clock(self):
+        # A typo in WHATSAPP_TZ costs the zone, not the reply.
+        epoch = int(datetime.datetime(2026, 9, 22, 22, 50,
+                                      tzinfo=datetime.timezone.utc).timestamp())
+        self.assertRegex(self.clock(epoch, "Mars/Olympus"), r"\d+:\d\d [AP]M")
 
 
 class RateLimitSummaryTests(unittest.TestCase):

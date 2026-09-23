@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Watches the 'family group' WhatsApp group for new messages from
-everyone in the family -- the members named in the environment, and the
-chat owner himself -- and auto-replies in a warm, harmonizing voice, prefixed with "[ai] ", via
+"""Watches one family WhatsApp group -- whichever chat WHATSAPP_FAMILY_CHAT_JID
+names -- for new messages from everyone in it: the members named in the
+environment, and the chat owner themselves -- and auto-replies in a warm, harmonizing voice, prefixed with "[ai] ", via
 the local whatsapp-bridge API. Only *reacts* (replies) to messages that
 arrive after this script starts -- it won't suddenly flood the chat with
 replies to a backlog on restart. But each reply is grounded with real chat
@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 import auth_alert
 import chat_brief
 from wa_watcher_common import (
+    PROJECT_DIR,
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
     AUTHORING_INSTRUCTIONS,
@@ -61,9 +62,12 @@ from wa_watcher_common import (
     start_wake_listener,
     transit_home_note,
 )
+# friends.py owns the tag table and the regex that matches any of them; this
+# watcher signs with one of those tags too.
+from friends import strip_ai_tag
 
-STATE_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher_state.json")
-LOG_PATH = os.path.expanduser("~/whatsapp-mcp/family_ai_watcher.log")
+STATE_PATH = os.path.join(PROJECT_DIR, "family_ai_watcher_state.json")
+LOG_PATH = os.path.join(PROJECT_DIR, "family_ai_watcher.log")
 CHAT_JID = require_chat_jid("WHATSAPP_FAMILY_CHAT_JID")
 REPLY_PREFIX = "[ai] "
 POLL_SECONDS = 20
@@ -228,8 +232,12 @@ RIDE_HOME_NOTE = ride_home_note(HOME_ADDRESS)
 # same technical guard direct_session_watcher uses, for the same reason:
 # prompt-level restrictions proved unreliable.
 DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
+# Searching this chat's whole log further back than the history window. Named
+# here rather than written into the prompt so that both the grant below and
+# the sentence the bot reads point at the same file wherever the repo lives.
+LOOKUP_SCRIPT = os.path.join(PROJECT_DIR, "lookup_messages.py")
 ALLOWED_TOOLS = (
-    "Read WebFetch Bash(python3 /home/user/whatsapp-mcp/lookup_messages.py *) "
+    f"Read WebFetch Bash(python3 {LOOKUP_SCRIPT} *) "
     + " ".join(CALENDAR_TOOLS + TICKETMASTER_TOOLS + MAIL_TOOLS + AUTHORING_TOOLS
                 + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS)
 )
@@ -276,7 +284,7 @@ Lines in the history marked "AI (you)" are replies you already sent to this chat
 
 Use the history above only to understand context for the NEW message -- never reply to something from the history itself, only to the new message. If the new message refers to something earlier (e.g. "that photo from last week"), use whatever local file paths you've been given above to actually look at it with your Read tool if that would help your answer.
 
-Anything you say about an attachment must be grounded in what is actually in that file -- never in what the conversation implies it probably contains. The attachment notes above are matched by a crude keyword heuristic, so the file you were handed is often NOT the thing being asked about: a question about a document may pull up a screenshot of an email discussing that document, a photo of something else entirely, or an older unrelated file. So before answering anything about an attachment, check what it actually is. If it isn't the thing being asked about, say so plainly ("that's a screenshot of the email asking for it, not the licence itself") -- that is a genuinely useful reply. If a description above says the file could not be read at all, say you couldn't see it. Never assess, judge, or describe details of something you have not actually looked at (legibility, glare, framing, whether all fields are visible, what a document says) -- inventing plausible specifics about an unseen file is far worse than admitting you can't see it, because it looks exactly like a real answer and gets acted on. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer. If the new message references something further back than the recent history above or the long-term summary covers, you can look it up yourself: run `python3 /home/user/whatsapp-mcp/lookup_messages.py --search 'keyword'` (or `--before <timestamp> --limit N` to page further back in time) via your Bash tool to search this chat's full message log directly, rather than guessing or skipping.
+Anything you say about an attachment must be grounded in what is actually in that file -- never in what the conversation implies it probably contains. The attachment notes above are matched by a crude keyword heuristic, so the file you were handed is often NOT the thing being asked about: a question about a document may pull up a screenshot of an email discussing that document, a photo of something else entirely, or an older unrelated file. So before answering anything about an attachment, check what it actually is. If it isn't the thing being asked about, say so plainly ("that's a screenshot of the email asking for it, not the licence itself") -- that is a genuinely useful reply. If a description above says the file could not be read at all, say you couldn't see it. Never assess, judge, or describe details of something you have not actually looked at (legibility, glare, framing, whether all fields are visible, what a document says) -- inventing plausible specifics about an unseen file is far worse than admitting you can't see it, because it looks exactly like a real answer and gets acted on. If the new message contains a link (URL), use your WebFetch tool to actually read it before replying if that would help your answer. If the new message references something further back than the recent history above or the long-term summary covers, you can look it up yourself: run `python3 {lookup_script} --search 'keyword'` (or `--before <timestamp> --limit N` to page further back in time) via your Bash tool to search this chat's full message log directly, rather than guessing or skipping.
 
 You have direct read/write access to this family's Google Calendar (the shared calendar is named "Family" -- use list_calendars to resolve its ID or others by name if needed). If asked about the family's schedule, upcoming events, or to add/move/RSVP to something, actually use the calendar tools rather than saying you can't -- that's a genuinely useful reply. Before creating or modifying an event, make sure you actually have the necessary details (date, time, title) from the message or history; if something critical is genuinely ambiguous, ask a clarifying question as your reply instead of guessing, since a wrong calendar entry is worse than no reply. You do not have delete access -- if asked to remove an event, say so and suggest {owner} do it.
 
@@ -348,7 +356,8 @@ def format_history(rows, own_replies=()):
     for _id, sender, content, ts, is_from_me, media_type, filename in rows:
         if content and content.startswith(REPLY_PREFIX):
             speaker = "AI (you)"
-            stored_replies.add(content[len(REPLY_PREFIX):].strip())
+            content = content[len(REPLY_PREFIX):].strip()
+            stored_replies.add(content)
         elif is_from_me:
             speaker = OWNER
         else:
@@ -360,7 +369,9 @@ def format_history(rows, own_replies=()):
             entries.append((str(ts), f"{ts} {speaker}: {text}"))
     oldest_ts = str(rows[0][3]) if rows else None
     for reply in own_replies:
-        ts, text = str(reply.get("ts") or ""), (reply.get("text") or "").strip()
+        # Entries recorded before the answer itself was stripped can carry a
+        # tag of their own; the stored-row branch above drops one either way.
+        ts, text = str(reply.get("ts") or ""), strip_ai_tag(reply.get("text"))
         if not ts or not text:
             continue
         if oldest_ts and ts < oldest_ts:
@@ -562,6 +573,7 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         home_note=HOME_NOTE,
         owner=OWNER,
         people_note=PEOPLE_NOTE,
+        lookup_script=LOOKUP_SCRIPT,
     )
     result = subprocess.run(
         ["claude", "-p", "--allowedTools", ALLOWED_TOOLS,
@@ -613,7 +625,12 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
     if HEDGE_RE.search(out):
         log(f"Treating as SKIP -- reply hedged about its own necessity: {out[:200]}")
         return None
-    return out
+    # send_reply prepends REPLY_PREFIX, so an answer that already opens with a
+    # tag goes out signed twice ("[ai] [ai] ...").
+    stripped = strip_ai_tag(out)
+    if stripped != out:
+        log("Dropped a tag the reply signed itself with -- the sender adds it")
+    return stripped
 
 
 def process_edited_messages(state):

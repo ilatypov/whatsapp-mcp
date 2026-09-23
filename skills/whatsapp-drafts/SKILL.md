@@ -11,11 +11,20 @@ the default — it does not send: it queues the reply here and posts a short
 notice in the self-chat. In a chat on **autopilot** it sends immediately.
 Autopilot is refused for groups, and that refusal is not negotiable from here.
 
-Everything is driven by one command. Always call it by absolute path:
+Everything is driven by one command. Always call it by the path below,
+leading `~` and all — the shell expands it, and a relative path is
+refused:
 
 ```
-/home/user/whatsapp-mcp/bin/wadraft
+~/whatsapp-mcp/bin/wadraft
 ```
+
+## Running it
+
+Run the subcommand you mean and read the error if one comes. Every command
+here names what it wanted when it is given something else, so `--help` or a
+look at the source beforehand costs a call on every use and buys nothing;
+read the usage after something has actually failed unexplained.
 
 ## The commands
 
@@ -27,6 +36,7 @@ wadraft edit <id> "new text"
 wadraft send <id> [--reply|--no-reply] [--no-file]
 wadraft drop <id> [reason]
 wadraft who <name>
+wadraft read <name> [-n 30] [--days N]
 wadraft find <text>
 wadraft watch <jid|text> [--label L] [--mode draft|auto] [--lang ru] [--person Name]
                          [--days 14] [--no-brief]
@@ -87,11 +97,26 @@ Russian, `[ші] ` for Ukrainian, `[ai] ` for English), so an edit that changes
 the language re-tags correctly. It quote-replies when the draft says to;
 `--reply` / `--no-reply` overrides.
 
+## Reading what they actually said
+
+`wadraft read <name>` prints that chat's recent messages as the watcher
+itself reads them: the person's linked identities merged into one thread by
+timestamp, each speaker named, lines from the other identity marked. `-n`
+sets how many (30 by default, newest last), `--days N` narrows to a window.
+
+This is the right way to answer "what did she say" or to check what a draft
+is replying to. Do not go around it to `messages.db`: that means finding the
+JID here and querying there, twice over for anyone with two identities, and
+it reads a different transcript from the one the draft was written against.
+The sqlite file is for what this has no subcommand for -- searching far
+back, or a chat nobody watches.
+
 ## Answering a person by name
 
 `wadraft who <name>` finds the latest message from that person across the
 watched chats and prints, separately, the 1:1 with them — whether it is
-watched, not watched, or not found at all.
+watched, not watched, or not found at all. `read` then gives the thread around
+that line when one message is not enough to answer from.
 
 Use both halves. Where they last wrote is not always where the answer belongs:
 **if the reply would embarrass, expose or upset them in front of a group —

@@ -179,3 +179,23 @@ class RosterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StripAiTagTest(unittest.TestCase):
+    def test_leading_tag_is_dropped(self):
+        for text in ("[ai] hello", "[ии] привет", "[claude] hi", "[IA] ciao"):
+            self.assertNotIn("[", friends.strip_ai_tag(text))
+
+    def test_untagged_text_is_untouched(self):
+        self.assertEqual(friends.strip_ai_tag("[not a tag] hi"), "[not a tag] hi")
+        self.assertEqual(friends.strip_ai_tag("hello"), "hello")
+        self.assertEqual(friends.strip_ai_tag(""), "")
+        self.assertEqual(friends.strip_ai_tag(None), "")
+
+    def test_only_one_tag_is_dropped_per_call(self):
+        """A doubled tag already in the store loses one layer, not both -- the
+        call sites strip once and then sign once, which nets one tag."""
+        self.assertEqual(friends.strip_ai_tag("[ai] [ai] hi"), "[ai] hi")
+
+    def test_a_tag_later_in_the_text_survives(self):
+        self.assertEqual(friends.strip_ai_tag("he wrote [ai] once"), "he wrote [ai] once")

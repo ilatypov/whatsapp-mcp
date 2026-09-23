@@ -51,7 +51,9 @@ import time
 import auth_alert
 import lane_runner
 import lanes
+import usage_budget
 from wa_watcher_common import (
+    PROJECT_DIR,
     ATTACH_DIR,
     PipeReader,
     ATTACH_INSTRUCTIONS,
@@ -83,8 +85,8 @@ from wa_watcher_common import (
     user_message_json,
 )
 
-STATE_PATH = os.path.expanduser("~/whatsapp-mcp/direct_session_watcher_state.json")
-LOG_PATH = os.path.expanduser("~/whatsapp-mcp/direct_session_watcher.log")
+STATE_PATH = os.path.join(PROJECT_DIR, "direct_session_watcher_state.json")
+LOG_PATH = os.path.join(PROJECT_DIR, "direct_session_watcher.log")
 CHAT_JID = require_chat_jid("WHATSAPP_DIRECT_CHAT_JID")
 POLL_SECONDS = 10
 WAKE_PORT = 8091
@@ -237,14 +239,14 @@ SYSTEM_PROMPT_BASE = (
     + ride_home_note(HOME_ADDRESS)
     + "\n"
     "You already have Bash access to query the shared WhatsApp message "
-    "database directly at ~/whatsapp-mcp/whatsapp-bridge/store/messages.db "
+    "database directly at " + DB_PATH + " "
     "(sqlite3, use Python's sqlite3 module -- the sqlite3 CLI binary isn't "
     "installed) -- its `messages` table has columns id, chat_jid, sender, "
     "content, timestamp, is_from_me, media_type, filename, "
     "quoted_message_id, edited_at. This is useful for looking up past "
     "messages in any chat, including this one. For debugging a watcher "
-    "bot, each one logs to ~/whatsapp-mcp/<watcher-name>.log; this "
-    "session's is ~/whatsapp-mcp/direct_session_watcher.log."
+    "bot, each one logs to " + os.path.join(PROJECT_DIR, "<watcher-name>.log")
+    + "; this session's is " + LOG_PATH + "."
 )
 
 
@@ -373,13 +375,44 @@ LANE_GENERATED_FILE_RULE = (
 # otherwise recognize as a tool.
 DRAFTS_RULE = (
     "Replies the friend watcher wrote for other people's chats wait for you "
-    "in a review queue -- /home/user/whatsapp-mcp/bin/wadraft lists them "
+    "in a review queue -- " + os.path.join(PROJECT_DIR, "bin", "wadraft") + " lists them "
     "(`wadraft drafts`), shows one in full (`wadraft show <id>`), sends it "
     "(`wadraft send <id>`), and also carries the roster of watched chats and "
     "`wadraft who <name>`, which finds where a named person last wrote and "
     "where a reply to them should go. Use the whatsapp-drafts skill for any "
     "of that rather than working it out yourself: nothing is sent until you "
     "run send, so read the draft out in full and wait for the user's word. "
+    "wadraft is the way into those conversations and not only into the "
+    "queue: `wadraft read <name>` prints a chat's recent messages the way "
+    "the watcher itself reads them -- the person's linked identities merged "
+    "into one thread, each speaker named -- so \"what did she actually "
+    "say\" is one command, not a JID lookup here and a sqlite query there. "
+    "Reach for the database only for what wadraft has no subcommand for -- "
+    "searching far back, a chat nobody watches -- and take the JID from "
+    "`wadraft chats` or `wadraft who` when you do, rather than matching "
+    "names in SQL yourself. "
+)
+
+
+# Every local command here is documented -- in a skill, in this prompt, or in
+# its own usage line -- and each refuses a bad invocation cheaply and says
+# why. Checking first therefore buys nothing and costs a call on every single
+# use, which the user watches go by one tool note at a time; being wrong
+# costs one call, once.
+OPTIMISTIC_CLI_RULE = (
+    "With the local commands -- wadraft, the transit and rail and ride "
+    "scripts, the mail store, anything a skill hands you -- run the "
+    "invocation you mean and read the error if one comes, rather than "
+    "spending a call on `--help`, on reading the script, or on a dry run "
+    "to confirm the syntax first. A wrong flag costs one extra call; "
+    "checking in advance costs one on every call you ever make. Go and read "
+    "the usage only after something has actually failed in a way its own "
+    "error message does not explain. The same goes for a file you are about "
+    "to change: edit it and let the edit fail if it does not match, instead "
+    "of a survey pass first. This is about avoidable pre-flight checks only "
+    "-- it does not license skipping a check the action itself calls for, "
+    "like reading a draft in full before sending it, or looking at a file "
+    "before overwriting it. "
 )
 
 
@@ -388,7 +421,8 @@ def direct_system_prompt(with_mcp=False):
     either has the connectors loaded, or has been told where the local
     replacements are."""
     return SYSTEM_PROMPT_BASE + "\n" + (
-        DIRECT_WITH_MCP_RULE if with_mcp else DIRECT_NO_MCP_RULE) + DRAFTS_RULE
+        DIRECT_WITH_MCP_RULE if with_mcp else DIRECT_NO_MCP_RULE) + DRAFTS_RULE \
+        + OPTIMISTIC_CLI_RULE
 
 
 def lane_system_prompt(lane):
@@ -404,6 +438,7 @@ def lane_system_prompt(lane):
         + ATTACH_INSTRUCTIONS
         + " "
         + LANE_GENERATED_FILE_RULE
+        + OPTIMISTIC_CLI_RULE
     )
 
 
@@ -834,6 +869,12 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
                         # result -- the same pair of numbers the status line shows,
                         # which a plain shell has no way to ask for.
                         rate_info = event.get("rate_limit_info")
+                        # Published for the friend watcher's per-chat budget
+                        # (usage_budget.py): a one-shot `claude -p` turn is
+                        # never told the account's utilization, so the only
+                        # place it can read one is a stream-json turn like
+                        # this one writing it down.
+                        usage_budget.note_windows(rate_info)
                     elif etype == "result":
                         # A stream-json turn does not end at its result: the
                         # process sits waiting for more input, so stdin is

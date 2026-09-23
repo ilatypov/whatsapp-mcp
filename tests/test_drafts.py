@@ -119,16 +119,18 @@ class WatcherDecisionTests(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("WHATSAPP_DRAFTS_FILE", None)
 
-    def answer(self, text):
+    def answer(self, text, session=None):
+        # classify_and_answer hands back the session its turn ran in as well
+        # as the reply, so the next message in the chat can resume it.
         return unittest.mock.patch.object(
-            self.w, "classify_and_answer", lambda *a, **k: text)
+            self.w, "classify_and_answer", lambda *a, **k: (text, session))
 
     ROW = ("MSGID", "привет, ты дома?", "2026-09-21 10:00:00+00:00", 0, None, None, None)
 
     def test_a_draft_chat_queues_instead_of_sending(self):
         chat = friends.FriendChat("a@lid", label="Anna", kind="dm", mode="draft")
         with self.answer("да, дома"):
-            self.w.handle_message(self.roster, chat, self.ROW)
+            self.w.handle_message(self.roster, chat, self.ROW, {})
         self.assertEqual(self.sent, [])
         queued = drafts.pending()
         self.assertEqual([d["text"] for d in queued], ["да, дома"])
@@ -138,7 +140,7 @@ class WatcherDecisionTests(unittest.TestCase):
     def test_a_1to1_on_autopilot_sends_with_the_language_tag(self):
         chat = friends.FriendChat("a@lid", label="Anna", kind="dm", mode="auto")
         with self.answer("так, вдома, дякую"):
-            self.w.handle_message(self.roster, chat, self.ROW)
+            self.w.handle_message(self.roster, chat, self.ROW, {})
         self.assertEqual(len(self.sent), 1)
         args, kwargs = self.sent[0]
         self.assertEqual(args[0], "a@lid")
@@ -149,7 +151,7 @@ class WatcherDecisionTests(unittest.TestCase):
     def test_a_group_on_autopilot_still_only_drafts(self):
         chat = friends.FriendChat("g@g.us", label="Crew", kind="group", mode="auto")
         with self.answer("yes, tomorrow works"):
-            self.w.handle_message(self.roster, chat, self.ROW)
+            self.w.handle_message(self.roster, chat, self.ROW, {})
         self.assertEqual(self.sent, [])
         self.assertEqual(len(drafts.pending()), 1)
 
@@ -158,27 +160,27 @@ class WatcherDecisionTests(unittest.TestCase):
         def boom(*a, **k):
             raise OSError("bridge is down")
         with unittest.mock.patch.object(self.w, "_send_reply", boom), self.answer("ок"):
-            self.w.handle_message(self.roster, chat, self.ROW)
+            self.w.handle_message(self.roster, chat, self.ROW, {})
         self.assertEqual([d["text"] for d in drafts.pending()], ["ок"])
 
     def test_skip_queues_nothing(self):
         chat = friends.FriendChat("a@lid", label="Anna", kind="dm", mode="draft")
         with self.answer(None):
-            self.w.handle_message(self.roster, chat, self.ROW)
+            self.w.handle_message(self.roster, chat, self.ROW, {})
         self.assertEqual(drafts.load(), [])
         self.assertEqual(self.sent, [])
 
     def test_a_failed_classify_call_queues_nothing(self):
         chat = friends.FriendChat("a@lid", label="Anna", kind="dm", mode="draft")
         with self.answer(self.w.CLASSIFY_FAILED):
-            self.w.handle_message(self.roster, chat, self.ROW)
+            self.w.handle_message(self.roster, chat, self.ROW, {})
         self.assertEqual(drafts.load(), [])
 
     def test_a_pinned_language_wins_over_the_text_when_sending(self):
         chat = friends.FriendChat("a@lid", label="Anna", kind="dm",
                                   mode="auto", lang="en")
         with self.answer("привет"):
-            self.w.handle_message(self.roster, chat, self.ROW)
+            self.w.handle_message(self.roster, chat, self.ROW, {})
         self.assertEqual(self.sent[0][0][1], "[ai] ")
 
     def test_the_drafting_turn_names_the_model_it_runs_on(self):

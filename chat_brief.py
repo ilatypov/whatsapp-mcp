@@ -41,14 +41,15 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 
 from wa_watcher_common import (
+    PROJECT_DIR,
     DB_PATH,
     describe_media,
     download_media,
     log as _log,
 )
 
-BRIEFS_PATH = os.environ.get("WHATSAPP_FRIENDS_BRIEFS") or os.path.expanduser(
-    "~/whatsapp-mcp/friend_chat_briefs.json")
+BRIEFS_PATH = os.environ.get("WHATSAPP_FRIENDS_BRIEFS") or os.path.join(
+    PROJECT_DIR, "friend_chat_briefs.json")
 
 
 def _env_int(name, default):
@@ -324,8 +325,11 @@ def format_transcript(rows, speaker_for, chat_jid=None, describe=True,
                 dl = download_media(_id, chat_jid)
                 if not dl.get("success"):
                     continue
+                # Billed to the chat being briefed. A briefing opens a
+                # backlog at once, which is exactly the burst worth holding
+                # to that chat's share of the windows (usage_budget.py).
                 desc = describe_media(_id, dl["path"], media_type, log_path,
-                                      model=CLAUDE_MODEL)
+                                      model=CLAUDE_MODEL, budget_key=chat_jid)
                 if desc:
                     described[_id] = desc
             except Exception as e:  # a missing file must not sink the brief

@@ -33,7 +33,16 @@ class FormatHistoryTest(unittest.TestCase):
             row("1", "999", "when is dinner", "2026-01-01 10:00:00+00:00"),
             row("2", "me", watcher.REPLY_PREFIX + "at seven", "2026-01-01 10:01:00+00:00", 1),
         ])
-        self.assertIn("AI (you): " + watcher.REPLY_PREFIX + "at seven", out)
+        self.assertIn("AI (you): at seven", out)
+
+    def test_stored_reply_is_shown_without_its_tag(self):
+        """The speaker label already says whose line it is. Leaving the tag on
+        it as well taught the model that a reply opens with "[ai] ", and the
+        sender then signed the tagged answer a second time."""
+        out = watcher.format_history([
+            row("2", "me", watcher.REPLY_PREFIX + "at seven", "2026-01-01 10:01:00+00:00", 1),
+        ])
+        self.assertNotIn(watcher.REPLY_PREFIX, out)
 
     def test_reply_present_in_both_sources_is_shown_once(self):
         out = watcher.format_history(

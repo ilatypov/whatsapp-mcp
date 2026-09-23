@@ -15,17 +15,76 @@ import tempfile
 import threading
 import time
 import urllib.request
+import zoneinfo
+
+import usage_budget
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-DB_PATH = os.path.expanduser("~/whatsapp-mcp/whatsapp-bridge/store/messages.db")
+# Where this checkout actually lives, resolved from this file rather than
+# written down. Every path below hangs off it, so the repo can sit under any
+# user's home -- and no tracked line has to name whose.
+PROJECT_DIR = os.path.dirname(os.path.realpath(__file__))
+
+
+def tool_dir(var_name, default):
+    """A directory of helper scripts that lives outside this repo.
+
+    Two of them do -- the mail store and the plotting/PDF virtualenv -- and
+    where they sit is a fact about one machine, so it comes from the
+    environment with a conventional default rather than from the source.
+    """
+    return os.path.expanduser(os.environ.get(var_name, "").strip() or default)
+
+
+DB_PATH = os.path.join(PROJECT_DIR, "whatsapp-bridge", "store", "messages.db")
 API_URL = "http://localhost:8080/api/send"
 EDIT_API_URL = "http://localhost:8080/api/edit"
 REVOKE_API_URL = "http://localhost:8080/api/revoke"
 DOWNLOAD_API_URL = "http://localhost:8080/api/download"
 WEBHOOK_API_URL = "http://localhost:8080/api/webhooks"
-MEDIA_CACHE_PATH = os.path.expanduser("~/whatsapp-mcp/media_descriptions.json")
-WHISPER_VENV_PYTHON = os.path.expanduser("~/whatsapp-mcp/.whisper-venv/bin/python3")
-WHISPER_SCRIPT = os.path.expanduser("~/whatsapp-mcp/whisper_transcribe.py")
+MEDIA_CACHE_PATH = os.path.join(PROJECT_DIR, "media_descriptions.json")
+WHISPER_VENV_PYTHON = os.path.join(PROJECT_DIR, ".whisper-venv", "bin", "python3")
+WHISPER_SCRIPT = os.path.join(PROJECT_DIR, "whisper_transcribe.py")
+
+# This host keeps its clock on UTC; the people reading these replies do not.
+# Every clock time a watcher puts in front of somebody -- a rate window's
+# reset, an expiry stamp -- is rendered in this zone instead, so "resets 4:50
+# PM" means 4:50 PM where the owner actually is rather than four hours later.
+# WHATSAPP_TZ names it; unset, or a name the system has no zone for, falls
+# back to the host's own clock rather than taking a reply down over a typo.
+LOCAL_TZ_NAME = os.environ.get("WHATSAPP_TZ", "").strip()
+
+
+def local_tz():
+    """The owner's zone, or None (meaning the host's clock) if it is unknown.
+
+    None is deliberately the fallback rather than UTC: every datetime call
+    below reads None as "local", so an unreadable zone name degrades to
+    exactly the behaviour this module had before the zone existed.
+    """
+    try:
+        return zoneinfo.ZoneInfo(LOCAL_TZ_NAME)
+    except Exception:
+        return None
+
+
+def local_now():
+    return datetime.datetime.now(local_tz())
+
+
+def local_time(epoch):
+    """An epoch second as a wall clock in the owner's zone."""
+    return datetime.datetime.fromtimestamp(int(epoch), local_tz())
+
+
+def local_stamp(epoch=None, fmt="%Y-%m-%d %H:%M %Z"):
+    """An epoch second as a printable local stamp, zone abbreviation and all.
+
+    The abbreviation is not decoration: a bare "14:50" from a machine that
+    might be on either clock is exactly the ambiguity this replaced.
+    """
+    when = local_time(time.time() if epoch is None else epoch)
+    return when.strftime(fmt).strip()
 
 class PipeReader:
     """One pipe of a `claude` process, reassembled into lines as bytes arrive.
@@ -140,11 +199,17 @@ ATTACH_INSTRUCTIONS = (
 # that matters, and so the directory can be handed to a bot as its entire
 # write scope.
 #
-# Kept unexpanded as well: a file permission rule has to be written with a
-# leading ~ to match (an expanded /home/... path is read as relative to the
-# working directory and silently matches nothing).
-ATTACH_DIR_RULE = "~/whatsapp-mcp/attachments"
-ATTACH_DIR = os.path.expanduser(ATTACH_DIR_RULE)
+# The rule form is kept tilde-relative: a file permission rule has to be
+# written with a leading ~ to match (an expanded /home/... path is read as
+# relative to the working directory and silently matches nothing). A
+# checkout outside the home directory has no such form, so the rule is then
+# simply the absolute path.
+ATTACH_DIR = os.path.join(PROJECT_DIR, "attachments")
+_home = os.path.expanduser("~")
+ATTACH_DIR_RULE = (
+    "~/" + os.path.relpath(ATTACH_DIR, _home)
+    if ATTACH_DIR.startswith(_home + os.sep) else ATTACH_DIR
+)
 
 # Making an attachment (plotting a chart, rendering a PDF, drawing a diagram,
 # morphing one face into another) needs more than reading: the bot has to
@@ -165,7 +230,7 @@ ATTACH_DIR = os.path.expanduser(ATTACH_DIR_RULE)
 # direct_session_watcher runs under bypassPermissions and can call the same
 # scripts with a real shell. It is here rather than in one watcher because it
 # describes the scripts in attachment_tools/, which any watcher may use.
-ATTACH_BIN = "/home/user/.venvs/pdf/bin"
+ATTACH_BIN = tool_dir("WHATSAPP_ATTACH_BIN", "~/.venvs/pdf/bin")
 ATTACH_MAKERS = ("make-chart", "make-diagram", "make-pdf", "make-morph", "make-drawing")
 # find-eyes makes nothing -- it reads a picture already inside those same two
 # directories and prints where the faces are and what shape they are, which
@@ -270,7 +335,7 @@ AUTHORING_INSTRUCTIONS = (
 # Kept out of AUTHORING_TOOLS for the same reason: drawing a picture and
 # reading a private archive are different grants, and a watcher that wants
 # the second should have to say so.
-MAIL_BIN = "/home/user/mail/bin"
+MAIL_BIN = tool_dir("WHATSAPP_MAIL_BIN", "~/mail/bin")
 MAIL_TOOLS = [
     f"Bash({MAIL_BIN}/mail-search *)",
     f"Bash({MAIL_BIN}/mail-show *)",
@@ -316,7 +381,7 @@ MAIL_INSTRUCTIONS = (
 # an account with only one of them is stuck if their chat was given the other.
 # Which one a chat reaches for first is still a fact about its people, and
 # that belongs in the prompt rather than in the grant.
-RIDE_BIN = "/home/user/whatsapp-mcp/ride_tools"
+RIDE_BIN = os.path.join(PROJECT_DIR, "ride_tools")
 RIDE_TOOLS = [f"Bash({RIDE_BIN}/ride uber *)", f"Bash({RIDE_BIN}/ride lyft *)",
               f"Bash({RIDE_BIN}/ride where *)"]
 
@@ -390,7 +455,7 @@ def ride_instructions(services):
 # What is private is *where* somebody is asking from. The script knows
 # nothing about that, and neither does this file: home comes from the
 # environment, below.
-TRANSIT_BIN = "/home/user/whatsapp-mcp/transit_tools"
+TRANSIT_BIN = os.path.join(PROJECT_DIR, "transit_tools")
 TRANSIT_TOOLS = [f"Bash({TRANSIT_BIN}/transit *)"]
 
 # The mechanics of that one script, for a prompt to drop in. The absolute
@@ -424,7 +489,7 @@ TRANSIT_INSTRUCTIONS = (
 # what that train did rather than a booked schedule. Same shape of grant as
 # transit: one fixed script, no free-form argument reaching a shell, nothing
 # written outside its own cache, and everything it can print is public.
-RAIL_BIN = "/home/user/whatsapp-mcp/rail_tools"
+RAIL_BIN = os.path.join(PROJECT_DIR, "rail_tools")
 RAIL_TOOLS = [f"Bash({RAIL_BIN}/via *)"]
 
 RAIL_INSTRUCTIONS = (
@@ -525,12 +590,17 @@ RATE_SEVEN_DAY_FLOOR = 0.80
 
 
 def _rate_reset_clock(epoch, now=None):
-    """"7:10 AM" for a reset later today, "Tue 5:00 PM" for a later one."""
+    """"7:10 AM" for a reset later today, "Tue 5:00 PM" for a later one.
+
+    In the owner's zone (local_tz), not the host's -- the window resets at one
+    instant, but a reply that names it in UTC on a UTC box is telling a reader
+    several zones away to wait hours longer than they have to.
+    """
     try:
-        when = datetime.datetime.fromtimestamp(int(epoch))
+        when = local_time(epoch)
     except (TypeError, ValueError, OSError, OverflowError):
         return None
-    now = now or datetime.datetime.now()
+    now = now or local_now()
     clock = when.strftime("%-I:%M %p")
     return clock if when.date() == now.date() else f"{when:%a} {clock}"
 
@@ -725,7 +795,7 @@ def transcribe_audio(path, log_path, timeout=120):
 
 
 def describe_media(message_id, path, media_type, log_path, timeout=120,
-                   model=None):
+                   model=None, budget_key=None, essential=False):
     """Turn a downloaded media file into a text description -- audio is
     transcribed locally (see transcribe_audio); everything else goes
     through a throwaway (one-shot, non-persistent) `claude -p` call with
@@ -740,7 +810,21 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
     `model` names the model to describe with; unset, the CLI's default. A
     caller opening a backlog of files at once (chat_brief) passes a cheap
     one -- the result is a sentence about a photo, and it lands in the
-    shared cache either way."""
+    shared cache either way.
+
+    `budget_key` names the chat this file belongs to, which puts the
+    description under that chat's share of the account's rate windows
+    (usage_budget.py). Over its share, an optional description is skipped
+    and the caller gets None -- the same answer a failed one gives, so no
+    call site needs a second branch. `essential=True` marks the attachment
+    on the message actually being answered, which is allowed further past
+    the cap than a file merely being referred to. Unset, nothing is gated:
+    the cache-hit and audio paths below are free anyway, and a caller that
+    has not opted in keeps its old behaviour.
+
+    Audio is never gated whatever the budget says. Whisper runs locally and
+    spends no account tokens, so a transcript costs nothing this module
+    counts."""
     cache = _load_media_cache()
     if message_id in cache:
         return cache[message_id]
@@ -749,10 +833,17 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
         transcript = transcribe_audio(path, log_path, timeout=timeout)
         desc = f'transcript: "{transcript}"' if transcript else None
     else:
+        allowed, why = usage_budget.may_spend(budget_key, essential=essential)
+        if not allowed:
+            log(log_path,
+                f"Not describing [{message_id}] ({media_type}) -- {why}; "
+                f"the prompt gets the file's path instead")
+            return None
         prompt = DESCRIBE_MEDIA_PROMPT.format(media_type=media_type, path=path)
         try:
             result = subprocess.run(
-                ["claude", "-p", "--allowedTools", "Read"]
+                ["claude", "-p", "--allowedTools", "Read",
+                 "--output-format", "json"]
                 + (["--model", model] if model else []),
                 # On stdin, not in argv: a prompt naming a chat's files has
                 # no business sitting in `ps` output.
@@ -761,7 +852,23 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
             if result.returncode != 0:
                 log(log_path, f"Media description failed for [{message_id}]: {result.stderr.strip()[:300]}")
                 return None
-            desc = result.stdout.strip() or None
+            # --output-format json so the call can be billed to the chat.
+            # A payload we cannot parse still has its text used, because a
+            # description in hand is worth more than the accounting on it.
+            try:
+                payload = json.loads(result.stdout)
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                if payload.get("is_error"):
+                    log(log_path, f"Media description failed for [{message_id}]: "
+                                  f"{str(payload.get('result'))[:300]}")
+                    return None
+                desc = (payload.get("result") or "").strip() or None
+                usage_budget.record(budget_key, payload.get("total_cost_usd"),
+                                    kind="media")
+            else:
+                desc = result.stdout.strip() or None
         except Exception as e:
             log(log_path, f"Media description error for [{message_id}]: {e}")
             return None

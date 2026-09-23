@@ -133,8 +133,9 @@ class TranscriptTest(unittest.TestCase):
         """Backlog reading picks the model rather than taking the CLI default."""
         seen = {}
 
-        def fake_describe(_id, path, media_type, log_path, model=None):
+        def fake_describe(_id, path, media_type, log_path, model=None, **kw):
             seen["model"] = model
+            seen["budget_key"] = kw.get("budget_key")
             return "a dog"
 
         rows = [as_row(msg(1, 1, "look", media_type="image", filename="dog.jpg"))]
@@ -143,6 +144,8 @@ class TranscriptTest(unittest.TestCase):
              mock.patch.object(chat_brief, "describe_media", fake_describe):
             out = chat_brief.format_transcript(rows, speaker, chat_jid="c@s")
         self.assertEqual(seen["model"], chat_brief.CLAUDE_MODEL)
+        # and billed to the chat it is reading, not to nobody
+        self.assertEqual(seen["budget_key"], "c@s")
         self.assertIn("a dog", out)
 
     def test_the_character_cap_keeps_the_recent_end(self):

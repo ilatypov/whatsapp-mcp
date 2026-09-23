@@ -30,6 +30,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import sqlite3
 from datetime import datetime, timezone
 
@@ -37,8 +38,10 @@ import auth_alert
 import chat_brief
 import drafts
 import friends
+import usage_budget
 from friends import is_ai_message, load_roster
 from wa_watcher_common import (
+    PROJECT_DIR,
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
     AUTHORING_INSTRUCTIONS,
@@ -70,16 +73,42 @@ from wa_watcher_common import (
 # watch what the watcher does without moving the installed one's place in
 # the chat or scribbling in its log. Unset -- the service case -- these are
 # the real files.
-STATE_PATH = os.environ.get("WHATSAPP_FRIENDS_STATE") or os.path.expanduser(
-    "~/whatsapp-mcp/friend_ai_watcher_state.json")
-LOG_PATH = os.environ.get("WHATSAPP_FRIENDS_LOG") or os.path.expanduser(
-    "~/whatsapp-mcp/friend_ai_watcher.log")
+STATE_PATH = os.environ.get("WHATSAPP_FRIENDS_STATE") or os.path.join(
+    PROJECT_DIR, "friend_ai_watcher_state.json")
+LOG_PATH = os.environ.get("WHATSAPP_FRIENDS_LOG") or os.path.join(
+    PROJECT_DIR, "friend_ai_watcher.log")
 POLL_SECONDS = 25
 WAKE_PORT = 8093
 HISTORY_LIMIT = 30
 LANG_SAMPLE_LIMIT = 40  # messages read back to decide what language a chat is in
 MAX_TURN_ATTEMPTS = 3
 CLAUDE_TIMEOUT = 600
+
+# Resuming a chat's own session instead of rebuilding its prompt.
+#
+# Every turn here is a one-shot `claude -p`, so the whole standing context --
+# the briefing, the chat's notes, the tool instructions, thirty lines of
+# history -- is retyped from scratch and paid for in full on every message.
+# The session that wrote the last reply still has all of it, so `--resume`
+# lets the follow-up prompt be the new message and nothing else.
+#
+# It is only a saving inside the prompt cache's life. A resumed turn replays
+# the whole transcript as input; within the cache TTL that replay is read at
+# a tenth of the price and the saving is real, but a session resumed the next
+# morning replays it at full price -- more expensive than the thirty-line
+# prompt it was meant to replace. So a session is resumed only while it is
+# still warm, and a cold one is dropped and rebuilt rather than resumed.
+RESUME = os.environ.get("WHATSAPP_FRIENDS_RESUME", "1").strip() not in ("0", "no", "off")
+
+# How long a session may sit idle and still be resumed. Just under the hour
+# the CLI's cache entries are created with (ephemeral_1h_input_tokens), which
+# is what makes the replay cheap.
+RESUME_MAX_IDLE = int(os.environ.get("WHATSAPP_FRIENDS_RESUME_IDLE", "3300"))
+
+# How many turns one session may carry before it is retired. A transcript
+# that grows without bound is replayed in full on every turn, cheaply or not;
+# starting over costs one full prompt and resets that.
+RESUME_MAX_TURNS = int(os.environ.get("WHATSAPP_FRIENDS_RESUME_TURNS", "40"))
 
 # Which model drafts. A friend reply is a short, well-scoped piece of writing
 # against a prompt that already carries the history and the briefing, and
@@ -155,6 +184,13 @@ If no reply is worth writing, output exactly: SKIP
 Commit to one or the other. If your draft would need to explain why it isn't really necessary, that hedge IS the answer -- output SKIP instead of the hedge.
 
 Output nothing else."""
+
+FOLLOWUP_PROMPT = """Another message has arrived in the same conversation. Everything you were told at the start of this session still holds -- the same person, the same language, the same judgment about whether a reply is worth writing at all, the same output contract.
+
+New message from {who}: "{content}"
+{media_note}{past_media_note}{quoted_note}
+Answer it the same way: output ONLY the reply that should be sent, or exactly SKIP if none is worth writing. Nothing else."""
+
 
 AUTOPILOT_NOTE = (
     "This chat is on autopilot: what you write is sent to {audience} "
@@ -276,7 +312,7 @@ def format_history(roster, chat, pairs):
         text = (content or "").strip()
         if is_ai_message(text):
             speaker = "AI (you, already sent)"
-            text = text.split("] ", 1)[-1]
+            text = friends.strip_ai_tag(text)
         else:
             speaker = speaker_name(roster, origin, sender, is_from_me)
         if media_type:
@@ -316,7 +352,10 @@ def build_media_note(chat_jid, msg_id, media_type):
     try:
         dl = download_media(msg_id, chat_jid)
         if dl.get("success"):
-            desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH)
+            # Essential: this is the file the message being answered is
+            # about, so it is read even when the chat is over its share.
+            desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
+                                  budget_key=chat_jid, essential=True)
             if desc:
                 return f"(This message has an attached {media_type} file -- {desc})\n"
             return (f"(This message has an attached {media_type} file, "
@@ -341,7 +380,8 @@ def resolve_quoted_message(roster, chat, quoted_message_id):
         try:
             dl = download_media(_id, chat.jid)
             if dl.get("success"):
-                desc = describe_media(_id, dl["path"], media_type, LOG_PATH)
+                desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
+                                      budget_key=chat.jid)
                 note += (f" [attached {media_type}: {desc}]" if desc
                          else f" [attached {media_type}, saved at: {dl['path']}]")
         except Exception as e:
@@ -361,7 +401,11 @@ def maybe_fetch_referenced_media(chat, content, history_pairs, limit=2):
             # identity is not always the chat being answered.
             dl = download_media(_id, origin.jid)
             if dl.get("success"):
-                desc = describe_media(_id, dl["path"], media_type, LOG_PATH)
+                # Optional: a keyword heuristic guessed these are what the
+                # message refers to, and it is often wrong -- first work to
+                # drop when the chat is over its share of the windows.
+                desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
+                                      budget_key=chat.jid)
                 notes.append(f"({ts}, {media_type} '{filename or 'unnamed'}': "
                              f"{desc or dl['path']})")
         except Exception as e:
@@ -402,8 +446,65 @@ def ensure_brief(roster, chat, audience):
         log(f"No briefing for {chat.label}: {built.get('reason', 'unknown')}")
 
 
+def session_key(roster, chat):
+    """Which stored session a chat's turn belongs to.
+
+    Keyed by the identity rather than the JID: a friend with two WhatsApp
+    identities holds one conversation across two chats (Roster.
+    identity_chats), and giving each JID its own session would hand the model
+    half a thread -- the same half-thread fetch_linked_history exists to
+    avoid. The oldest label wins so both chats agree on the name.
+    """
+    return "|".join(sorted(c.jid for c in roster.identity_chats(chat)))
+
+
+def resumable(cursor, key, chat, now=None):
+    """The session id this turn may resume, or None to build a full prompt.
+
+    A session is dropped rather than resumed when it has gone cold (its
+    cached transcript would be replayed at full price), when it has carried
+    enough turns to be worth restarting, or when something it was told at the
+    start has since changed -- the chat flipping to autopilot rewrites the
+    standing instructions, and a session carrying the old ones would write a
+    draft under rules that no longer apply.
+    """
+    if not RESUME:
+        return None
+    session = cursor.get("session") or {}
+    if session.get("key") != key or not session.get("id"):
+        return None
+    if session.get("mode") != chat.mode:
+        return None
+    if session.get("turns", 0) >= RESUME_MAX_TURNS:
+        return None
+    age = (now or time.time()) - (session.get("at") or 0)
+    if age > RESUME_MAX_IDLE:
+        return None
+    return session["id"]
+
+
+def remember_session(cursor, key, chat, session_id, resumed):
+    """Record the session a turn ran in, so the next one can pick it up."""
+    if not (RESUME and session_id):
+        cursor.pop("session", None)
+        return
+    session = cursor.get("session") or {}
+    carried = session.get("turns", 0) if resumed and session.get("key") == key else 0
+    cursor["session"] = {
+        "key": key,
+        "id": session_id,
+        "mode": chat.mode,
+        "turns": carried + 1,
+        "at": time.time(),
+    }
+
+
+def drop_session(cursor):
+    cursor.pop("session", None)
+
+
 def classify_and_answer(chat, who, audience, content, history, media_note,
-                        past_media_note, quoted_note):
+                        past_media_note, quoted_note, resume_id=None):
     autopilot = chat.may_autopilot
     audience_note = (AUTOPILOT_NOTE if autopilot else DRAFT_NOTE).format(
         audience=audience, owner=OWNER)
@@ -425,29 +526,59 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         f"say what you'd need rather than guessing, or output SKIP and let "
         f"{OWNER} answer it themselves."
     )
-    prompt = CLASSIFY_PROMPT.format(
+    full_prompt = CLASSIFY_PROMPT.format(
         owner=OWNER, audience=audience, who=who,
         content=content.replace('"', "'"),
         history=history, media_note=media_note, past_media_note=past_media_note,
         quoted_note=quoted_note, chat_note=chat_note, brief_note=brief,
         audience_note=audience_note, tools_note=tools_note,
     )
-    try:
-        result = subprocess.run(
-            ["claude", "-p", "--model", CLAUDE_MODEL,
-             "--allowedTools", ALLOWED_TOOLS,
-             "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"],
-            # The prompt carries the chat's own words and its briefing, so
-            # it goes in on stdin rather than into `ps`.
-            input=prompt, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        log(f"claude -p timed out after {CLAUDE_TIMEOUT}s for {chat.label}")
-        return CLASSIFY_FAILED
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        payload = None
+    # A resumed session already holds the briefing, the notes, the tool
+    # instructions and the history, so the follow-up says only what is new.
+    followup_prompt = FOLLOWUP_PROMPT.format(
+        who=who, content=content.replace('"', "'"),
+        media_note=media_note, past_media_note=past_media_note,
+        quoted_note=quoted_note,
+    )
+
+    def run(resume):
+        cmd = ["claude", "-p", "--model", CLAUDE_MODEL,
+               "--allowedTools", ALLOWED_TOOLS,
+               "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"]
+        if resume:
+            cmd += ["--resume", resume]
+        try:
+            result = subprocess.run(
+                cmd,
+                # The prompt carries the chat's own words and its briefing, so
+                # it goes in on stdin rather than into `ps`.
+                input=followup_prompt if resume else full_prompt,
+                capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            log(f"claude -p timed out after {CLAUDE_TIMEOUT}s for {chat.label}")
+            return None, None
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            payload = None
+        return result, payload
+
+    resumed = bool(resume_id)
+    result, payload = run(resume_id)
+    if resumed and (result is None or result.returncode != 0
+                    or (payload and payload.get("is_error"))):
+        # A session id the CLI will not open -- pruned transcript, a version
+        # that moved it, a fork taken in a terminal. It costs one full prompt
+        # to recover and losing the reply costs the conversation, so the turn
+        # is rebuilt from scratch rather than reported as a failure.
+        log(f"Could not resume session {resume_id} for {chat.label} -- "
+            f"rebuilding the prompt from history")
+        resumed = False
+        result, payload = run(None)
+
+    if result is None:
+        return CLASSIFY_FAILED, None
     if result.returncode != 0 or (payload and payload.get("is_error")):
         if payload:
             reason = payload.get("result") or payload.get("subtype") or "unknown API error"
@@ -456,20 +587,28 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
             log(f"claude -p failed: {result.stderr.strip()[:300] or '(no output)'}")
         auth_alert.report_failure_from_watcher(
             f"{(payload or {}).get('result', '')}\n{result.stdout}\n{result.stderr}")
-        return CLASSIFY_FAILED
+        return CLASSIFY_FAILED, None
     if payload is None:
         log(f"claude -p returned non-JSON output: {result.stdout.strip()[:500]}")
-        return CLASSIFY_FAILED
+        return CLASSIFY_FAILED, None
     cost = payload.get("total_cost_usd")
     if cost is not None:
-        log(f"turn cost ({chat.label}): ${cost:.4f}")
+        log(f"turn cost ({chat.label}, "
+            f"{'resumed' if resumed else 'fresh'}): ${cost:.4f}")
+    # Billed to the chat: the reply turn is most of what a chat spends, so a
+    # share computed without it would say the windows are all photographs.
+    usage_budget.record(chat.jid, cost, kind="reply")
+    standing = usage_budget.summary(chat.jid)
+    if standing:
+        log(f"budget ({chat.label}): {standing}")
+    session_id = payload.get("session_id") if resumed or RESUME else None
     out = (payload.get("result") or "").strip()
     if not out or out.upper().startswith("SKIP"):
-        return None
+        return None, (session_id, resumed)
     if HEDGE_RE.search(out):
         log(f"Treating as SKIP -- reply hedged about its own necessity: {out[:150]}")
-        return None
-    return out
+        return None, (session_id, resumed)
+    return out, (session_id, resumed)
 
 
 def should_quote(chat, trigger_ts):
@@ -515,7 +654,7 @@ def notify_owner(record, reason=""):
         log(f"Could not notify the self-chat about {record['id']}: {e}")
 
 
-def handle_message(roster, chat, row):
+def handle_message(roster, chat, row, cursor):
     msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
     has_text = bool(content and content.strip())
     display = content if has_text else "(no caption -- just an attached file)"
@@ -530,15 +669,34 @@ def handle_message(roster, chat, row):
     else:
         who = chat.label
 
+    brief_before = (chat_brief.get_brief(chat.jid) or {}).get("built_at")
     ensure_brief(roster, chat, audience)
+    if (chat_brief.get_brief(chat.jid) or {}).get("built_at") != brief_before:
+        # The briefing this chat's session was opened with is gone. Resuming
+        # into the old one would answer from a summary the owner has already
+        # replaced, so the next turn rebuilds instead.
+        drop_session(cursor)
+
+    key = session_key(roster, chat)
+    resume_id = resumable(cursor, key, chat)
+
     quoted_note = resolve_quoted_message(roster, chat, quoted_message_id)
     media_note = build_media_note(chat.jid, msg_id, media_type)
     history_pairs = fetch_linked_history(roster, chat, ts, HISTORY_LIMIT)
-    history = format_history(roster, chat, history_pairs)
+    # The history is what a resumed session already has, so it is only
+    # formatted into a prompt when there is no session to resume. The rows
+    # are still read either way: maybe_fetch_referenced_media looks through
+    # them for the attachment a message is talking about.
+    history = "" if resume_id else format_history(roster, chat, history_pairs)
     past_media_note = maybe_fetch_referenced_media(chat, content, history_pairs)
 
-    answer = classify_and_answer(chat, who, audience, display, history,
-                                 media_note, past_media_note, quoted_note)
+    answer, session = classify_and_answer(chat, who, audience, display, history,
+                                          media_note, past_media_note, quoted_note,
+                                          resume_id=resume_id)
+    if session:
+        remember_session(cursor, key, chat, session[0], session[1])
+    elif answer is CLASSIFY_FAILED:
+        drop_session(cursor)
     if answer is CLASSIFY_FAILED:
         log(f"Classify call failed for {chat.label} -- no reply this turn")
         return
@@ -547,6 +705,13 @@ def handle_message(roster, chat, row):
         return
 
     attach_path, attach_gif, answer = extract_attachment(answer, log)
+    # The sender signs the reply; an answer that signs itself as well -- a
+    # resumed session carrying its own tagged output, a model copying a line
+    # out of the history -- would go out with two tags on it.
+    tagged = answer
+    answer = friends.strip_ai_tag(answer)
+    if answer != tagged:
+        log(f"Dropped a tag {chat.label}'s reply signed itself with -- the sender adds it")
     lang = chat.language(language_samples(chat, extra=[answer, content or ""]))
     prefix = friends.prefix_for(lang)
     quote = should_quote(chat, ts)
@@ -601,9 +766,14 @@ def poll_chat(state, roster, chat):
                 save_state(state)
                 continue
             try:
-                handle_message(roster, chat, row)
+                handle_message(roster, chat, row, cursor)
             finally:
                 cursor.setdefault("attempts", {}).pop(msg_id, None)
+                # handle_message may have opened or retired this chat's
+                # session; that belongs on disk even if the turn then blew up
+                # on the way out, so it is written here rather than only on
+                # the clean path below.
+                save_state(state)
         cursor["last_timestamp"] = ts
         save_state(state)
 

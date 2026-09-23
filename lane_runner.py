@@ -42,6 +42,7 @@ import subprocess
 import time
 
 import lanes
+import usage_budget
 from wa_watcher_common import (PipeReader, rate_limit_note,
                                rate_limit_summary, strip_rate_footer,
                                user_message_json, write_prompt_file)
@@ -427,6 +428,9 @@ class Resident:
                 # Arrives just before the result: the account's usage, which
                 # finish() turns into a footer once it is worth reading.
                 rate["info"] = event.get("rate_limit_info")
+                # Shared with the per-chat media budget, same as the direct
+                # watcher does -- see usage_budget.note_windows.
+                usage_budget.note_windows(rate["info"])
                 summary = rate_limit_summary(rate["info"])
                 if summary:
                     self.log(f"[{self.lane.prefix}] rate limits: {summary}")

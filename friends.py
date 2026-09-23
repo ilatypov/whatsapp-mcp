@@ -99,6 +99,20 @@ def is_ai_message(content):
     return bool(content and AI_TAG_RE.match(content.strip()))
 
 
+def strip_ai_tag(text):
+    """Drop a leading bot tag from a reply, if it carries one.
+
+    Two places need this. A past reply read back out of the message store
+    still has the tag the bridge sent it with, and showing it to the model
+    that way teaches it that a reply is a thing that starts with "[ai] " --
+    it then writes its own, and the sender prepends a second one. And an
+    answer that arrives tagged anyway (a resumed session, a model copying a
+    quoted line) is stripped before sending rather than doubled.
+    """
+    t = (text or "").strip()
+    return AI_TAG_RE.sub("", t, count=1).strip() if AI_TAG_RE.match(t) else t
+
+
 def detect_language(texts):
     """Guess the language a chat is conducted in, from a few of its messages.
 
