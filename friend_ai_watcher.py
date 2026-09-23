@@ -279,6 +279,18 @@ def speaker_name(roster, chat, sender, is_from_me):
     return f"someone (…{str(sender)[-4:]})"
 
 
+def message_speaker(roster, chat, msg_id, is_from_me):
+    """Who sent one particular message, named the way a prompt wants it."""
+    if is_from_me:
+        return f"{OWNER} (the owner, writing in this chat)"
+    if chat.kind == "group":
+        # fetch_new_messages doesn't carry `sender`, and in a group that is
+        # the one thing worth knowing about a message -- look it up by id.
+        full = fetch_message_by_id(chat.jid, msg_id)
+        return speaker_name(roster, chat, full[1] if full else "", False)
+    return chat.label
+
+
 def fetch_linked_history(roster, chat, before_ts, limit):
     """Recent messages of this chat, merged with the same person's other ones.
 
@@ -659,15 +671,7 @@ def handle_message(roster, chat, row, cursor):
     has_text = bool(content and content.strip())
     display = content if has_text else "(no caption -- just an attached file)"
     audience = chat.label if chat.kind == "dm" else f"the group \"{chat.label}\""
-    if is_from_me:
-        who = f"{OWNER} (the owner, writing in this chat)"
-    elif chat.kind == "group":
-        # fetch_new_messages doesn't carry `sender`, and in a group that is
-        # the one thing worth knowing about a message -- look it up by id.
-        full = fetch_message_by_id(chat.jid, msg_id)
-        who = speaker_name(roster, chat, full[1] if full else "", False)
-    else:
-        who = chat.label
+    who = message_speaker(roster, chat, msg_id, is_from_me)
 
     brief_before = (chat_brief.get_brief(chat.jid) or {}).get("built_at")
     ensure_brief(roster, chat, audience)
@@ -746,8 +750,39 @@ def handle_message(roster, chat, row, cursor):
     notify_owner(record)
 
 
+def draft_in_the_way(roster, chat):
+    """The waiting draft that stops this chat drafting again, or None.
+
+    First draft wins. A second one written while the first is still unsent
+    would be a second message to the same conversation -- and worse, it is
+    written by a session that has the first one in its transcript as though
+    it had been sent, so it answers as a follow-up to something the other
+    person never received. The new messages are held (drafts.note_held)
+    until the owner sends, drops, or redrafts.
+
+    Keyed by identity, not JID: somebody with two WhatsApp identities holds
+    one conversation, so a draft waiting in either chat holds both.
+
+    Autopilot chats never hold: they send instead of queueing, so the only
+    pending draft they can have is one a failed send left behind, and
+    holding on that would freeze a chat nobody is watching.
+    """
+    if chat.may_autopilot:
+        return None
+    for other in roster.identity_chats(chat):
+        waiting = drafts.pending(other.jid)
+        if waiting:
+            return waiting[0]
+    return None
+
+
 def poll_chat(state, roster, chat):
     cursor = chat_state(state, chat)
+    rewind = drafts.take_redraft(chat.jid)
+    if rewind:
+        log(f"Redraft asked for {chat.label} -- re-reading from {rewind}")
+        cursor["last_timestamp"] = rewind
+        save_state(state)
     rows = fetch_new_messages(chat.jid, cursor["last_timestamp"])
     for row in rows:
         msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
@@ -755,6 +790,26 @@ def poll_chat(state, roster, chat):
         if (has_text or media_type) and not is_ai_message(content):
             log(f"New in {chat.label} [{msg_id}] (from_me={is_from_me}): "
                 f"{(content or '(media)')[:150]}")
+            waiting = draft_in_the_way(roster, chat)
+            if waiting:
+                drafts.note_held(chat.jid, {
+                    "id": msg_id,
+                    "ts": str(ts),
+                    "from": message_speaker(roster, chat, msg_id, is_from_me),
+                    "excerpt": (content or f"({media_type or 'no text'})")[:300],
+                    # The watermark a reply to this message must rewind to:
+                    # where the cursor stands right now, before it moves past.
+                    "from_ts": str(cursor["last_timestamp"]),
+                })
+                log(f"Holding [{msg_id}] in {chat.label} -- draft "
+                    f"{waiting['id']} is still waiting on the owner")
+                cursor["last_timestamp"] = ts
+                save_state(state)
+                continue
+            if drafts.held(chat.jid):
+                # This one is being answered, so it and everything before it
+                # are no longer waiting on a redraft.
+                drafts.clear_held(chat.jid, upto_ts=str(ts))
             attempts = cursor.setdefault("attempts", {})
             attempts[msg_id] = attempts.get(msg_id, 0) + 1
             save_state(state)

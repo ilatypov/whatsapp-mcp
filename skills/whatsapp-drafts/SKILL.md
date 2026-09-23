@@ -35,6 +35,8 @@ wadraft show <id>
 wadraft edit <id> "new text"
 wadraft send <id> [--reply|--no-reply] [--no-file]
 wadraft drop <id> [reason]
+wadraft held [<name>]
+wadraft redraft <name> [-m N]
 wadraft who <name>
 wadraft read <name> [-n 30] [--days N]
 wadraft find <text>
@@ -47,6 +49,35 @@ wadraft lang <name> auto|ru|uk|en
 wadraft person <name> [--phone N] [--alias A] [--dm <jid>] [--from-chat <name>]
 wadraft link <name> <chat> [<chat>...] [--unlink]
 ```
+
+## One draft at a time
+
+A chat gets one waiting draft, never two. While it waits, messages that
+arrive are *held*: not answered, not lost, listed by `wadraft held`. The rule
+is there because a second unsent reply is a second message to the same
+person, and because the session that would write it has the first one in its
+transcript as already sent -- so it answers as a follow-up to something the
+other side never received. Held messages are per human, not per chat: a draft
+waiting in either of somebody's two identities holds both.
+
+Sending or dropping the draft frees the chat for whatever comes next, and
+says so if anything is being held. It does not answer the held ones -- they
+are already behind the watcher's cursor. That is what `redraft` is for:
+
+```
+wadraft held Anna              # numbers what is waiting unanswered
+wadraft redraft Anna           # answer the newest held one instead
+wadraft redraft Anna -m 2      # or a particular one, by that number
+```
+
+`redraft` drops the waiting draft (keeping it would just hold the chat again)
+and rewinds the watcher to just before the chosen message, so the new draft
+is written against it and everything after it. It lands on the next poll, not
+immediately -- say so rather than reporting a draft that is not there yet.
+
+So when the user has read a draft and wants a different one, the question to
+settle first is which message the reply should answer: the same one (`edit`
+the draft), or a newer one (`redraft`).
 
 ## What a newly watched chat knows
 

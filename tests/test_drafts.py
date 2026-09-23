@@ -211,3 +211,124 @@ class WatcherDecisionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HoldTests(unittest.TestCase):
+    """One draft at a time per conversation, and how the next one is asked for.
+
+    The watcher writes a draft and then stops drafting for that chat: a
+    second unsent reply would be a second message to the same person, written
+    by a session that already treats the first as delivered. What arrives
+    meanwhile is held, and `wadraft redraft` rewinds the cursor to one of
+    those messages.
+    """
+
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp()) / "drafts.json"
+        os.environ["WHATSAPP_DRAFTS_FILE"] = str(self.path)
+
+    def tearDown(self):
+        os.environ.pop("WHATSAPP_DRAFTS_FILE", None)
+
+    def held_msg(self, msg_id, ts, from_ts="2026-09-21 09:00:00+00:00"):
+        return {"id": msg_id, "ts": ts, "from": "Anna", "excerpt": "и ещё",
+                "from_ts": from_ts}
+
+    def test_held_messages_stack_and_the_same_one_is_not_recorded_twice(self):
+        drafts.note_held("a@lid", self.held_msg("M1", "2026-09-21 10:00:00+00:00"))
+        drafts.note_held("a@lid", self.held_msg("M2", "2026-09-21 10:01:00+00:00"))
+        self.assertIsNone(
+            drafts.note_held("a@lid", self.held_msg("M1", "2026-09-21 10:00:00+00:00")))
+        self.assertEqual([m["id"] for m in drafts.held("a@lid")], ["M1", "M2"])
+        self.assertEqual(list(drafts.held()), ["a@lid"])
+
+    def test_answering_a_message_clears_the_ones_up_to_it(self):
+        for n in range(1, 4):
+            drafts.note_held("a@lid", self.held_msg(f"M{n}", f"2026-09-21 10:0{n}:00+00:00"))
+        drafts.clear_held("a@lid", upto_ts="2026-09-21 10:02:00+00:00")
+        self.assertEqual([m["id"] for m in drafts.held("a@lid")], ["M3"])
+        drafts.clear_held("a@lid")
+        self.assertEqual(drafts.held("a@lid"), [])
+
+    def test_a_redraft_request_is_taken_once(self):
+        drafts.note_held("a@lid", self.held_msg("M1", "2026-09-21 10:00:00+00:00"))
+        drafts.request_redraft("a@lid", "2026-09-21 09:00:00+00:00")
+        # The list is cleared with the request: those messages are about to
+        # be read again, and whatever is not answered is held afresh.
+        self.assertEqual(drafts.held("a@lid"), [])
+        self.assertEqual(drafts.take_redraft("a@lid"), "2026-09-21 09:00:00+00:00")
+        self.assertIsNone(drafts.take_redraft("a@lid"))
+
+
+class HoldingWatcherTests(unittest.TestCase):
+    """poll_chat's side of the hold: what it skips, and what it rewinds to."""
+
+    ROWS = [("M2", "ещё одно", "2026-09-21 10:05:00+00:00", 0, None, None, None)]
+
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp()) / "drafts.json"
+        os.environ["WHATSAPP_DRAFTS_FILE"] = str(self.path)
+        import friend_ai_watcher
+        self.w = friend_ai_watcher
+        for name, fn in {"log": lambda msg: None,
+                         "save_state": lambda state: None,
+                         "fetch_new_messages": lambda jid, ts: list(self.ROWS),
+                         "message_speaker": lambda *a, **k: "Anna"}.items():
+            p = unittest.mock.patch.object(self.w, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        self.handled = []
+        h = unittest.mock.patch.object(
+            self.w, "handle_message",
+            lambda roster, chat, row, cursor: self.handled.append(row[0]))
+        h.start()
+        self.addCleanup(h.stop)
+        self.roster = friends.Roster(path=self.path)
+        self.chat = friends.FriendChat("a@lid", label="Anna", kind="dm", mode="draft")
+        self.roster.chats[self.chat.jid] = self.chat
+        self.state = {"chats": {self.chat.jid: {
+            "last_timestamp": "2026-09-21 10:00:00+00:00", "attempts": {}}}}
+
+    def tearDown(self):
+        os.environ.pop("WHATSAPP_DRAFTS_FILE", None)
+
+    def test_a_waiting_draft_holds_the_next_message_instead_of_answering_it(self):
+        drafts.add(self.chat.jid, "Anna", "да, дома")
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, [])
+        held = drafts.held(self.chat.jid)
+        self.assertEqual([m["id"] for m in held], ["M2"])
+        # Rewinding to from_ts is what makes the message readable again.
+        self.assertEqual(held[0]["from_ts"], "2026-09-21 10:00:00+00:00")
+        self.assertEqual(len(drafts.pending()), 1)
+
+    def test_nothing_waiting_means_the_message_is_answered_as_usual(self):
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, ["M2"])
+        self.assertEqual(drafts.held(self.chat.jid), [])
+
+    def test_a_draft_in_the_linked_chat_holds_this_one_too(self):
+        other = friends.FriendChat("a@s.whatsapp.net", label="Anna-num",
+                                   kind="dm", mode="draft", person="Anna")
+        self.chat.person = "Anna"
+        self.roster.chats[other.jid] = other
+        drafts.add(other.jid, "Anna-num", "да, дома")
+        self.assertIsNotNone(self.w.draft_in_the_way(self.roster, self.chat))
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, [])
+
+    def test_autopilot_never_holds(self):
+        auto = friends.FriendChat("b@lid", label="Bob", kind="dm", mode="auto")
+        drafts.add(auto.jid, "Bob", "left over from a failed send")
+        self.assertIsNone(self.w.draft_in_the_way(self.roster, auto))
+
+    def test_a_redraft_request_rewinds_the_cursor_past_the_held_message(self):
+        record = drafts.add(self.chat.jid, "Anna", "да, дома")
+        self.w.poll_chat(self.state, self.roster, self.chat)  # holds M2
+        drafts.mark_dropped(record["id"], reason="superseded")
+        drafts.request_redraft(self.chat.jid, "2026-09-21 10:00:00+00:00")
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, ["M2"])
+        self.assertEqual(
+            self.state["chats"][self.chat.jid]["last_timestamp"],
+            "2026-09-21 10:05:00+00:00")

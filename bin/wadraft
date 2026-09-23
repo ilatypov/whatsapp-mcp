@@ -13,6 +13,8 @@
     wadraft who <name>             where that person last wrote, and where to answer
     wadraft read <name>            that chat's recent messages, as the watcher reads them
     wadraft drafts [--chat X]      what is waiting
+    wadraft held [<name>]          messages arrived since, unanswered
+    wadraft redraft <name> [-m N]  answer a held one instead of the draft
     wadraft show <id>              one draft in full, with its attachment
     wadraft edit <id> <text>       rewrite it before sending
     wadraft send <id>              send it
@@ -410,6 +412,74 @@ def cmd_drafts(args, roster):
         print(drafts.summarize(d))
 
 
+def _held_lines(label, items):
+    lines = [f"{label} is holding {len(items)} message(s):"]
+    for n, m in enumerate(items, 1):
+        body = " ".join((m.get("excerpt") or "").split())[:200]
+        lines.append(f"  {n}. {m.get('ts', '?')}  {m.get('from', 'them')}: {body}")
+    return lines
+
+
+def cmd_held(args, roster):
+    """What arrived while a draft sat waiting.
+
+    The watcher writes one draft per chat and then stops: a second one would
+    be a second message to the same person, composed as if the first had
+    already been sent. Everything that lands during the wait is listed here
+    and answered with `redraft` once the owner has dealt with the draft.
+    """
+    if args.target:
+        chats = [one_chat(roster, args.target)]
+    else:
+        chats = [roster.chats[jid] for jid in drafts.held() if jid in roster.chats]
+    printed = False
+    for chat in chats:
+        items = drafts.held(chat.jid)
+        if not items:
+            continue
+        printed = True
+        print("\n".join(_held_lines(chat.label, items)))
+        waiting = [d for c in roster.identity_chats(chat) for d in drafts.pending(c.jid)]
+        for d in waiting:
+            print(f"  waiting first: {d['id']} -- send, drop, or "
+                  f"`wadraft redraft {chat.label}`")
+    if not printed:
+        print("Nothing held." if not args.target
+              else f"{chats[0].label} is holding nothing.")
+
+
+def cmd_redraft(args, roster):
+    """Answer a held message instead of the draft that is waiting.
+
+    Drops the waiting draft -- keeping it would just hold the chat again --
+    and rewinds the watcher's cursor to just before the chosen message, so
+    the next poll reads it and everything after it fresh.
+    """
+    chat = one_chat(roster, args.target)
+    items = drafts.held(chat.jid)
+    if not items:
+        die(f"{chat.label} is holding nothing -- there is no newer message to "
+            f"answer. `wadraft drafts` shows what is waiting.")
+    if args.message is None:
+        pick = items[-1]
+    else:
+        if not 1 <= args.message <= len(items):
+            die(f"{chat.label} is holding {len(items)} message(s) -- "
+                f"`wadraft held {chat.label}` numbers them.")
+        pick = items[args.message - 1]
+    waiting = [d for c in roster.identity_chats(chat) for d in drafts.pending(c.jid)]
+    for d in waiting:
+        drafts.mark_dropped(d["id"], reason=f"superseded -- redrafting against "
+                                            f"{pick.get('ts', '?')}")
+    drafts.request_redraft(chat.jid, pick["from_ts"])
+    body = " ".join((pick.get("excerpt") or "").split())[:200]
+    print(f"Redrafting {chat.label} against {pick.get('from', 'their')} message "
+          f"at {pick.get('ts', '?')}:\n  {body}")
+    if waiting:
+        print("Dropped: " + ", ".join(d["id"] for d in waiting))
+    print("The watcher writes the new draft on its next poll.")
+
+
 def cmd_show(args, roster):
     d = drafts.get(args.id)
     if not d:
@@ -474,6 +544,23 @@ def cmd_send(args, roster):
     print(f"Sent to {d['chat_label']} as {prefix.strip()}"
           + (" (quoting their message)" if quote else "")
           + (f" with {os.path.basename(attachment)}" if attachment else ""))
+    _report_held(roster, d)
+
+
+def _report_held(roster, record):
+    """After a draft leaves the queue, say what it was holding back.
+
+    Those messages went past the watcher's cursor while the draft waited, so
+    nothing will answer them on its own -- only `redraft` reaches back.
+    """
+    items = drafts.held(record["chat_jid"])
+    if not items:
+        return
+    chat = roster.chats.get(record["chat_jid"])
+    label = chat.label if chat else record["chat_label"]
+    print("\n".join(_held_lines(label, items)))
+    print(f"None of those are answered -- `wadraft redraft {label}` "
+          f"drafts a reply to the newest.")
 
 
 def cmd_drop(args, roster):
@@ -482,6 +569,7 @@ def cmd_drop(args, roster):
         die(f"No draft {args.id}.")
     print(f"Dropped {args.id}"
           + (f" -- {args.reason}" if args.reason else "") + ".")
+    _report_held(roster, d)
 
 
 def build_parser():
@@ -544,6 +632,15 @@ def build_parser():
 
     d = sub.add_parser("drafts"); d.add_argument("--chat"); d.add_argument("--all", action="store_true")
     d.add_argument("--limit", type=int, default=20); d.set_defaults(fn=cmd_drafts)
+
+    hd = sub.add_parser("held"); hd.add_argument("target", nargs="?")
+    hd.set_defaults(fn=cmd_held)
+
+    rdf = sub.add_parser("redraft"); rdf.add_argument("target")
+    rdf.add_argument("-m", "--message", type=int,
+                     help="which held message (as numbered by `held`); "
+                          "the newest by default")
+    rdf.set_defaults(fn=cmd_redraft)
 
     s = sub.add_parser("show"); s.add_argument("id"); s.set_defaults(fn=cmd_show)
 

@@ -21,6 +21,17 @@ One JSON file, a list of records, newest last:
 Sent and dropped records stay for a while rather than being deleted, so
 "what did it tell her yesterday" is answerable; they are pruned by count.
 
+The same file also carries each chat's *holds*: while a draft for a chat is
+still waiting, the watcher does not write a second one -- a queue of two
+replies to the same conversation is two messages nobody agreed to send, and
+the later one is written by a session that believes the earlier one went
+out. Messages that arrive during that wait are recorded here instead, and
+the owner releases them with `wadraft redraft`, which asks the watcher to
+re-read the chat from just before a chosen one. Holds live next to the
+drafts because both processes already take this file's lock; keeping the
+request in the watcher's own state file would race with the cursor it
+rewrites every poll.
+
 The file is shared by two processes -- the watcher appending, the CLI
 editing -- so every read-modify-write takes an flock and rewrites the file
 atomically. The lock is a separate file: locking the data file itself would
@@ -37,6 +48,7 @@ from pathlib import Path
 
 DEFAULT_DRAFTS_PATH = Path(__file__).resolve().parent / "var" / "drafts.json"
 KEEP_CLOSED = 60  # how many sent/dropped records to keep before pruning
+HELD_LIMIT = 20   # how many held messages to remember per chat
 PENDING = "pending"
 SENT = "sent"
 DROPPED = "dropped"
@@ -68,9 +80,10 @@ def _read(path):
     try:
         raw = json.loads(path.read_text())
     except (OSError, ValueError):
-        return {"seq": 0, "drafts": []}
+        return {"seq": 0, "drafts": [], "holds": {}}
     raw.setdefault("seq", 0)
     raw.setdefault("drafts", [])
+    raw.setdefault("holds", {})
     return raw
 
 
@@ -150,6 +163,87 @@ def mark_sent(draft_id, message_id=None, path=None):
 
 def mark_dropped(draft_id, reason="", path=None):
     return update(draft_id, status=DROPPED, drop_reason=reason, path=path)
+
+
+def note_held(chat_jid, message, path=None):
+    """Record a message left unanswered because a draft was already waiting.
+
+    `message` carries the excerpt the owner reads plus `from_ts`: the cursor
+    the watcher stood at when it skipped this message, which is exactly the
+    watermark to rewind to for a reply to it.
+    """
+    target = Path(path) if path else drafts_path()
+    with _locked(target):
+        data = _read(target)
+        hold = data["holds"].setdefault(chat_jid, {})
+        messages = hold.setdefault("messages", [])
+        if any(m.get("id") == message.get("id") for m in messages):
+            return None
+        record = dict(message)
+        record["noted"] = _now()
+        messages.append(record)
+        del messages[:-HELD_LIMIT]
+        _write(target, data)
+    return record
+
+
+def held(chat_jid=None, path=None):
+    """Held messages for one chat, or {jid: [...]} for every chat holding."""
+    data = _read(Path(path) if path else drafts_path())
+    holds = data.get("holds") or {}
+    if chat_jid is not None:
+        return list((holds.get(chat_jid) or {}).get("messages") or [])
+    return {jid: list(h.get("messages") or [])
+            for jid, h in holds.items() if h.get("messages")}
+
+
+def clear_held(chat_jid, upto_ts=None, path=None):
+    """Forget held messages -- all of them, or those at or before `upto_ts`."""
+    target = Path(path) if path else drafts_path()
+    with _locked(target):
+        data = _read(target)
+        hold = data["holds"].get(chat_jid)
+        if not hold or not hold.get("messages"):
+            return
+        if upto_ts is None:
+            hold["messages"] = []
+        else:
+            hold["messages"] = [m for m in hold["messages"]
+                                if str(m.get("ts", "")) > str(upto_ts)]
+        _write(target, data)
+
+
+def request_redraft(chat_jid, from_ts, path=None):
+    """Ask the watcher to re-read this chat from `from_ts` and draft again.
+
+    The held list is cleared with the request: everything from that point on
+    is about to be read again, and whatever is not answered will be held anew.
+    """
+    target = Path(path) if path else drafts_path()
+    with _locked(target):
+        data = _read(target)
+        hold = data["holds"].setdefault(chat_jid, {})
+        hold["redraft_from"] = str(from_ts)
+        hold["messages"] = []
+        _write(target, data)
+
+
+def take_redraft(chat_jid, path=None):
+    """Consume a pending redraft request, returning its watermark or None."""
+    target = Path(path) if path else drafts_path()
+    # Polled for every chat on every pass; the common answer is "nothing",
+    # and that answer does not need the lock.
+    data = _read(target)
+    if not ((data.get("holds") or {}).get(chat_jid) or {}).get("redraft_from"):
+        return None
+    with _locked(target):
+        data = _read(target)
+        hold = data["holds"].get(chat_jid) or {}
+        from_ts = hold.pop("redraft_from", None)
+        if from_ts is None:
+            return None
+        _write(target, data)
+    return from_ts
 
 
 def _prune(data):
