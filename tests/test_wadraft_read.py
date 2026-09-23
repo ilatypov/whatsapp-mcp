@@ -98,3 +98,7 @@ class ReadTests(unittest.TestCase):
         out = self.read("Other")
         self.assertIn("nothing to do with Zed", out)
         self.assertNotIn("merged with", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
