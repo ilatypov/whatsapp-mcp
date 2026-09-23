@@ -67,6 +67,22 @@ LANG_PREFIXES = {
 }
 DEFAULT_LANG = "en"
 
+# The same codes as words, for a prompt that has to name a language rather
+# than tag one ("write it in Ukrainian"). A code with no entry here is left
+# to the model to recognise from the conversation.
+LANG_NAMES = {
+    "ru": "Russian",
+    "uk": "Ukrainian",
+    "be": "Belarusian",
+    "en": "English",
+    "it": "Italian",
+    "es": "Spanish",
+    "fr": "French",
+    "pt": "Portuguese",
+    "de": "German",
+    "pl": "Polish",
+}
+
 # Every tag any watcher in this repo signs with -- this one in any language,
 # the family bot's "[ai] ", the self-chat's "[claude] ", and a lane's tag
 # stacked after it. The watcher skips a message matching this instead of

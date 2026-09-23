@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Review desk for the friend watcher, driven from the self-chat.
 
-    wadraft chats                  which conversations are watched, and how
+    wadraft chats [--notes]        which conversations are watched, and how
     wadraft find <text>            chats on the phone, to add one
     wadraft watch <jid|text>       start watching a chat
     wadraft unwatch <name>         stop
     wadraft brief <name>           the briefing read off its recent history
+    wadraft briefs [--merge]       every memory, one per person; --merge folds strays
     wadraft mode <name> <mode>     off | draft | auto  (auto is 1:1 only)
     wadraft lang <name> <code>     auto | ru | uk | en | ...
     wadraft person <name> ...      record who a number belongs to
@@ -15,6 +16,12 @@
     wadraft drafts [--chat X]      what is waiting
     wadraft held [<name>]          messages arrived since, unanswered
     wadraft redraft <name> [-m N]  answer a held one instead of the draft
+    wadraft say <name> <text>      write into a chat with no draft to answer
+      --raw                        send those exact words, no rewriting
+                                   (by default the chat's agent renders them)
+    wadraft offers [<name>|<lane>] files an agent made, waiting to be released
+      --last                       just the newest one, ready to attach
+    wadraft attach <id> <offer>    put an offered file on a draft (--none clears)
     wadraft show <id>              one draft in full, with its attachment
     wadraft edit <id> <text>       rewrite it before sending
     wadraft send <id>              send it
@@ -34,11 +41,21 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import chat_brief
 import drafts
+import file_offers
 import friend_ai_watcher
 import friend_lookup
 import friends
+import lanes
 from friends import FriendChat, Person, load_roster
 from wa_watcher_common import send_reply
+
+# Whether `say` rewrites by default. On: a note typed from the phone is a
+# rough one -- typed in a hurry, often in the wrong language for the chat it
+# is aimed at -- and the chat's own agent renders it. What was typed and what
+# went out are both printed, so nothing is rewritten quietly. `--raw` sends
+# one exact sentence; WHATSAPP_SAY_IRON=0 turns the default off for good.
+IRON_BY_DEFAULT = os.environ.get("WHATSAPP_SAY_IRON", "").strip() \
+    not in ("0", "no", "off")
 
 
 def die(msg, code=1):
@@ -56,6 +73,22 @@ def one_chat(roster, term):
     return hits[0]
 
 
+# Everything here is read out loud into a WhatsApp reply, where a line much
+# over thirty characters wraps and a wide row loses its shape. So a chat is
+# printed as short stacked lines rather than one long one, and the only wide
+# thing left -- a chat's note, which a person's identities each carry an
+# identical copy of -- is trimmed unless asked for, and printed once.
+NOTE_PREVIEW = 90
+
+
+def note_preview(text):
+    """A note flattened to one short line, and whether anything was cut."""
+    flat = " ".join(text.split())
+    if len(flat) <= NOTE_PREVIEW:
+        return flat, False
+    return flat[:NOTE_PREVIEW].rstrip() + "...", True
+
+
 def cmd_chats(args, roster):
     if not roster.chats:
         print("No chats watched yet. `wadraft find <text>` then `wadraft watch <jid>`.")
@@ -63,30 +96,48 @@ def cmd_chats(args, roster):
     waiting = {}
     for d in drafts.pending():
         waiting[d["chat_jid"]] = waiting.get(d["chat_jid"], 0) + 1
-    for chat in sorted(roster.chats.values(), key=lambda c: c.label.lower()):
+    # Ordered by person before label, so one human's identities stand
+    # together -- which is what makes printing their shared note once, at the
+    # first of them, read as a block rather than as a dangling reference.
+    order = sorted(roster.chats.values(),
+                   key=lambda c: ((c.person or c.label).lower(), c.label.lower()))
+    seen_notes = {}
+    trimmed = False
+    for chat in order:
         # "auto" as a language and "auto" as a mode are different things, and
-        # printed side by side in one bracket they read as one word -- so a
+        # printed side by side in one line they read as one word -- so a
         # detected language is printed as what it was detected AS.
         lang = (chat.lang if chat.lang != "auto"
                 else f"auto->{chat.language(friends_samples(chat))}")
         mode = "AUTOPILOT" if chat.may_autopilot else chat.mode
-        line = f"{chat.label}  [{chat.kind}/{mode}]  lang {lang}"
-        if waiting.get(chat.jid):
-            line += f"  {waiting[chat.jid]} waiting"
-        if chat.aliases:
-            line += f"  aka {', '.join(chat.aliases)}"
+        print(chat.label)
+        print(f"  {chat.kind}, {mode}, {lang}")
+        print(f"  {chat.jid}")
         if chat.person:
-            others = [c.label for c in roster.identity_chats(chat)
-                      if c.jid != chat.jid]
-            line += f"  is {chat.person}"
-            if others:
-                line += f" (one conversation with {', '.join(others)})"
-        print(line)
-        print(f"    {chat.jid}")
+            same = [c.jid for c in roster.identity_chats(chat)]
+            print(f"  {chat.person} ({same.index(chat.jid) + 1} of {len(same)})")
+        if chat.aliases:
+            print(f"  aka {', '.join(chat.aliases)}")
+        if waiting.get(chat.jid):
+            print(f"  {waiting[chat.jid]} waiting")
         if chat.notes:
-            print(f"    note: {chat.notes}")
-    if roster.people:
-        print("people: " + ", ".join(sorted(roster.people)))
+            first_jid, first_label = seen_notes.setdefault(
+                chat.notes, (chat.jid, chat.label))
+            if first_jid != chat.jid:
+                print(f"  note: same as {first_label}")
+            elif args.notes:
+                print(f"  note: {' '.join(chat.notes.split())}")
+            else:
+                preview, cut = note_preview(chat.notes)
+                trimmed = trimmed or cut
+                print(f"  note: {preview}")
+    if trimmed:
+        print("notes trimmed -- wadraft chats --notes")
+    # A person nobody's chat names is a leftover of an unwatch or an unlink.
+    # Worth one line each: the watcher will never look them up again.
+    named = {c.person.strip().lower() for c in roster.chats.values() if c.person}
+    for name in sorted(n for n in roster.people if n.strip().lower() not in named):
+        print(f"{name}: no watched chat")
 
 
 def cmd_find(args, roster):
@@ -207,13 +258,14 @@ def build_chat_brief(roster, chat, days=None, fresh=False):
     owner = os.environ.get("WHATSAPP_FRIENDS_OWNER", "").split("/")[0].strip() \
         or "the chat owner"
     audience = chat.label if chat.kind == "dm" else f'the group "{chat.label}"'
-    held = None if fresh else chat_brief.get_brief(chat.jid)
+    held = None if fresh else chat_brief.get_brief(chat_brief.key_for(chat.jid, chat.person))
     carrying = " and amending what is already known" if (held or {}).get("text") else ""
     print(f"  reading the last {days or chat_brief.DEFAULT_DAYS} days of "
           f"{chat.label}{carrying} -- a minute or two...")
     return chat_brief.build_brief(
         chat.jid, owner, audience, speaker_for(roster, chat),
         days=days or chat_brief.DEFAULT_DAYS, fresh=fresh,
+        key=chat_brief.key_for(chat.jid, chat.person),
     )
 
 
@@ -225,7 +277,7 @@ def cmd_brief(args, roster):
         if not record.get("text"):
             die(f"No briefing: {record.get('reason', 'unknown')}")
     else:
-        record = chat_brief.get_brief(chat.jid)
+        record = chat_brief.get_brief(chat_brief.key_for(chat.jid, chat.person))
         if not record:
             die(f"No briefing for {chat.label} yet -- "
                 f"run: wadraft brief {chat.label} --rebuild")
@@ -242,12 +294,52 @@ def cmd_brief(args, roster):
     print(record["text"])
 
 
+def cmd_briefs(args, roster):
+    """Every memory on file, one line per person, and the strays if any."""
+    groups = chat_brief.person_groups(roster)
+    briefs = chat_brief.load_briefs()
+    pending = chat_brief.reconcile(groups, apply=False)
+    if args.merge and pending:
+        print(f"Folding {len(pending)} stray memor"
+              f"{'y' if len(pending) == 1 else 'ies'} in -- a minute...")
+        for act in chat_brief.reconcile(groups):
+            print(f"  {act['label']}: {act['action']} "
+                  f"{len(act['from'])} stray -> {act['key']}")
+        briefs = chat_brief.load_briefs()
+        pending = []
+    for key, label, jids in sorted(groups, key=lambda g: g[1].lower()):
+        record = briefs.get(key)
+        if not record and not any(briefs.get(j) for j in jids):
+            continue
+        print(label)
+        if record:
+            facts = chat_brief.parse_weighted(record.get("text", ""))
+            stale = " stale" if chat_brief.is_stale(record) else ""
+            print(f"  {len(facts)} facts, read "
+                  f"{record.get('built_at', '')[:10]}{stale}")
+        else:
+            print("  no merged memory yet")
+        for j in jids:
+            if j != key and briefs.get(j):
+                print(f"  stray: {j}")
+    if pending:
+        print()
+        print(f"{len(pending)} to fold in: wadraft briefs --merge")
+
+
 def cmd_unwatch(args, roster):
     chat = one_chat(roster, args.target)
+    others = [c for c in roster.identity_chats(chat) if c.jid != chat.jid]
     del roster.chats[chat.jid]
     roster.save()
+    # The memory belongs to the person, not to the identity being dropped:
+    # unwatching somebody's dormant number must not take with it what their
+    # live chat knows about them.
+    if not others:
+        chat_brief.drop_brief(chat_brief.key_for(chat.jid, chat.person))
     chat_brief.drop_brief(chat.jid)
-    print(f"Stopped watching {chat.label}.")
+    kept = f" {chat.person}'s memory stays with {others[0].label}." if others else ""
+    print(f"Stopped watching {chat.label}.{kept}")
 
 
 def cmd_mode(args, roster):
@@ -480,6 +572,106 @@ def cmd_redraft(args, roster):
     print("The watcher writes the new draft on its next poll.")
 
 
+def resolve_attachment(text):
+    """An `--attach` argument in, (path, offer record or None) out.
+
+    An agent's own file is reachable by its offer handle ("f3"), its name, or
+    -- for a project lane -- "lane:vz", meaning whatever that lane offered
+    last. That is the only way one leaves this machine: the watchers write those
+    files down and send the text without them (file_offers.py). A path typed
+    here is taken as given -- the owner naming a file is the authorisation.
+    """
+    if not text:
+        return None, None
+    rec = file_offers.find(text)
+    if rec:
+        if not os.path.exists(rec["path"]):
+            die(f"{rec['id']} was {rec['name']}, but it is no longer at "
+                f"{rec['path']} -- the agent that made it may have cleaned up.")
+        return rec["path"], rec
+    path = os.path.expanduser(text)
+    if not os.path.exists(path):
+        die(f"No such file, and no offer called that: {text}\n"
+            f"`wadraft offers` lists what the agents have made, "
+            f"`wadraft offers <lane> --last` what a project lane left.")
+    return path, None
+
+
+def offer_lines(rec):
+    """One offer as short stacked lines -- read out loud on a phone."""
+    out = [f"{rec['id']}  {rec['name']}",
+           f"  {rec.get('origin_label') or rec.get('origin', '?')}",
+           f"  {str(rec.get('at', ''))[:16]}  {rec.get('status', '')}"]
+    if rec.get("note"):
+        out.append(f"  {rec['note'][:120]}")
+    if not os.path.exists(rec["path"]):
+        out.append("  (gone from disk)")
+    return out
+
+
+def cmd_offers(args, roster):
+    """What the agents have made: a chat's agent, or a project lane's.
+
+    A lane runs in its own project directory and talks to nobody -- it names a
+    file in its answer and the direct watcher writes it down. This is the
+    other end of that register: `wadraft offers vz` is how the friend side
+    sees what the vz lane left for it.
+    """
+    lane = None
+    records = file_offers.load()
+    if args.lane or args.target:
+        key = file_offers.lane_key(args.lane or args.target)
+        lane = lanes.load_lanes().get(key)
+        if lane or args.lane:
+            if not lane:
+                die(f"No lane called '{key}'. Configured: "
+                    + (", ".join(sorted(lanes.load_lanes())) or "none"))
+            records = [r for r in records
+                       if r.get("byline") == file_offers.lane_byline(lane.prefix)]
+        else:
+            chat = one_chat(roster, args.target)
+            records = [r for r in records if r.get("origin") == chat.jid]
+    if not args.all:
+        records = [r for r in records if r.get("status") == file_offers.OFFERED]
+    where = f" from {lane.prefix}" if lane else ""
+    if not records:
+        print(f"No files offered{where}." if not args.all
+              else f"Nothing offered{where} yet.")
+        return
+    if args.last:
+        rec = records[-1]
+        print("\n".join(offer_lines(rec)))
+        print(f"  {rec['path']}")
+        print(f"attach: --attach lane:{lane.prefix}" if lane
+              else f"attach: --attach {rec['id']}")
+        return
+    for rec in records[-args.limit:]:
+        print("\n".join(offer_lines(rec)))
+    print("attach: wadraft attach d7 f3")
+
+
+def cmd_attach(args, roster):
+    d = drafts.get(args.id)
+    if not d:
+        die(f"No draft {args.id}.")
+    if d["status"] != drafts.PENDING:
+        die(f"{args.id} is already {d['status']} -- attaching to it would "
+            f"change nothing. `wadraft say <name> --attach {args.offer or '<offer>'}` "
+            f"sends the file with a fresh message.")
+    if args.none:
+        drafts.update(args.id, attachment=None, gif=False)
+        print(f"{args.id} will go without a file.")
+        return
+    if not args.offer:
+        die("Name the file to attach -- an offer handle, or a path. "
+            "`wadraft offers` lists them.")
+    path, rec = resolve_attachment(args.offer)
+    drafts.update(args.id, attachment=path, gif=args.gif)
+    label = f"{rec['id']} ({rec['name']})" if rec else os.path.basename(path)
+    print(f"{args.id} will carry {label}.")
+    print(f"send it with: wadraft send {args.id}")
+
+
 def cmd_show(args, roster):
     d = drafts.get(args.id)
     if not d:
@@ -541,10 +733,115 @@ def cmd_send(args, roster):
     except Exception as e:
         die(f"Send failed: {e}")
     drafts.mark_sent(args.id, (result or {}).get("message_id"))
+    if attachment:
+        sent = file_offers.find(attachment)
+        if sent and sent["path"] == attachment:
+            file_offers.mark_sent(sent["id"], d["chat_label"])
     print(f"Sent to {d['chat_label']} as {prefix.strip()}"
           + (" (quoting their message)" if quote else "")
           + (f" with {os.path.basename(attachment)}" if attachment else ""))
     _report_held(roster, d)
+
+
+def last_incoming_id(roster, chat):
+    """The id of their newest message *in this chat*, to quote.
+
+    Deliberately not the newest across their linked identities: a quote is a
+    WhatsApp reply to one message in one thread, and the bridge cannot quote
+    a message that lives in the other one.
+    """
+    pairs = friend_ai_watcher.fetch_linked_history(roster, chat, "9999-12-31", 40)
+    for row, origin in reversed(pairs):
+        msg_id, _sender, _content, _ts, is_from_me, _media, _file = row
+        if not is_from_me and origin.jid == chat.jid:
+            return msg_id
+    return None
+
+
+def cmd_say(args, roster):
+    """Send a message of your own into a watched chat.
+
+    The queue answers what they said; this starts something. It still goes
+    through a draft record rather than straight to the bridge, so a message
+    written by hand is logged where every drafted one is -- `wadraft drafts
+    --all` shows it, text and id alike -- and a send that fails leaves
+    something to retry instead of nothing.
+
+    With --iron the note is put through the chat's own agent first -- its
+    language, its briefing, the register it is already written in -- so a
+    line typed in English lands in a Ukrainian chat in Ukrainian. The typed
+    words and the sent ones are both printed either way: a message going out
+    over the owner's name in words they did not choose is not something to
+    discover later. That pass is the default -- a note typed from a phone is
+    a rough one -- and --raw turns it off for one exact sentence, as does
+    WHATSAPP_SAY_IRON=0 for good.
+    """
+    chat = one_chat(roster, args.target)
+    text = args.text
+    if args.file:
+        text = open(os.path.expanduser(args.file)).read().strip()
+    if not text:
+        die("Nothing to say -- pass the text, or --file.")
+    attachment, offered = resolve_attachment(args.attach)
+    waiting = drafts.pending(chat.jid)
+    typed, note = text, ""
+    if args.iron and not args.raw:
+        composed, why = friend_ai_watcher.compose_owner_message(
+            roster, chat, text,
+            language=friends.LANG_NAMES.get(chat.lang, "") if chat.lang != "auto" else "")
+        if composed:
+            text = composed
+        else:
+            # An unpolished message is a smaller loss than none: the note goes
+            # as typed, and the failure is said out loud rather than swallowed.
+            note = f"Sent as you typed it -- {why}."
+    lang = chat.language(friends_samples(chat) + [text])
+    prefix = friends.prefix_for(lang)
+    quote = last_incoming_id(roster, chat) if args.quote else None
+    if args.quote and not quote:
+        die(f"Nothing of theirs to quote in {chat.label}.")
+    record = drafts.add(chat.jid, chat.label, text, prefix=prefix, lang=lang,
+                        attachment=attachment, gif=args.gif, reply_to=quote,
+                        trigger={"from": "you",
+                                 "ts": datetime.now(timezone.utc)
+                                 .replace(microsecond=0).isoformat(sep=" "),
+                                 "excerpt": "typed in the self-chat"
+                                 + (f": {typed}"[:280] if text != typed else "")})
+    if args.draft:
+        print(f"Queued {record['id']} for {chat.label} -- "
+              f"`wadraft send {record['id']}` sends it.")
+        _report_composed(typed, text, note)
+        return
+    try:
+        result = send_reply(chat.jid, prefix, text, media_path=attachment,
+                            gif=args.gif, reply_to_message_id=quote)
+    except Exception as e:
+        die(f"Send failed: {e}\nKept as {record['id']} -- "
+            f"`wadraft send {record['id']}` retries it.")
+    drafts.mark_sent(record["id"], (result or {}).get("message_id"))
+    if offered:
+        file_offers.mark_sent(offered["id"], chat.label)
+    # The chat's warm session has no idea this went out -- a resumed turn is
+    # told only what newly arrived, so it would answer their next message as
+    # though the owner had said nothing.
+    friend_ai_watcher.invalidate_session(roster, chat)
+    print(f"Sent to {chat.label} as {prefix.strip()}"
+          + (" (quoting their message)" if quote else "")
+          + (f" with {os.path.basename(attachment)}" if attachment else "")
+          + f" -- {record['id']}.")
+    _report_composed(typed, text, note)
+    for d in waiting:
+        print(f"Still waiting in that chat: {drafts.summarize(d)}")
+
+
+def _report_composed(typed, text, note):
+    """Show the rewrite, always. A message sent over the owner's name in
+    words they did not choose is not something to find out about later."""
+    if note:
+        print(note)
+    if text != typed:
+        print(f"you typed: {typed}")
+        print(f"sent:      {text}")
 
 
 def _report_held(roster, record):
@@ -577,7 +874,10 @@ def build_parser():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("chats").set_defaults(fn=cmd_chats)
+    c = sub.add_parser("chats")
+    c.add_argument("--notes", action="store_true",
+                   help="print each chat's note in full instead of trimmed")
+    c.set_defaults(fn=cmd_chats)
 
     f = sub.add_parser("find"); f.add_argument("text", nargs="?", default="")
     f.set_defaults(fn=cmd_find)
@@ -601,6 +901,11 @@ def build_parser():
                         "already known about this chat")
     b.add_argument("--days", type=int)
     b.set_defaults(fn=cmd_brief)
+
+    bs = sub.add_parser("briefs")
+    bs.add_argument("--merge", action="store_true",
+                    help="fold each person's stray per-identity memories into one")
+    bs.set_defaults(fn=cmd_briefs)
 
     m = sub.add_parser("mode"); m.add_argument("target"); m.add_argument("mode")
     m.set_defaults(fn=cmd_mode)
@@ -641,6 +946,40 @@ def build_parser():
                      help="which held message (as numbered by `held`); "
                           "the newest by default")
     rdf.set_defaults(fn=cmd_redraft)
+
+    sy = sub.add_parser("say"); sy.add_argument("target")
+    sy.add_argument("text", nargs="?", default="")
+    sy.add_argument("--file", help="read the text from a file instead")
+    sy.add_argument("--attach", help="send a file with it -- f3, a path, or lane:vz")
+    sy.add_argument("--gif", action="store_true", help="play the video as a GIF")
+    sy.add_argument("--quote", action="store_true",
+                    help="quote their last message in this chat")
+    sy.add_argument("--draft", action="store_true",
+                    help="queue it for review instead of sending now")
+    sy.add_argument("--iron", action="store_true", default=IRON_BY_DEFAULT,
+                    help="put it through the chat's own agent first -- its "
+                         "language, its briefing, its register (default: "
+                         + ("on" if IRON_BY_DEFAULT else "off") + ")")
+    sy.add_argument("--no-iron", dest="raw", action="store_true",
+                    help=argparse.SUPPRESS)
+    sy.add_argument("--raw", action="store_true",
+                    help="send the words exactly as typed, no rewriting")
+    sy.set_defaults(fn=cmd_say)
+
+    of = sub.add_parser("offers")
+    of.add_argument("target", nargs="?", help="a watched chat, or a lane prefix (vz)")
+    of.add_argument("--lane", help="a project lane, when its prefix could also name a chat")
+    of.add_argument("--last", action="store_true", help="only the newest, with its path")
+    of.add_argument("--all", action="store_true", help="including ones already sent")
+    of.add_argument("--limit", type=int, default=20)
+    of.set_defaults(fn=cmd_offers)
+
+    at = sub.add_parser("attach"); at.add_argument("id")
+    at.add_argument("offer", nargs="?",
+                help="an offer handle (f3), a name, a path, or lane:vz")
+    at.add_argument("--gif", action="store_true", help="play the video as a GIF")
+    at.add_argument("--none", action="store_true", help="take the file off instead")
+    at.set_defaults(fn=cmd_attach)
 
     s = sub.add_parser("show"); s.add_argument("id"); s.set_defaults(fn=cmd_show)
 

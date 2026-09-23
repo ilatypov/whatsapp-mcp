@@ -259,6 +259,14 @@ class HoldTests(unittest.TestCase):
         self.assertEqual(drafts.take_redraft("a@lid"), "2026-09-21 09:00:00+00:00")
         self.assertIsNone(drafts.take_redraft("a@lid"))
 
+    def test_a_session_drop_is_taken_once_and_leaves_the_hold_alone(self):
+        drafts.note_held("a@lid", self.held_msg("M1", "2026-09-21 10:00:00+00:00"))
+        self.assertFalse(drafts.take_session_drop("a@lid"))
+        drafts.request_session_drop("a@lid")
+        self.assertTrue(drafts.take_session_drop("a@lid"))
+        self.assertFalse(drafts.take_session_drop("a@lid"))
+        self.assertEqual([m["id"] for m in drafts.held("a@lid")], ["M1"])
+
 
 class HoldingWatcherTests(unittest.TestCase):
     """poll_chat's side of the hold: what it skips, and what it rewinds to."""
@@ -321,6 +329,15 @@ class HoldingWatcherTests(unittest.TestCase):
         auto = friends.FriendChat("b@lid", label="Bob", kind="dm", mode="auto")
         drafts.add(auto.jid, "Bob", "left over from a failed send")
         self.assertIsNone(self.w.draft_in_the_way(self.roster, auto))
+
+    def test_a_session_drop_reaches_the_running_watcher(self):
+        # `wadraft say` clears the session out of the state file, but this
+        # process holds its own copy of that file and would write it back.
+        self.state["chats"][self.chat.jid]["session"] = {"id": "S1", "turns": 1}
+        drafts.request_session_drop(self.chat.jid)
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertNotIn("session", self.state["chats"][self.chat.jid])
+        self.assertEqual(self.handled, ["M2"])
 
     def test_a_redraft_request_rewinds_the_cursor_past_the_held_message(self):
         record = drafts.add(self.chat.jid, "Anna", "да, дома")

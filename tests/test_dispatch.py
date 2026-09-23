@@ -503,3 +503,198 @@ class ToolNoteTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WadraftLaneTest(unittest.TestCase):
+    """"w:" is not a session at all -- it is the review desk's command line.
+
+    What matters here is that nothing model-shaped happens: the text after
+    the colon reaches wadraft as argv, and an unknown command comes back as
+    wadraft's own usage rather than being second-guessed first.
+    """
+
+    def run_with(self, body, stdout="", stderr="", returncode=0,
+                 on_progress=None):
+        calls = {}
+
+        def fake_run(argv, **kwargs):
+            calls["argv"] = argv
+            calls["kwargs"] = kwargs
+            return unittest.mock.Mock(stdout=stdout, stderr=stderr,
+                                      returncode=returncode)
+
+        with unittest.mock.patch.object(watcher.subprocess, "run", fake_run):
+            out = watcher.run_wadraft(body, on_progress)
+        return out, calls
+
+    def test_the_message_is_the_command_line(self):
+        _out, calls = self.run_with("send d12", stdout="Sent to Anna as [ai].")
+        self.assertEqual(calls["argv"][-2:], ["send", "d12"])
+        self.assertEqual(calls["argv"][1], watcher.WADRAFT_BIN)
+
+    def test_quoted_text_stays_one_argument(self):
+        _out, calls = self.run_with('say Bob "два слова"')
+        self.assertEqual(calls["argv"][-3:], ["say", "Bob", "два слова"])
+
+    def test_unbalanced_quotes_still_run(self):
+        # Better a command wadraft can complain about than an error message
+        # of our own about quoting.
+        _out, calls = self.run_with('say Bob "oops')
+        self.assertEqual(calls["argv"][-3:], ["say", "Bob", '"oops'])
+
+    def test_a_bare_prefix_asks_what_is_waiting(self):
+        for body in ("", "   ", None):
+            with self.subTest(body=body):
+                _out, calls = self.run_with(body)
+                self.assertEqual(calls["argv"][-1], "drafts")
+
+    def test_output_comes_back_fenced(self):
+        out, _calls = self.run_with("drafts", stdout="· d12  Anna: hi")
+        self.assertTrue(out.startswith("```\n"))
+        self.assertTrue(out.endswith("\n```"))
+        self.assertIn("· d12  Anna: hi", out)
+
+    def test_both_streams_are_reported(self):
+        # argparse writes the usage to stderr and exits 2; die() writes to
+        # stdout and exits 1. Neither one alone is "the error".
+        out, _calls = self.run_with("nonsense", stderr="invalid choice: 'nonsense'")
+        self.assertIn("invalid choice", out)
+        out, _calls = self.run_with("send d99", stdout="No draft d99.")
+        self.assertIn("No draft d99.", out)
+
+    def test_silence_is_said_out_loud(self):
+        out, _calls = self.run_with("drop d12")
+        self.assertIn("(no output)", out)
+
+    def test_a_slow_command_says_so_before_it_runs(self):
+        notes = []
+        self.run_with("brief Anna", stdout="ok", on_progress=notes.append)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("brief", notes[0])
+
+    def test_a_quick_command_says_nothing(self):
+        notes = []
+        self.run_with("drafts", stdout="ok", on_progress=notes.append)
+        self.assertEqual(notes, [])
+
+    def test_a_command_that_never_returns_is_reported(self):
+        def hang(argv, **kwargs):
+            raise watcher.subprocess.TimeoutExpired(argv, watcher.WADRAFT_TIMEOUT)
+        with unittest.mock.patch.object(watcher.subprocess, "run", hang):
+            out = watcher.run_wadraft("briefs --merge")
+        self.assertIn("still running", out)
+
+    def test_routing_lands_on_the_lane_with_no_lane_object(self):
+        state = {}
+        key, body, lane = watcher.route("w: drafts", state, TABLE)
+        self.assertEqual((key, body), ("w", "drafts"))
+        self.assertIsNone(lane)
+
+    def test_the_wadraft_lane_sticks_like_any_other(self):
+        state = {}
+        watcher.route("w: drafts", state, TABLE)
+        key, body, _lane = watcher.route("send d12", state, TABLE)
+        self.assertEqual((key, body), ("w", "send d12"))
+
+    def test_its_answers_are_tagged_but_the_direct_lane_is_not(self):
+        self.assertEqual(watcher.lane_tag("w", None), "[w] ")
+        self.assertEqual(watcher.lane_tag("d", None), "")
+        self.assertEqual(watcher.lane_tag("vz", TABLE["vz"]), "[vz] ")
+
+
+class TrimOutputTest(unittest.TestCase):
+    def test_short_output_is_untouched(self):
+        self.assertEqual(watcher.trim_output("two lines\nhere", "drafts"),
+                         "two lines\nhere")
+
+    def test_a_listing_keeps_its_head(self):
+        text = "".join(f"line {n}\n" for n in range(2000))
+        out = watcher.trim_output(text, "chats")
+        self.assertIn("line 0", out)
+        self.assertNotIn("line 1999", out)
+        self.assertIn("trimmed", out)
+
+    def test_a_transcript_keeps_its_tail(self):
+        # `read` is chronological: the newest message is the last line, and
+        # dropping it would answer "what did she say" with last month.
+        text = "".join(f"line {n}\n" for n in range(2000))
+        out = watcher.trim_output(text, "read")
+        self.assertIn("line 1999", out)
+        self.assertNotIn("line 0\n", out)
+
+
+class LaneDriftTest(unittest.TestCase):
+    """When the watcher refuses to guess which lane a message belongs to.
+
+    Turns are answered in the order they were sent, not the order they
+    finish, so the last answer on screen is not always from the lane
+    stickiness points at. Guessing there sends "yes, go ahead" to the wrong
+    project -- or, on the wadraft lane, runs it as a command.
+    """
+
+    def state(self, sticky, posted):
+        return {"last_lane": sticky,
+                "posted": [{"lane": lane, "ts": ts} for lane, ts in posted]}
+
+    def test_the_lane_seen_last_is_the_newest_answer_before_that_message(self):
+        state = self.state("w", [("d", "10"), ("w", "30")])
+        self.assertEqual(watcher.last_lane_seen(state, "20"), "d")
+        self.assertEqual(watcher.last_lane_seen(state, "40"), "w")
+        self.assertIsNone(watcher.last_lane_seen(state, "05"))
+
+    def test_an_unprefixed_message_after_another_lanes_answer_is_declined(self):
+        state = self.state("w", [("d", "20")])
+        key, body, lane = watcher.route("send d12", state, TABLE, ts="30")
+        self.assertIsNone(key)
+        self.assertIsNone(lane)
+        self.assertEqual(body, "send d12")
+        # Declining must not move the sticky lane either -- the next message
+        # is ambiguous for exactly the same reason until it says otherwise.
+        self.assertEqual(state["last_lane"], "w")
+
+    def test_a_prefix_is_answered_during_the_same_drift(self):
+        state = self.state("w", [("d", "20")])
+        key, body, _lane = watcher.route("d: yes, go ahead", state, TABLE, ts="30")
+        self.assertEqual((key, body), ("d", "yes, go ahead"))
+        self.assertEqual(state["last_lane"], "d")
+
+    def test_the_usual_case_is_not_disturbed(self):
+        state = self.state("d", [("d", "20")])
+        key, _body, _lane = watcher.route("and the other file?", state,
+                                          TABLE, ts="30")
+        self.assertEqual(key, "d")
+
+    def test_a_message_typed_before_that_answer_landed_is_not_declined(self):
+        # It was sent while the previous answer was still the last thing on
+        # screen, so stickiness is exactly what the person meant.
+        state = self.state("w", [("d", "40")])
+        key, _body, _lane = watcher.route("send d12", state, TABLE, ts="30")
+        self.assertEqual(key, "w")
+
+    def test_nothing_answered_yet_means_nothing_to_be_confused_by(self):
+        key, _body, _lane = watcher.route("hello", {}, TABLE, ts="10")
+        self.assertEqual(key, "d")
+
+    def test_the_note_names_both_lanes_and_the_way_out(self):
+        state = self.state("w", [("d", "20")])
+        note = watcher.which_lane_note(state, TABLE, "30")
+        self.assertIn("[d]", note)
+        self.assertIn("[w]", note)
+        for prefix in ("d:", "w:", "vz:", "ym:"):
+            self.assertIn(prefix, note)
+
+    def test_a_posted_answer_is_marked_with_the_chats_high_water_mark(self):
+        state = {}
+        with unittest.mock.patch.object(watcher, "fetch_latest_timestamp",
+                                        lambda jid: "2026-09-23 14:00"):
+            watcher.mark_reply_posted(state, "d")
+        self.assertEqual(state["posted"],
+                         [{"lane": "d", "ts": "2026-09-23 14:00"}])
+
+    def test_marks_are_bounded(self):
+        state = {}
+        with unittest.mock.patch.object(watcher, "fetch_latest_timestamp",
+                                        lambda jid: "t"):
+            for _ in range(watcher.POSTED_MARKS + 5):
+                watcher.mark_reply_posted(state, "d")
+        self.assertEqual(len(state["posted"]), watcher.POSTED_MARKS)

@@ -29,12 +29,15 @@ read the usage after something has actually failed unexplained.
 ## The commands
 
 ```
-wadraft chats
+wadraft chats [--notes]
 wadraft drafts [--chat <name>] [--all]
 wadraft show <id>
 wadraft edit <id> "new text"
 wadraft send <id> [--reply|--no-reply] [--no-file]
 wadraft drop <id> [reason]
+wadraft say <name> "text" [--quote] [--attach F] [--gif] [--draft] [--raw]
+wadraft offers [<name>|<lane>] [--last] [--all]
+wadraft attach <id> <offer|path> [--gif] [--none]
 wadraft held [<name>]
 wadraft redraft <name> [-m N]
 wadraft who <name>
@@ -44,6 +47,7 @@ wadraft watch <jid|text> [--label L] [--mode draft|auto] [--lang ru] [--person N
                          [--days 14] [--no-brief]
 wadraft unwatch <name>
 wadraft brief <name> [--rebuild] [--days 60]
+wadraft briefs [--merge]
 wadraft mode <name> off|draft|auto
 wadraft lang <name> auto|ru|uk|en
 wadraft person <name> [--phone N] [--alias A] [--dm <jid>] [--from-chat <name>]
@@ -102,7 +106,19 @@ It takes a minute at watch time, and `watch` says how much it read. Afterwards
 it is the only look at what the drafts are being grounded in -- and
 `--rebuild` re-reads. A chat that was watched before this existed picks up a
 briefing on its next message; so does one whose briefing has aged past 120
-days. Dropping a chat drops its briefing.
+days. Dropping a chat drops its briefing -- unless the person has another
+identity still watched, in which case their memory stays with it.
+
+A memory belongs to a person, not to a JID. Somebody with two WhatsApp
+identities holds one conversation (`link`), so they hold one briefing: it is
+stored under their name, both chats read it, and a rebuild in either amends
+the same memory. `wadraft briefs` lists every memory with its owner and
+flags any stray per-identity one -- a chat watched before it was linked
+writes its own -- and `wadraft briefs --merge` folds the strays in, keeping
+every fact once and preferring the more recently updated line where two
+contradict. The watcher does the same pass on its own every twelve hours
+(`WHATSAPP_BRIEF_RECONCILE_HOURS`), and it costs nothing when there is
+nothing to fold.
 
 The briefing is background, not news: it is the chat as of the day it was
 read, and the drafting prompt says so.
@@ -127,6 +143,72 @@ sending, unless the change they asked for is trivially exact.
 Russian, `[ші] ` for Ukrainian, `[ai] ` for English), so an edit that changes
 the language re-tags correctly. It quote-replies when the draft says to;
 `--reply` / `--no-reply` overrides.
+
+## Files an agent made
+
+A chat's agent can produce a file -- a chart, a PDF, a cropped photo -- but it
+cannot send one. The watcher takes the file out of the reply, writes the path
+down as an *offer*, and sends the text alone; an autopilot chat can answer
+unattended and still not put a document in front of a friend. See the
+file-handoff skill for the convention.
+
+```
+wadraft offers              what is waiting, with handles (f3)
+wadraft offers vz --last    the newest file the vz project lane made
+wadraft attach d7 lane:vz   attach that one, whichever it turns out to be
+wadraft attach d7 f3        put it on the draft
+wadraft send d7             now it goes, text and file
+```
+
+`attach` also takes a plain path, since the user naming a file is the
+authorisation. `--none` takes the file back off. Open the file with Read
+before telling the user it is worth sending, exactly as with a draft's own
+attachment.
+
+## Writing first, with no draft to answer
+
+`wadraft say <name> "text"` sends a message into a watched chat that is not
+a reply to anything the watcher drafted. It records the message as a draft
+and marks it sent in one step, so it shows up in `wadraft drafts --all` like
+every other message that left this desk, and a send that fails leaves a
+pending draft to retry rather than nothing at all.
+
+`--quote` quotes their last message in that chat, `--attach` sends a file
+with it (an offer handle or a path), `--draft` queues it for the user to approve instead of sending now.
+The language and the `[ai]` tag are chosen the same way a drafted reply's
+are -- do not write either into the text.
+
+By default the text is ironed: put through that chat's own agent first -- the same model,
+briefing and history its drafts are written against, so a note typed in
+English reaches a Ukrainian chat in Ukrainian, in the register that chat is
+already using and under whatever the briefing says about writing to this
+person. It adds nothing the note does not say and looks nothing up. Both the
+typed words and the sent ones are printed, and a composing call that fails
+or declines sends the note as typed with the reason said out loud.
+
+That is the default because most notes reaching this desk are rough ones -- dictated in a hurry, in a language the chat is not held in. Pass `--raw` when the user gave you the exact sentence they want sent, or when you wrote it yourself in the chat's language: you are that agent already, and a second pass only risks wording that was already right. `WHATSAPP_SAY_IRON=0` turns the default off for good.
+
+Because it is on by default, read the user the *composed* text before sending: approving one sentence and sending another is not approval. `--draft` is the way to do that in one step -- queue it, read the composed text out, then `send`.
+
+This still needs the user's word first. Read the message out to them and
+wait, exactly as for a draft: `say` is a different route to the same act, not
+a lighter one.
+
+## The user's own route in: "w:"
+
+A message the user types in the self-chat prefixed `w:` is run as a wadraft
+command line directly by the watcher -- no model, no turn, no tokens:
+
+```
+w: drafts
+w: read Anna -n 10
+w: send d12
+```
+
+So when what they asked for is exactly one command, the useful answer is
+often the line to type rather than the output of running it yourself. The
+prefix sticks: their next message with no prefix is a wadraft command too,
+until they address something else.
 
 ## Reading what they actually said
 

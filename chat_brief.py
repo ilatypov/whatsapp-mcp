@@ -385,7 +385,7 @@ def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
 
 def build_brief(chat_jid, owner, audience, speaker_for, days=DEFAULT_DAYS,
                 db_path=None, path=None, log_path=None, describe=True,
-                now=None, store=True, fresh=False):
+                now=None, store=True, fresh=False, key=None):
     """Read the window, describe its attachments, summarize, store, return.
 
     A rebuild carries the chat's existing memory into the call unless `fresh`
@@ -394,11 +394,16 @@ def build_brief(chat_jid, owner, audience, speaker_for, days=DEFAULT_DAYS,
     of January, and without the carry everything learned in September would be
     lost for no reason other than that nobody repeated it.
 
+    The window read is this chat's own, but the memory amended and stored is
+    the person's (`key`, see key_for): one of somebody's two identities being
+    the one that happens to go stale must not fork their memory in two.
+
     Returns the stored record, or a record with an empty text and a `reason`
     when there was nothing to read or the summarizing call failed -- the
     caller decides whether that is worth telling anyone about.
     """
-    previous = None if fresh else (get_brief(chat_jid, path) or {})
+    key = key or chat_jid
+    previous = None if fresh else (get_brief(key, path) or {})
     prior_text = (previous or {}).get("text", "")
     rows, used = fetch_for_brief(chat_jid, days, db_path=db_path, now=now)
     built_at = (now or datetime.now(timezone.utc)).isoformat()
@@ -432,5 +437,194 @@ def build_brief(chat_jid, owner, audience, speaker_for, days=DEFAULT_DAYS,
         record["first_built_at"] = (previous or {}).get("first_built_at") \
             or (previous or {}).get("built_at")
     if store:
-        save_brief(chat_jid, record, path)
+        save_brief(key, record, path)
     return record
+
+
+# ---------------------------------------------------------------------------
+# One memory per person, not per JID.
+#
+# WhatsApp is migrating people from number JIDs to LIDs, and during the switch
+# the same human writes from two identities with two rows in the message
+# store. The roster already links them (friends.Roster.identity_chats), and
+# the watcher already reads their history as one thread and resumes one
+# session across both -- but a briefing was keyed by JID, so each identity
+# quietly kept its own memory. The half a person's facts that happened to be
+# established in the dormant identity were then invisible in the live one.
+#
+# So a briefing is keyed by the person when the roster names one, and a
+# reconciliation pass folds any stray per-JID memory into that key. It runs
+# on a timer rather than once at migration time because the strays keep
+# coming: a chat watched before it is linked to its person starts its own
+# memory, and adding a third identity would otherwise start a third.
+
+PERSON_PREFIX = "person:"
+MERGE_WORDS = _env_int("WHATSAPP_BRIEF_MERGE_WORDS", BRIEF_WORDS)
+
+MERGE_PROMPT = """Below are {count} separate memories of the same person, {audience}, written from separate WhatsApp threads. WhatsApp gave them more than one identity, so the same conversation was recorded twice; these are not two people.
+
+Fold them into one memory. Rules:
+
+- Keep every fact, once. A fact that appears in more than one memory is written once, in whichever wording is more specific.
+- Keep the wording of a line you are carrying through -- re-phrasing a memory is how it decays.
+- When two lines contradict each other, prefer the one from the more recently updated memory and say what it says; do not record both, and do not invent a reconciliation.
+- Keep the weight each fact already carries, raising it only when the other memory shows it matters more.
+- Do not add anything that is not in one of the memories below.
+
+{weights}
+
+At most {words} words in total. If that binds, drop the lowest weights first -- never a [3] line to make room for a [1].
+
+Output only the memory lines.
+
+{blocks}"""
+
+
+def key_for(chat_jid, person=""):
+    """Where this chat's memory lives: the person's key, or its own JID.
+
+    Falling back to the JID matters -- a group, or a chat nobody has linked
+    to a person yet, still gets a memory, and it is the same key it had
+    before any of this existed.
+    """
+    who = (person or "").strip().lower()
+    return f"{PERSON_PREFIX}{who}" if who else chat_jid
+
+
+def person_groups(roster):
+    """(key, label, jids) for each human in the roster, people first.
+
+    Duck-typed on the roster rather than imported, so this module still knows
+    nothing about the roster file's shape.
+    """
+    groups = {}
+    for chat in roster.chats.values():
+        key = key_for(chat.jid, chat.person)
+        label = chat.person.strip() if chat.person.strip() else chat.label
+        groups.setdefault(key, [label, []])[1].append(chat.jid)
+    return [(key, label, sorted(jids)) for key, (label, jids) in groups.items()]
+
+
+def merge_texts(texts):
+    """Fold memories into one without a model: dedupe, keep the best weight.
+
+    The fallback when the merging call fails or is not wanted. It cannot
+    resolve a contradiction -- it keeps both lines -- but it never loses a
+    fact and never invents one, which is the property that matters when the
+    alternative is throwing one of the two memories away.
+    """
+    best = {}
+    order = []
+    for text in texts:
+        for weight, fact in parse_weighted(text):
+            norm = re.sub(r"\W+", " ", fact.lower()).strip()
+            if norm in best:
+                best[norm] = (max(best[norm][0], weight), best[norm][1])
+                continue
+            best[norm] = (weight, fact)
+            order.append(norm)
+    facts = [best[n] for n in order]
+    facts.sort(key=lambda wf: -wf[0])
+    return prune(render_weighted(facts), MERGE_WORDS)
+
+
+def merge_briefs(records, audience, model=None, timeout=CLAUDE_TIMEOUT,
+                 words=None, log_path=None, now=None):
+    """One record out of several, oldest memory first, newest amending it.
+
+    Returns None when there is nothing to merge. A failed model call falls
+    back to merge_texts rather than to one of the inputs: losing a memory is
+    the failure this whole pass exists to stop.
+    """
+    live = [r for r in records if (r or {}).get("text", "").strip()]
+    if not live:
+        return None
+    live.sort(key=lambda r: r.get("built_at") or "")
+    if len(live) == 1:
+        return dict(live[0])
+    words = words or MERGE_WORDS
+    blocks = "\n\n".join(
+        f"MEMORY {i + 1} (last updated {r.get('built_at', '')[:10]}, "
+        f"{r.get('messages', 0)} messages):\n{r['text'].strip()}"
+        for i, r in enumerate(live))
+    prompt = MERGE_PROMPT.format(count=len(live), audience=audience,
+                                 weights=WEIGHT_RULES.format(owner="the owner"),
+                                 words=words, blocks=blocks)
+    text = None
+    try:
+        result = subprocess.run(
+            ["claude", "-p", "--model", model or CLAUDE_MODEL,
+             "--output-format", "json"],
+            input=prompt, capture_output=True, text=True, timeout=timeout,
+        )
+        payload = json.loads(result.stdout)
+        if result.returncode == 0 and not payload.get("is_error"):
+            text = (payload.get("result") or "").strip() or None
+    except (subprocess.TimeoutExpired, FileNotFoundError, ValueError):
+        text = None
+    how = "merged"
+    if not text:
+        text = merge_texts([r["text"] for r in live])
+        how = "stitched"
+        if log_path:
+            _log(log_path, "brief: merging call failed, stitched instead")
+    firsts = [r.get("first_built_at") or r.get("built_at") for r in live
+              if r.get("first_built_at") or r.get("built_at")]
+    record = {
+        "text": prune(text, words),
+        "days": max((r.get("days") or 0) for r in live),
+        "messages": sum((r.get("messages") or 0) for r in live),
+        "chars": sum((r.get("chars") or 0) for r in live),
+        "oldest": min((r.get("oldest") or "9999") for r in live),
+        "newest": max((r.get("newest") or "") for r in live),
+        "built_at": (now or datetime.now(timezone.utc)).isoformat(),
+        "generation": max((r.get("generation") or 1) for r in live) + 1,
+        "carried": True,
+        "merged": how,
+    }
+    if firsts:
+        record["first_built_at"] = min(firsts)
+    return record
+
+
+def reconcile(groups, path=None, log_path=None, model=None, apply=True,
+              now=None):
+    """Hold each person to one memory. Returns what it did, per person.
+
+    `groups` is what person_groups returns. A person whose memory already
+    sits under their key alone is untouched and costs nothing -- the model is
+    only called when there are actually two memories to fold, which after the
+    first pass is rare.
+    """
+    briefs = load_briefs(path)
+    actions = []
+    for key, label, jids in groups:
+        strays = [j for j in jids if j != key and briefs.get(j)]
+        if not strays:
+            continue
+        held = briefs.get(key)
+        records = ([held] if held else []) + [briefs[j] for j in strays]
+        live = [r for r in records if (r or {}).get("text", "").strip()]
+        how = "moved" if len(live) <= 1 else "merged"
+        if not apply:
+            actions.append({"key": key, "label": label, "from": strays,
+                            "action": how})
+            continue
+        merged = merge_briefs(records, label, model=model, log_path=log_path,
+                              now=now)
+        if merged is None:
+            # Nothing but empty records: drop the strays, keep the key clean.
+            for j in strays:
+                drop_brief(j, path)
+            actions.append({"key": key, "label": label, "from": strays,
+                            "action": "dropped"})
+            continue
+        save_brief(key, merged, path)
+        for j in strays:
+            drop_brief(j, path)
+        actions.append({"key": key, "label": label, "from": strays,
+                        "action": merged.get("merged", how), "record": merged})
+        if log_path:
+            _log(log_path, f"brief: {how} {len(strays) + (1 if held else 0)} "
+                           f"memories of {label} into {key}")
+    return actions

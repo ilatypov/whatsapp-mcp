@@ -25,6 +25,15 @@ every prompt. A single turn can have them back by being prefixed "mcp:",
 which is the only way to reach a connector with no local equivalent
 (Calendar, Wolfram, Courtroom5).
 
+Not every message is a prompt. A message prefixed "w:" is a wadraft command
+line, run as typed with no model behind it at all (see run_wadraft) -- the
+review desk reached directly, because a turn spent on a session that would
+only have run the same command is a turn wasted. A message prefixed with a
+project's letters goes to that project's own resumed session instead (see
+lanes.py). Both are sticky, and route() declines to guess which one an
+unprefixed message belongs to when the last answer the user saw came from a
+different lane than the sticky one.
+
 Replies are prefixed "[claude] " and that prefix is used to make sure the
 watcher never reacts to its own messages (self-chat is always is_from_me=1,
 so that flag alone can't distinguish prompt from reply). The bridge records
@@ -45,10 +54,13 @@ import json
 import os
 import re
 import select
+import shlex
 import subprocess
+import sys
 import time
 
 import auth_alert
+import file_offers
 import lane_runner
 import lanes
 import usage_budget
@@ -69,6 +81,7 @@ from wa_watcher_common import (
     extract_attachment,
     fetch_ai_reply_for_question,
     fetch_deleted_messages,
+    fetch_latest_timestamp,
     fetch_message_by_id,
     fetch_new_messages,
     load_state as _load_state,
@@ -131,6 +144,25 @@ AFFIRMATIVE_RE = re.compile(
 # Hard technical block on privilege escalation, independent of any standing
 # Bash allowlist -- prompt-only restrictions proved unreliable earlier.
 SUDO_DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
+
+# The wadraft lane: "w: send d12" is the command line, run as typed. No model
+# sits in front of it -- the whole point is to reach the review desk without
+# spending a turn on a session that would only have run the same command.
+WADRAFT_BIN = os.path.join(PROJECT_DIR, "bin", "wadraft")
+# Most subcommands are a file read and print. Three build a briefing, which is
+# a `claude -p` of their own, so the ceiling has to clear that.
+WADRAFT_TIMEOUT = 600
+WADRAFT_SLOW = ("brief", "briefs", "redraft")
+# Its output is read on a phone, so a long one is trimmed rather than sent
+# whole. Which end to keep depends on the command: a transcript's newest line
+# is its last, a listing's most important line is its first.
+WADRAFT_MAX_CHARS = 3000
+WADRAFT_TAIL_COMMANDS = ("read", "held")
+
+# How many "lane X answered, and here is what the chat looked like after it"
+# marks to keep. Only the newest one older than a given message is ever read,
+# so this is just enough history to survive a few turns answered out of order.
+POSTED_MARKS = 20
 
 # Every direct turn runs --strict-mcp-config; this prefix buys one that does
 # not. Deliberately not sticky and deliberately not a lane: it is a property
@@ -364,6 +396,13 @@ LANE_GENERATED_FILE_RULE = (
     "the user can keep it, move it or delete it without asking where it "
     "went. If something really is a throwaway and you would rather it did "
     "not land in a working tree at all, " + ATTACH_DIR + " is there for it. "
+    "Say the path on a line of its own -- 'FILE: /absolute/path  (what it "
+    "is)' -- when the file might later belong in somebody else's chat: that "
+    "line is written down as an offer, and `wadraft attach <draft> <offer>` "
+    "is how the user puts it there -- `wadraft offers <lane> --last` finds "
+    "the newest one a lane made, and `lane:<prefix>` names it wherever an "
+    "offer handle goes. ATTACH: uploads to the user's own chat "
+    "and stays the way to show them something; it cannot reach anyone else's."
 )
 
 
@@ -390,7 +429,14 @@ DRAFTS_RULE = (
     "Reach for the database only for what wadraft has no subcommand for -- "
     "searching far back, a chat nobody watches -- and take the JID from "
     "`wadraft chats` or `wadraft who` when you do, rather than matching "
-    "names in SQL yourself. "
+    "names in SQL yourself. `wadraft say <name> \"text\"` is how you write "
+    "into one of those chats without a draft to answer -- it queues the "
+    "message and sends it in one step, so the queue still records what went "
+    "out. The user has the same command without you: a message they prefix "
+    "\"" + lanes.WADRAFT_PREFIX + ":\" is run as a wadraft command line "
+    "directly by the watcher, no model involved -- so if what they want is "
+    "one command, it is fair to answer with the line to type rather than "
+    "running it yourself. "
 )
 
 
@@ -470,7 +516,10 @@ def load_state():
     state.setdefault("history", [])
     # Which lane an unprefixed message belongs to. Typing "vz:" once
     # sticks, so a follow-up question is just a follow-up question.
-    state.setdefault("last_lane", "d")
+    state.setdefault("last_lane", lanes.DIRECT_PREFIX)
+    # Which lane each answer came from, and what the chat's newest timestamp
+    # was once it landed -- see mark_reply_posted.
+    state.setdefault("posted", [])
     return state
 
 
@@ -927,7 +976,127 @@ def split_mcp_escape(text):
     return False, (text or "")
 
 
-def route(content, state, lane_table):
+def run_wadraft(body, on_progress=None):
+    """One turn on the wadraft lane: the message after "w:" *is* the argv.
+
+    No model runs here and nothing is sent to one -- this is the review desk
+    reached directly, which is the whole point of the prefix. An unparsable
+    or unknown command is not caught in advance either: wadraft's own
+    argparse prints the usage, and that usage is a better answer than
+    anything this function could write about it.
+
+    The text comes back fenced because WhatsApp would otherwise read the
+    underscores in a JID and the asterisks in a listing as markup and eat
+    them.
+    """
+    text = (body or "").strip()
+    # A bare "w:" is the question the queue is usually asked.
+    if not text:
+        text = "drafts"
+    try:
+        argv = shlex.split(text)
+    except ValueError:
+        # An odd number of quotes. Falling back to a plain split is better
+        # than an error about quoting: the command still runs, just with the
+        # quote characters in it, and wadraft says what it made of them.
+        argv = text.split()
+    if not argv:
+        argv = ["drafts"]
+    if on_progress and argv[0] in WADRAFT_SLOW:
+        on_progress(f"running wadraft {argv[0]} -- it builds a briefing, so give it a minute")
+    try:
+        proc = subprocess.run([sys.executable, WADRAFT_BIN] + argv,
+                              cwd=PROJECT_DIR, capture_output=True, text=True,
+                              timeout=WADRAFT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return f"(wadraft {argv[0]} is still running after {WADRAFT_TIMEOUT}s -- gave up waiting)"
+    except Exception as e:
+        return f"(could not run wadraft: {e})"
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    # die() prints to stdout and exits 1, argparse prints to stderr and exits
+    # 2, so both streams matter and neither alone is "the error".
+    text = "\n\n".join(part for part in (out, err) if part) or "(no output)"
+    return "```\n" + trim_output(text, argv[0]) + "\n```"
+
+
+def saved_attachment(msg_id, media_type):
+    """Download a file sent with a "w:" command and return " --attach <path>".
+
+    A file attached to a wadraft command is only ever meant as its argument,
+    so it is appended to the command line rather than described: a photo to
+    forward is a path, not a sentence about what is in the photo.
+    """
+    try:
+        dl = download_media(msg_id, CHAT_JID)
+    except Exception as e:
+        log(f"wadraft lane: download of {media_type} failed: {e}")
+        return ""
+    if not dl.get("success"):
+        log(f"wadraft lane: download of {media_type} failed: {dl.get('message')}")
+        return ""
+    return f" --attach {shlex.quote(dl['path'])}"
+
+
+def trim_output(text, command):
+    """Cut long wadraft output down to one readable message.
+
+    Which end survives is a fact about the command: `read` and `held` are
+    chronological, so the newest lines are at the bottom and the top is what
+    to drop; everything else leads with what matters.
+    """
+    if len(text) <= WADRAFT_MAX_CHARS:
+        return text
+    if command in WADRAFT_TAIL_COMMANDS:
+        cut = text[-WADRAFT_MAX_CHARS:]
+        return f"(... {len(text) - len(cut)} characters above this trimmed)\n" + cut
+    cut = text[:WADRAFT_MAX_CHARS]
+    return cut + f"\n(... {len(text) - len(cut)} more characters trimmed)"
+
+
+def lane_tag(key, lane):
+    """The tag a reply from this lane carries, "" for the direct one.
+
+    The direct lane is the chat's default and already wears "[claude] ", so
+    tagging it too would only add noise -- but every other lane has to say
+    which one answered, wadraft included, because that is what makes the
+    drift check below legible to the person reading it.
+    """
+    if lane is not None:
+        return f"{lane.tag} "
+    if key == lanes.WADRAFT_PREFIX:
+        return f"[{lanes.WADRAFT_PREFIX}] "
+    return ""
+
+
+def mark_reply_posted(state, key):
+    """Record which lane spoke last, and what the chat looked like after it.
+
+    The watermark is the whole chat's newest timestamp at this instant, so a
+    message that arrives later can be told from one that was already typed
+    when this reply landed. That distinction is the one route() needs: a
+    message typed *after* seeing a [d] answer means it, even if stickiness
+    says otherwise.
+    """
+    marks = state.setdefault("posted", [])
+    marks.append({"lane": key, "ts": fetch_latest_timestamp(CHAT_JID)})
+    del marks[:-POSTED_MARKS]
+
+
+def last_lane_seen(state, ts):
+    """Which lane's output was the last thing in the chat when `ts` was typed.
+
+    None when nothing was: a fresh state file, or a message from before the
+    first reply this watcher ever posted.
+    """
+    seen = None
+    for mark in state.get("posted", []):
+        if str(mark.get("ts") or "") < str(ts):
+            seen = mark.get("lane")
+    return seen
+
+
+def route(content, state, lane_table, ts=None):
     """Decide which lane a message belongs to: (key, body, lane).
 
     An explicit "vz:" both routes this message and sticks, so the follow-up
@@ -935,13 +1104,36 @@ def route(content, state, lane_table):
     Anything unaddressed goes wherever the last one did -- and keeps its text
     verbatim, because "https://example.com" and "note: buy milk" are not
     lanes and must not be silently beheaded. `lane` is None for the direct
-    lane, which has no directory and no session of its own.
+    lane, which has no directory and no session of its own, and for the
+    wadraft lane, which has no model.
+
+    Stickiness has one blind spot, and (None, text, None) is this function
+    refusing to guess in it. Turns are answered in the order they were sent,
+    not in the order they finished, so a slow [d] turn can post its answer
+    after a "w:" message has already been typed. The person then writes the
+    next thing while looking at a [d] answer, and the sticky lane -- w --
+    is not the one they are talking to. Whenever the last output they saw
+    came from a different lane than the one stickiness points at, the answer
+    is a prefix, not a guess.
     """
     key, body = lanes.split_prefix(content or "", lane_table)
     if key is None:
-        key, body = state.get("last_lane", "d"), (content or "")
+        sticky = state.get("last_lane", lanes.DIRECT_PREFIX)
+        if ts is not None and (last_lane_seen(state, ts) or sticky) != sticky:
+            return None, (content or ""), None
+        key, body = sticky, (content or "")
     state["last_lane"] = key
     return key, body, lane_table.get(key)
+
+
+def which_lane_note(state, lane_table, ts):
+    """What to say instead of guessing. Costs no turn and no tokens."""
+    seen = last_lane_seen(state, ts) or lanes.DIRECT_PREFIX
+    sticky = state.get("last_lane", lanes.DIRECT_PREFIX)
+    return (f"Which lane? The last answer here came from [{seen}], but your "
+            f"last addressed message went to [{sticky}] -- so I am not "
+            f"guessing where this one belongs. Put a prefix on it: "
+            f"{lanes.prefix_menu(lane_table)}.")
 
 
 def media_note(msg_id, media_type, filename, timeout=120):
@@ -1123,24 +1315,47 @@ def main():
                     # takes hold without restarting the watcher.
                     lane_table = lanes.load_lanes()
                     with_mcp, content = split_mcp_escape(content)
-                    key, body, lane = route(content, state, lane_table)
+                    key, body, lane = route(content, state, lane_table, ts)
+                    if key is None:
+                        # Not answered, not guessed at, and not a turn: see
+                        # route(). The nudge is deliberately not marked as a
+                        # lane's answer, so the next unprefixed message is
+                        # declined for the same reason rather than reading
+                        # this one as the lane that spoke last.
+                        note = which_lane_note(state, lane_table, ts)
+                        try:
+                            send_reply(note, reply_to_message_id=msg_id)
+                        except Exception as e:
+                            log(f"Failed to send lane prompt: {e}")
+                        log(f"New message [{msg_id}] -> unrouted: {note}")
+                        state["last_timestamp"] = ts
+                        save_state(state)
+                        continue
                     if with_mcp and lane is not None:
                         # A lane's resident was started strict and cannot
                         # be talked out of it mid-life, so an escaped turn is
                         # answered here instead. The answer then lives in the
                         # direct history, so the stickiness follows it: a
                         # follow-up question belongs where the answer is.
-                        key, lane = "d", None
+                        key, lane = lanes.DIRECT_PREFIX, None
                         state["last_lane"] = key
-                    tag = f"{lane.tag} " if lane else ""
+                    tag = lane_tag(key, lane)
 
-                    prompt = body
-                    quoted_note = resolve_quoted_message(quoted_message_id)
-                    if quoted_note:
-                        prompt = f"{quoted_note}{prompt}".strip()
-                    if has_media:
-                        note = media_note(msg_id, media_type, filename)
-                        prompt = f"{note}\n{prompt}".strip()
+                    if key == lanes.WADRAFT_PREFIX:
+                        # Nothing here reads a description, so nothing pays
+                        # for one: an attachment is downloaded and its path
+                        # handed back, which is what `--attach` wants anyway.
+                        if has_media:
+                            body += saved_attachment(msg_id, media_type)
+                        prompt = body
+                    else:
+                        prompt = body
+                        quoted_note = resolve_quoted_message(quoted_message_id)
+                        if quoted_note:
+                            prompt = f"{quoted_note}{prompt}".strip()
+                        if has_media:
+                            note = media_note(msg_id, media_type, filename)
+                            prompt = f"{note}\n{prompt}".strip()
 
                     log(f"New message [{msg_id}] -> {key}"
                         f"{' +mcp' if with_mcp else ''}: {prompt[:200]}")
@@ -1172,7 +1387,12 @@ def main():
                                         f"picked up {len(extra)} more mid-turn")
                         return extra
 
-                    if lane is not None:
+                    if key == lanes.WADRAFT_PREFIX:
+                        # Straight to the CLI: no session, no history, no
+                        # rate footer, because nothing was spent on a model.
+                        rate_note = None
+                        reply = run_wadraft(body, on_progress)
+                    elif lane is not None:
                         # A lane's footer is added by the runner itself,
                         # after its session has produced the text, so none of
                         # it reaches the session either way.
@@ -1188,8 +1408,19 @@ def main():
                     # past it below, so nothing needs to remember it.
                     answered.discard(msg_id)
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)
+                    # A FILE: line names a file without sending it. Here the
+                    # reader is the owner, who can open a path, so the line
+                    # stays in the reply -- it is only written down as well,
+                    # so `wadraft attach` can put it in somebody else's chat
+                    # later without the agent reaching into that chat itself.
+                    for _path, _note in file_offers.parse(reply_text):
+                        try:
+                            file_offers.offer(_path, f"lane:{key}", key,
+                                              f"the {key} lane", _note)
+                        except Exception as e:
+                            log(f"Could not record the offered file {_path}: {e}")
 
-                    if lane is None:
+                    if key == lanes.DIRECT_PREFIX:
                         state["pending_sudo_confirmation"] = (
                             "reply go to allow this command" in reply_text.lower()
                         )
@@ -1214,11 +1445,13 @@ def main():
                             f"{reply_text[:200]} attach={attach_path} -> {result}")
                     except Exception as e:
                         log(f"Failed to send reply: {e}")
+                    mark_reply_posted(state, key)
 
                     # A lane needs none of what follows: its own session
                     # holds the history and compacts it (see lane_runner),
-                    # so there is nothing here to bound.
-                    if lane is not None:
+                    # so there is nothing here to bound. Neither does the
+                    # wadraft lane, which has no history at all.
+                    if key != lanes.DIRECT_PREFIX:
                         state["last_timestamp"] = ts
                         save_state(state)
                         continue

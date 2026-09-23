@@ -32,18 +32,18 @@ import re
 import subprocess
 import time
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import auth_alert
 import chat_brief
 import drafts
+import file_offers
 import friends
 import usage_budget
 from friends import is_ai_message, load_roster
 from wa_watcher_common import (
     PROJECT_DIR,
     ATTACH_DIR,
-    ATTACH_INSTRUCTIONS,
     AUTHORING_INSTRUCTIONS,
     AUTHORING_TOOLS,
     DB_PATH,
@@ -131,6 +131,12 @@ NOTIFY = os.environ.get("WHATSAPP_FRIENDS_NOTIFY", "1").strip() not in ("0", "no
 # later prompt (chat_brief.py). Off, the watcher starts blind on a chat added
 # without `wadraft brief`.
 AUTOBRIEF = os.environ.get("WHATSAPP_FRIENDS_AUTOBRIEF", "1").strip() not in ("0", "no", "off")
+
+# How often the briefings are held to one memory per person rather than one
+# per JID (chat_brief.reconcile). On a timer rather than at startup alone,
+# because a stray memory is made by ordinary use: a chat watched before it is
+# linked to its person spends the meantime writing its own.
+RECONCILE_HOURS = float(os.environ.get("WHATSAPP_BRIEF_RECONCILE_HOURS", "12") or 12)
 
 OWNER = os.environ.get("WHATSAPP_FRIENDS_OWNER", "").split("/")[0].strip() \
     or os.environ.get("WHATSAPP_FAMILY_OWNER", "").split("/")[0].strip() \
@@ -428,6 +434,43 @@ def maybe_fetch_referenced_media(chat, content, history_pairs, limit=2):
             + "\n".join(notes) + "\n")
 
 
+def brief_key(chat):
+    """Where this chat's memory lives -- the person's, when it names one."""
+    return chat_brief.key_for(chat.jid, chat.person)
+
+
+def reconcile_briefs(roster, state):
+    """Fold any per-JID memory into its person's, now and then.
+
+    Cheap when there is nothing to do: it reads the briefs file and stops.
+    The model is only called when a person actually holds two memories.
+    """
+    if not AUTOBRIEF:
+        return
+    last = state.get("briefs_reconciled_at") or ""
+    now = datetime.now(timezone.utc)
+    if last:
+        try:
+            when = datetime.fromisoformat(last)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if (now - when) < timedelta(hours=RECONCILE_HOURS):
+                return
+        except ValueError:
+            pass
+    try:
+        actions = chat_brief.reconcile(chat_brief.person_groups(roster),
+                                       log_path=LOG_PATH)
+    except Exception as e:
+        log(f"Could not reconcile briefings: {e}")
+        return
+    state["briefs_reconciled_at"] = now.isoformat()
+    save_state(state)
+    for act in actions:
+        log(f"Briefing {act['action']} for {act['label']}: "
+            f"{', '.join(act['from'])} -> {act['key']}")
+
+
 def ensure_brief(roster, chat, audience):
     """Build this chat's briefing if it has none, or if the one it has is old.
 
@@ -437,7 +480,7 @@ def ensure_brief(roster, chat, audience):
     """
     if not AUTOBRIEF:
         return
-    record = chat_brief.get_brief(chat.jid)
+    record = chat_brief.get_brief(brief_key(chat))
     if record and not chat_brief.is_stale(record):
         return
     why = "no briefing yet" if not record else "briefing has gone stale"
@@ -446,7 +489,7 @@ def ensure_brief(roster, chat, audience):
         built = chat_brief.build_brief(
             chat.jid, OWNER, audience,
             lambda sender, mine: speaker_name(roster, chat, sender, mine),
-            log_path=LOG_PATH,
+            log_path=LOG_PATH, key=brief_key(chat),
         )
     except Exception as e:
         log(f"Could not brief {chat.label}: {e}")
@@ -523,16 +566,21 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     if chat.kind == "group":
         audience_note += " " + GROUP_NOTE.format(owner=OWNER)
     chat_note = f"About this conversation: {chat.notes}" if chat.notes else ""
-    brief = chat_brief.brief_note(chat.jid)
+    brief = chat_brief.brief_note(brief_key(chat))
     tools_note = (
         f"You can look up bus and train times from a local copy of the "
         f"timetables. {TRANSIT_INSTRUCTIONS} {RAIL_INSTRUCTIONS}{HOME_NOTE} "
         f"When transit is not the answer, you can hand over a ride link with "
         f"the trip filled in. {ride_instructions(['lyft', 'uber'])}"
         f"{RIDE_HOME_NOTE}\n\n"
-        f"You can also attach a file to the reply. {ATTACH_INSTRUCTIONS} "
-        f"Attach only when the file is part of the answer, never as "
-        f"decoration. {AUTHORING_INSTRUCTIONS}\n\n"
+        f"You can make a file -- a chart, a diagram, a PDF -- but you cannot "
+        f"send one: handing somebody a document is {OWNER}'s to do, not "
+        f"yours, and this chat may be answering unattended. Offer it instead, "
+        f"on a line of its own: 'FILE: /absolute/path  (what it is)'. That "
+        f"line is taken out of the reply and shown to {OWNER}, who attaches it "
+        f"if they agree; the rest of your answer goes as it is, so write it to "
+        f"stand on its own without the file. Offer one only when the file is "
+        f"part of the answer, never as decoration. {AUTHORING_INSTRUCTIONS}\n\n"
         f"You cannot read {OWNER}'s mail or calendar from here and you have no "
         f"access to their other chats -- if answering would need any of that, "
         f"say what you'd need rather than guessing, or output SKIP and let "
@@ -623,6 +671,120 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     return out, (session_id, resumed)
 
 
+COMPOSE_PROMPT = """You are putting {owner}'s own words into a WhatsApp message to {audience}. {owner} typed the note below and it goes out over their name, tagged as machine-written. Your job is to render that note as the message -- not to answer it, not to decide anything it leaves open, and not to improve on what it decides.
+
+{chat_note}
+{brief_note}
+Recent history of this conversation (oldest first):
+{history}
+
+The note {owner} typed:
+\"\"\"
+{text}
+\"\"\"
+
+Render it as the message to send:
+
+- Say everything the note says, and nothing it does not. No new fact, no promise, no date, no number that is not in the note or in the history above. If the note refers to something you would have to look up, keep its wording rather than filling the detail in.
+- {language_note} Getting this wrong is worse than clumsy wording: the tag it is signed with is chosen from its language.
+- Write it the way this conversation is written -- the register {owner} uses with this person, their sentence length, their habits of greeting and signing off. What the briefing says about how to write to them outranks your own taste: if it says short simple lines, write short simple lines.
+- Keep it the length the note implies. A one-line note is a one-line message.
+- Do not sign it or tag it. The sender does that.
+
+Output ONLY the message, plain text, no markdown, nothing else.
+
+If the note is not something to send at all -- a question aimed at you, an instruction you cannot carry out -- output exactly: SKIP"""
+
+
+def compose_owner_message(roster, chat, text, language=""):
+    """Put the owner's own note into this chat's language and voice.
+
+    `wadraft say` sends what it is handed, which is right when the words were
+    chosen for the person reading them and wrong when they were typed in a
+    hurry in the wrong language. This runs the note through the same model,
+    the same briefing and the same history the chat's drafts are written
+    against, so a line typed in English reaches a Ukrainian chat in Ukrainian
+    and in the register that chat is already using.
+
+    Deliberately stateless: it never resumes or stores the chat's session.
+    The note is the owner's, not an answer to anything, and a composing turn
+    folded into the reply session would leave that transcript believing it
+    had written it.
+
+    Returns (message, error). The message is None when the model declined or
+    the call failed, and the caller sends the note as typed instead -- an
+    unpolished message is a smaller loss than no message.
+    """
+    audience = chat.label if chat.kind == "dm" else f"the group \"{chat.label}\""
+    if language:
+        language_note = (f"Write it in {language}, whatever language the note "
+                         f"was typed in.")
+    else:
+        language_note = ("Write it in the language this conversation is "
+                         "actually held in -- match what the people in it "
+                         "write, including which of Russian and Ukrainian.")
+    pairs = fetch_linked_history(roster, chat, "9999-12-31", HISTORY_LIMIT)
+    prompt = COMPOSE_PROMPT.format(
+        owner=OWNER, audience=audience, text=text,
+        chat_note=f"About this conversation: {chat.notes}" if chat.notes else "",
+        brief_note=chat_brief.brief_note(brief_key(chat)),
+        history=format_history(roster, chat, pairs),
+        language_note=language_note,
+    )
+    try:
+        result = subprocess.run(
+            ["claude", "-p", "--model", CLAUDE_MODEL,
+             # No tools it could answer *with*: this turn rewrites a note, and
+             # a lookup here would be a fact the owner did not type.
+             "--allowedTools", "", "--disallowedTools", DISALLOWED_TOOLS,
+             "--output-format", "json"],
+            input=prompt, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"the composing call timed out after {CLAUDE_TIMEOUT}s"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        payload = None
+    if result.returncode != 0 or payload is None or payload.get("is_error"):
+        reason = (payload or {}).get("result") or result.stderr.strip()[:200] \
+            or "no output"
+        return None, f"the composing call failed: {reason}"
+    usage_budget.record(chat.jid, payload.get("total_cost_usd"), kind="say")
+    out = friends.strip_ai_tag((payload.get("result") or "").strip())
+    if not out or out.upper().startswith("SKIP"):
+        return None, "the model read the note as something other than a message to send"
+    return out, ""
+
+
+def invalidate_session(roster, chat):
+    """Forget the resumable session of every identity of this chat.
+
+    A message the owner sends by hand is not in that session's transcript,
+    and a resumed turn is told only what newly arrived -- so the next reply
+    would be written by a session that never saw it. Dropping the session
+    costs one full prompt and buys a turn that reads the message off the
+    history like everything else.
+
+    Done twice on purpose, because this runs in `wadraft`, not in the
+    watcher. The state file is cleared for a watcher that is stopped or
+    about to start; a request is left in the drafts file for one that is
+    running, since that process holds its own copy of the state in memory
+    and would write the session straight back.
+    """
+    state = load_state()
+    chats = state.get("chats") or {}
+    touched = False
+    for c in roster.identity_chats(chat):
+        drafts.request_session_drop(c.jid)
+        cursor = chats.get(c.jid)
+        if cursor and cursor.pop("session", None):
+            touched = True
+    if touched:
+        save_state(state)
+    return touched
+
+
 def should_quote(chat, trigger_ts):
     """Whether the reply should be a WhatsApp quote-reply of the message.
 
@@ -640,6 +802,24 @@ def should_quote(chat, trigger_ts):
     ).fetchone()
     con.close()
     return bool(row and row[0])
+
+
+def notify_offers(chat_label, offered):
+    """Tell the self-chat a file is waiting to be released, with the command
+    that releases it. An offer nobody is told about is a file nobody sends."""
+    if not (NOTIFY and NOTIFY_JID) or not offered:
+        return
+    lines = [f"{chat_label}'s agent made a file, not sent:"]
+    for o in offered:
+        lines.append(f"{o['id']}  {o['name']}")
+        if o.get("note"):
+            lines.append(f"  {o['note'][:120]}")
+    lines.append("send it with: wadraft attach <draft> "
+                 f"{offered[0]['id']}  then wadraft send <draft>")
+    try:
+        _send_reply(NOTIFY_JID, NOTIFY_PREFIX, "\n".join(lines))
+    except Exception as e:
+        log(f"Could not notify the self-chat about the offer: {e}")
 
 
 def notify_owner(record, reason=""):
@@ -673,9 +853,9 @@ def handle_message(roster, chat, row, cursor):
     audience = chat.label if chat.kind == "dm" else f"the group \"{chat.label}\""
     who = message_speaker(roster, chat, msg_id, is_from_me)
 
-    brief_before = (chat_brief.get_brief(chat.jid) or {}).get("built_at")
+    brief_before = (chat_brief.get_brief(brief_key(chat)) or {}).get("built_at")
     ensure_brief(roster, chat, audience)
-    if (chat_brief.get_brief(chat.jid) or {}).get("built_at") != brief_before:
+    if (chat_brief.get_brief(brief_key(chat)) or {}).get("built_at") != brief_before:
         # The briefing this chat's session was opened with is gone. Resuming
         # into the old one would answer from a summary the owner has already
         # replaced, so the next turn rebuilds instead.
@@ -709,6 +889,28 @@ def handle_message(roster, chat, row, cursor):
         return
 
     attach_path, attach_gif, answer = extract_attachment(answer, log)
+    # A file this agent made is offered, never sent. Autopilot may put text
+    # in front of a friend unattended; a document is a bigger thing to hand
+    # someone, so both the ATTACH: line and any FILE: line are written down
+    # for the owner to release with `wadraft attach`, and the reply goes out
+    # as text. See file_offers.py.
+    offered = []
+    if attach_path:
+        offered.append(file_offers.offer(attach_path, f"chat:{chat.label}",
+                                         chat.jid, chat.label))
+        attach_path, attach_gif = None, False
+    answer, from_text = file_offers.record_offers(
+        answer, f"chat:{chat.label}", chat.jid, chat.label)
+    offered += from_text
+    if offered:
+        log(f"Offered for {chat.label}, not sent: "
+            + ", ".join(f"{o['id']} {o['name']}" for o in offered))
+    if not answer:
+        # A reply that was only a file line: there is nothing to send, but the
+        # offer is real and the owner has to hear about it or it is invisible.
+        log(f"Nothing left to say for {chat.label} once the file lines came out")
+        notify_offers(chat.label, offered)
+        return
     # The sender signs the reply; an answer that signs itself as well -- a
     # resumed session carrying its own tagged output, a model copying a line
     # out of the history -- would go out with two tags on it.
@@ -733,6 +935,7 @@ def handle_message(roster, chat, row, cursor):
                                 reply_to=msg_id if quote else None,
                                 trigger=trigger, lang=lang)
             drafts.mark_sent(record["id"], (result or {}).get("message_id"))
+            notify_offers(chat.label, offered)
         except Exception as e:
             log(f"Autopilot send failed for {chat.label}: {e} -- keeping it as a draft")
             record = drafts.add(chat.jid, chat.label, answer, prefix=prefix,
@@ -740,6 +943,7 @@ def handle_message(roster, chat, row, cursor):
                                 reply_to=msg_id if quote else None,
                                 trigger=trigger, lang=lang)
             notify_owner(record, reason="(autopilot send failed -- it is a draft instead)")
+            notify_offers(chat.label, offered)
         return
 
     record = drafts.add(chat.jid, chat.label, answer, prefix=prefix,
@@ -748,6 +952,7 @@ def handle_message(roster, chat, row, cursor):
                         trigger=trigger, lang=lang)
     log(f"Drafted {record['id']} for {chat.label} [{lang}]: {answer[:150]}")
     notify_owner(record)
+    notify_offers(chat.label, offered)
 
 
 def draft_in_the_way(roster, chat):
@@ -778,6 +983,12 @@ def draft_in_the_way(roster, chat):
 
 def poll_chat(state, roster, chat):
     cursor = chat_state(state, chat)
+    if drafts.take_session_drop(chat.jid) and cursor.get("session"):
+        # Something was said in this chat from outside the watcher, so the
+        # session that would be resumed has a hole in it.
+        log(f"Session dropped for {chat.label} -- it was written to by hand")
+        drop_session(cursor)
+        save_state(state)
     rewind = drafts.take_redraft(chat.jid)
     if rewind:
         log(f"Redraft asked for {chat.label} -- re-reading from {rewind}")
@@ -856,6 +1067,7 @@ def main():
                 if any(c.mode == "auto" and c.kind == "group" for c in roster.chats.values()):
                     log("Note: autopilot is refused for groups -- those chats draft instead")
                 seen_roster = summary
+            reconcile_briefs(roster, state)
             for chat in roster.active():
                 try:
                     poll_chat(state, roster, chat)

@@ -952,6 +952,23 @@ def fetch_new_messages(chat_jid, since_ts):
     return rows
 
 
+def fetch_latest_timestamp(chat_jid):
+    """The newest timestamp in a chat, ours and theirs alike, or "".
+
+    A watermark for "everything said in here so far", used to tell a message
+    typed before a reply landed from one typed after it. Deliberately not
+    filtered by is_from_me: the question it answers is what the chat looked
+    like at an instant, and our own replies are most of that.
+    """
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("select max(timestamp) from messages where chat_jid=?",
+                (chat_jid,))
+    row = cur.fetchone()
+    con.close()
+    return (row[0] if row else "") or ""
+
+
 def fetch_edited_messages(chat_jid, since_edited_ts):
     """Look up messages in chat_jid that were edited (edited_at set) more
     recently than since_edited_ts -- mirrors fetch_new_messages above, but

@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Turn a file reference into a local path, and a local path into a reference.
+
+    waref find [text]              media that came through WhatsApp
+      --chat <jid|label>           only that conversation
+      --type image|document|...    only that kind
+      --days N   -n N              how far back, how many
+    waref resolve <ref>            print the absolute path, fetching if needed
+    waref show <ref>               the path plus who sent it, when, how big
+    waref ref <path|ref> [--by X]  the FILE: line to hand to the other side
+
+A reference is one of:
+
+    /abs/path/to/file              anything on this machine
+    wa:<chat_jid>/<message_id>     a file that came through WhatsApp
+    wa:<message_id>                the same, when the id is unambiguous
+
+Inbound WhatsApp media is written to whatsapp-bridge/store/<chat_jid>/ the
+first time anything asks for it, so `resolve` downloads on demand and is
+cheap to call twice. Outbound media is never copied into the store -- the
+file we uploaded stays wherever it was made, so a sent message falls back
+to attachments/ by name.
+
+There is no ledger of received files and there should not be one: messages.db
+already records every message's filename next to its id, which is what this
+reads. See the file-handoff skill for who refers and who uploads.
+"""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+DB_PATH = os.path.join(PROJECT_DIR, "whatsapp-bridge", "store", "messages.db")
+STORE_DIR = os.path.join(PROJECT_DIR, "whatsapp-bridge", "store")
+ATTACH_DIR = os.path.join(PROJECT_DIR, "attachments")
+ROSTER_PATH = os.path.join(PROJECT_DIR, "friends.json")
+DOWNLOAD_API_URL = os.environ.get(
+    "WHATSAPP_DOWNLOAD_API_URL", "http://localhost:8080/api/download")
+
+# Who this side is, when it writes a reference down. A watcher sets it in the
+# environment; an agent passes --by or lets it say "agent".
+DEFAULT_BYLINE = os.environ.get("WAREF_BYLINE", "agent")
+
+WA_REF = re.compile(r"^wa:(?:(?P<chat>[^/\s]+)/)?(?P<msg>[A-Za-z0-9._:-]+)$")
+
+
+def die(message):
+    print(message)
+    sys.exit(1)
+
+
+def connect():
+    if not os.path.exists(DB_PATH):
+        die(f"no message database at {DB_PATH}")
+    return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+
+
+def roster_labels():
+    """jid -> the name the roster calls that chat, for readable listings."""
+    try:
+        with open(ROSTER_PATH) as f:
+            chats = json.load(f).get("chats", {})
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {jid: c.get("label", "") for jid, c in chats.items() if c.get("label")}
+
+
+def label_for(jid, labels):
+    return labels.get(jid) or jid
+
+
+def jid_for(text, labels):
+    """Accept a jid as typed, or a roster label/alias, or a fragment."""
+    if "@" in text:
+        return text
+    lowered = text.lower()
+    for jid, label in labels.items():
+        if label.lower() == lowered:
+            return jid
+    hits = [jid for jid, label in labels.items() if lowered in label.lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        die("that names more than one chat: " + ", ".join(label_for(j, labels) for j in hits))
+    die(f"no chat called {text} -- try a jid, or a label from `wadraft chats`")
+
+
+def lookup(ref):
+    """The database row behind a wa: reference. Returns None for a path."""
+    m = WA_REF.match(ref)
+    if not m:
+        return None
+    chat, msg = m.group("chat"), m.group("msg")
+    con = connect()
+    try:
+        if chat:
+            rows = con.execute(
+                "SELECT id, chat_jid, sender, content, timestamp, is_from_me, "
+                "media_type, filename FROM messages WHERE id=? AND chat_jid=?",
+                (msg, chat)).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT id, chat_jid, sender, content, timestamp, is_from_me, "
+                "media_type, filename FROM messages WHERE id=?", (msg,)).fetchall()
+    finally:
+        con.close()
+    if not rows:
+        die(f"no message {msg} in the database"
+            + (f" for chat {chat}" if chat else ""))
+    if len(rows) > 1:
+        die(f"message id {msg} appears in {len(rows)} chats -- "
+            f"say which: wa:<chat_jid>/{msg}")
+    return rows[0]
+
+
+def download(msg_id, chat_jid):
+    payload = json.dumps({"message_id": msg_id, "chat_jid": chat_jid}).encode()
+    req = urllib.request.Request(
+        DOWNLOAD_API_URL, data=payload, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode())
+
+
+def resolve(ref, quiet=False):
+    """A reference in, an absolute path out -- or an explanation and exit 1."""
+    if not ref.startswith("wa:"):
+        path = os.path.abspath(os.path.expanduser(ref))
+        if not os.path.exists(path):
+            die(f"no such file: {path}")
+        return path
+    row = lookup(ref)
+    _id, chat_jid, _sender, _content, _ts, is_from_me, media_type, filename = row
+    if not media_type:
+        die(f"message {_id} carries no file -- it is text only")
+    if filename:
+        local = os.path.join(STORE_DIR, chat_jid, filename)
+        if os.path.exists(local):
+            return local
+        # Media we sent is never copied into the store; the file we uploaded
+        # is still wherever it was made, and attachments/ is where that is.
+        made = os.path.join(ATTACH_DIR, filename)
+        if os.path.exists(made):
+            return made
+    if is_from_me:
+        die(f"{filename or 'that file'} was sent from here and is no longer on "
+            f"disk -- outbound media is not kept in the store, and the bridge "
+            f"cannot fetch our own uploads back")
+    try:
+        got = download(_id, chat_jid)
+    except urllib.error.HTTPError as e:
+        detail = (e.read().decode(errors="replace") or "").strip()[:200]
+        die(f"the bridge could not fetch it: {e} {detail}\n"
+            f"WhatsApp drops media off its servers after a few weeks, so an "
+            f"old file that was never downloaded at the time is gone.")
+    except Exception as e:
+        die(f"download failed: {e} (is the bridge running?)")
+    if not got.get("success"):
+        die(f"download failed: {got.get('message')}")
+    return got["path"]
+
+
+def cmd_resolve(args):
+    print(resolve(args.ref))
+
+
+def cmd_show(args):
+    labels = roster_labels()
+    path = resolve(args.ref)
+    row = lookup(args.ref)
+    print(f"path:  {path}")
+    print(f"size:  {os.path.getsize(path):,} bytes")
+    if row:
+        _id, chat_jid, sender, content, ts, is_from_me, media_type, filename = row
+        who = "me" if is_from_me else (sender or "?")
+        print(f"ref:   wa:{chat_jid}/{_id}")
+        print(f"chat:  {label_for(chat_jid, labels)}")
+        print(f"from:  {who}")
+        print(f"when:  {str(ts)[:16]}")
+        print(f"kind:  {media_type}")
+        if (content or "").strip():
+            print(f"said:  {content.strip()[:200]}")
+    else:
+        print(f"ref:   {path}")
+
+
+def cmd_ref(args):
+    path = resolve(args.ref)
+    if args.ref.startswith("wa:"):
+        row = lookup(args.ref)
+        printable = f"wa:{row[1]}/{row[0]}"
+        name = row[7] or os.path.basename(path)
+    else:
+        printable = path
+        name = os.path.basename(path)
+    print(f"FILE: {printable}  ({args.by}, {name})")
+
+
+def cmd_find(args):
+    labels = roster_labels()
+    where = ["media_type IS NOT NULL", "media_type != ''"]
+    params = []
+    if args.chat:
+        where.append("chat_jid = ?")
+        params.append(jid_for(args.chat, labels))
+    if args.type:
+        where.append("media_type = ?")
+        params.append(args.type)
+    if args.days:
+        where.append("timestamp >= date('now', ?)")
+        params.append(f"-{int(args.days)} days")
+    if args.text:
+        where.append("(filename LIKE ? OR content LIKE ?)")
+        params += [f"%{args.text}%", f"%{args.text}%"]
+    con = connect()
+    try:
+        rows = con.execute(
+            "SELECT id, chat_jid, sender, content, timestamp, is_from_me, "
+            "media_type, filename FROM messages WHERE " + " AND ".join(where) +
+            " ORDER BY timestamp DESC LIMIT ?", params + [args.n]).fetchall()
+    finally:
+        con.close()
+    if not rows:
+        print("nothing matches")
+        return
+    for _id, chat_jid, sender, content, ts, is_from_me, media_type, filename in rows:
+        who = "me" if is_from_me else label_for(chat_jid, labels)
+        print(f"{str(ts)[:16]}  {media_type}")
+        print(f"  {filename or 'unnamed'}")
+        print(f"  {who}")
+        print(f"  wa:{chat_jid}/{_id}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="waref", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("find", help="media that came through WhatsApp")
+    p.add_argument("text", nargs="?", default="")
+    p.add_argument("--chat", default="")
+    p.add_argument("--type", default="")
+    p.add_argument("--days", type=int, default=0)
+    p.add_argument("-n", type=int, default=10)
+    p.set_defaults(func=cmd_find)
+
+    p = sub.add_parser("resolve", help="reference in, absolute path out")
+    p.add_argument("ref")
+    p.set_defaults(func=cmd_resolve)
+
+    p = sub.add_parser("show", help="the path plus who sent it and when")
+    p.add_argument("ref")
+    p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("ref", help="the FILE: line to hand to the other side")
+    p.add_argument("ref")
+    p.add_argument("--by", default=DEFAULT_BYLINE)
+    p.set_defaults(func=cmd_ref)
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

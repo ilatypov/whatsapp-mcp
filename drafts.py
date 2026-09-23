@@ -246,6 +246,38 @@ def take_redraft(chat_jid, path=None):
     return from_ts
 
 
+def request_session_drop(chat_jid, path=None):
+    """Ask the watcher to forget this chat's resumable session.
+
+    The watcher holds its state file in memory for the life of the process
+    and writes it back after every poll, so a session another process erases
+    from that file is simply written back. This asks through the drafts file
+    instead, which is the channel both processes already share under a lock.
+    """
+    target = Path(path) if path else drafts_path()
+    with _locked(target):
+        data = _read(target)
+        data["holds"].setdefault(chat_jid, {})["drop_session"] = True
+        _write(target, data)
+
+
+def take_session_drop(chat_jid, path=None):
+    """Consume a pending session-drop request. True if there was one."""
+    target = Path(path) if path else drafts_path()
+    # Polled for every chat on every pass; the common answer is "nothing",
+    # and that answer does not need the lock.
+    data = _read(target)
+    if not ((data.get("holds") or {}).get(chat_jid) or {}).get("drop_session"):
+        return False
+    with _locked(target):
+        data = _read(target)
+        hold = data["holds"].get(chat_jid) or {}
+        if not hold.pop("drop_session", None):
+            return False
+        _write(target, data)
+    return True
+
+
 def _prune(data):
     """Keep every pending record and the last KEEP_CLOSED closed ones."""
     closed = [d for d in data["drafts"] if d.get("status") != PENDING]

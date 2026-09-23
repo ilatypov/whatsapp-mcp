@@ -38,6 +38,15 @@ from pathlib import Path
 
 DEFAULT_LANES_PATH = Path(__file__).resolve().parent / "lanes.json"
 
+# The two prefixes that are not projects and are never in the map. "d:" is the
+# watcher's own history -- no directory, no session. "w:" is the wadraft CLI
+# with no model behind it at all: the message after the colon is the command
+# line. Both are here rather than in the watcher because split_prefix is what
+# decides whether a leading word is a route or just prose with a colon in it.
+DIRECT_PREFIX = "d"
+WADRAFT_PREFIX = "w"
+BUILTIN_PREFIXES = (DIRECT_PREFIX, WADRAFT_PREFIX)
+
 # Where Claude Code keeps a session's transcript: one directory per working
 # directory, with the path's separators flattened to dashes.
 PROJECTS_ROOT = Path.home() / ".claude" / "projects"
@@ -119,18 +128,30 @@ def load_lanes(path=None):
 def split_prefix(text, lanes):
     """("vz", "rest of the message") when text is addressed to a lane.
 
-    The direct lane answers to "d:" and is not in the map -- it has no directory
-    and no session, it is the watcher's own history. Returns (None, text) when
-    nothing is addressed, which the caller resolves as "whichever lane was used
-    last" rather than as "direct".
+    The two built-in prefixes answer here too and are not in the map: "d:" is
+    the watcher's own history, "w:" is the wadraft command line. Returns
+    (None, text) when nothing is addressed, which the caller resolves as
+    "whichever lane was used last" rather than as "direct".
     """
     head, sep, rest = text.partition(":")
     if not sep:
         return None, text
     key = head.strip().lower()
-    if key == "d" or key in lanes:
+    if key in BUILTIN_PREFIXES or key in lanes:
         return key, rest.strip()
     return None, text
+
+
+def prefix_menu(lanes):
+    """The prefixes a message may be addressed to, as one readable line.
+
+    Used when the watcher declines to guess which lane an unprefixed message
+    belongs to: the answer has to name the ways out, and the project ones are
+    only knowable from the map.
+    """
+    keys = [f"{DIRECT_PREFIX}:", f"{WADRAFT_PREFIX}:"]
+    keys += [f"{prefix}:" for prefix in sorted(lanes)]
+    return ", ".join(keys)
 
 
 def lane_var_dir():
