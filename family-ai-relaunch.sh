@@ -1,6 +1,8 @@
 #!/bin/bash
 set -e
-cd /home/user/whatsapp-mcp
+# The checkout this script sits in, whoever it belongs to and wherever it
+# lives -- everything below is relative to it.
+cd "$(dirname "$(readlink -f "$0")")"
 
 # Chat JIDs live in .env (gitignored), not in the tracked source.
 set -a

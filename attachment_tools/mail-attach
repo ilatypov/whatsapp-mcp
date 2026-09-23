@@ -1,5 +1,11 @@
-#!/home/user/.venvs/pdf/bin/python
-"""mail-attach <sha256|cid> [output-name]
+#!/bin/sh
+''''exec "${WHATSAPP_ATTACH_PYTHON:-$HOME/.venvs/pdf/bin/python}" "$0" "$@" # '''
+# Those two lines are read twice: the shell runs the second one and execs
+# the virtualenv that has matplotlib, cairo and the rest onto this same
+# file; Python sees only a string literal and ignores it. That is what
+# keeps one machine's home directory out of a tracked shebang. Point
+# WHATSAPP_ATTACH_PYTHON at the interpreter if the venv lives elsewhere.
+USAGE = """mail-attach <sha256|cid> [output-name]
 
 Copy an attachment out of the mail archive (~/mail) into the watcher
 attachment directory, so a reply can attach the actual file instead of only
@@ -158,7 +164,7 @@ def extract(item, name=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(add_help=True, description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(add_help=True, description=USAGE.splitlines()[0])
     ap.add_argument("ref", help="sha256 of one attachment, or cid of a message")
     ap.add_argument("name", nargs="?", help="output name (single attachment only)")
     ap.add_argument("--sha", action="store_true", help="read ref as an attachment sha256")

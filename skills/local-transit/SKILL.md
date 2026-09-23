@@ -5,16 +5,19 @@ description: This skill should be used when the user asks when a bus, train or t
 
 # Local transit, rail and ride lookups
 
-Three scripts answer these questions locally. Always call them by absolute
-path — a relative path is refused by the watchers' permission rules.
+Three scripts answer these questions locally. Always call them by a path
+that starts at the home directory, as written below — the shell expands the
+leading `~`, and a relative path is refused by the watchers' permission
+rules. A checkout somewhere other than `~/whatsapp-mcp` is called by its own
+absolute path instead.
 
 ## Buses and regional trains (GO, GRT, ION)
 
 ```
-/home/user/whatsapp-mcp/transit_tools/transit next <stop>
-/home/user/whatsapp-mcp/transit_tools/transit trip <a> to <b>
-/home/user/whatsapp-mcp/transit_tools/transit stops <text>
-/home/user/whatsapp-mcp/transit_tools/transit alerts
+~/whatsapp-mcp/transit_tools/transit next <stop>
+~/whatsapp-mcp/transit_tools/transit trip <a> to <b>
+~/whatsapp-mcp/transit_tools/transit stops <text>
+~/whatsapp-mcp/transit_tools/transit alerts
 ```
 
 Answers from a sqlite copy of the published GTFS feeds, with realtime delays
@@ -29,10 +32,10 @@ of offering the next morning as though it were soon.
 ## VIA Rail
 
 ```
-/home/user/whatsapp-mcp/rail_tools/via station <text>
-/home/user/whatsapp-mcp/rail_tools/via status <number>
-/home/user/whatsapp-mcp/rail_tools/via trains [text]
-/home/user/whatsapp-mcp/rail_tools/via book <a> to <b> [--date]
+~/whatsapp-mcp/rail_tools/via station <text>
+~/whatsapp-mcp/rail_tools/via status <number>
+~/whatsapp-mcp/rail_tools/via trains [text]
+~/whatsapp-mcp/rail_tools/via book <a> to <b> [--date]
 ```
 
 VIA publishes only a live train tracker. That makes three limits real, not
@@ -49,9 +52,9 @@ stylistic:
 ## Rides
 
 ```
-/home/user/whatsapp-mcp/ride_tools/ride lyft "<from>" to "<to>"
-/home/user/whatsapp-mcp/ride_tools/ride uber "<from>" to "<to>"
-/home/user/whatsapp-mcp/ride_tools/ride where "<text>"
+~/whatsapp-mcp/ride_tools/ride lyft "<from>" to "<to>"
+~/whatsapp-mcp/ride_tools/ride uber "<from>" to "<to>"
+~/whatsapp-mcp/ride_tools/ride where "<text>"
 ```
 
 Prints both resolved addresses, road distance, drive time, and a link that

@@ -48,7 +48,10 @@ spec format for each is in that script's docstring.
 
 ## Install
 
-The scripts run out of `~/.venvs/pdf`, which is not in the repo:
+The scripts run out of `~/.venvs/pdf`, which is not in the repo. That path is
+only the default: set `WHATSAPP_ATTACH_BIN` (the directory the watchers type)
+and `WHATSAPP_ATTACH_PYTHON` (the interpreter the scripts exec) in `.env` to
+keep the venv somewhere else.
 
     python3 -m venv ~/.venvs/pdf
     ~/.venvs/pdf/bin/python -m pip install -r attachment_tools/requirements.txt
@@ -68,10 +71,14 @@ The scripts name that command in their error message if it is missing, so a
 fresh checkout fails with instructions rather than a traceback. The small
 detector next to it (227 KB) is committed, because the repo can carry that.
 
-The symlinks matter: the allowlist matches on the `~/.venvs/pdf/bin/...` path
+The symlinks matter: the allowlist matches on the `WHATSAPP_ATTACH_BIN` path
 the bot types, while the code stays here under version control. The scripts
 find `attachkit.py` and both sandbox roots by resolving their own symlink
-back to this directory, so the venv can sit anywhere.
+back to this directory, so the venv can sit anywhere. They begin with a
+two-line shell/Python preamble rather than a hard-coded interpreter path, so
+the tracked file names nobody's home directory: the shell execs
+`WHATSAPP_ATTACH_PYTHON` (default `~/.venvs/pdf/bin/python`) onto the script
+itself, and Python reads that line as a string literal and skips it.
 
 `make-pdf` also needs the DejaVu TTFs (Debian: `fonts-dejavu-core`), which is
 what lets a rendered PDF show Cyrillic instead of black boxes.

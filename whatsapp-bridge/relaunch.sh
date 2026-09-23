@@ -1,6 +1,7 @@
 #!/bin/bash
 set -e
-BRIDGE_DIR="/home/user/whatsapp-mcp/whatsapp-bridge"
+# This script's own directory, so the checkout can live anywhere.
+BRIDGE_DIR="$(dirname "$(readlink -f "$0")")"
 cd "$BRIDGE_DIR"
 
 for pid in $(ls /proc | grep -E '^[0-9]+$'); do

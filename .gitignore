@@ -32,5 +32,10 @@ friends.json
 # names, addresses, case numbers. friend_ai_watcher.py rebuilds them.
 friend_chat_briefs.json
 
+# The per-chat spend ledger and its lock (usage_budget.py): runtime state
+# naming real chats, rewritten constantly, of no use to anyone else.
+usage_budget.json
+usage_budget.json.lock
+
 # The compiled bridge binary (go build -o whatsapp-bridge).
 whatsapp-bridge/whatsapp-bridge

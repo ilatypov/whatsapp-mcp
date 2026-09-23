@@ -38,12 +38,25 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+from wa_watcher_common import PROJECT_DIR, local_stamp
+
+# Which machine the alert is about. It reaches a mailbox that may carry
+# alerts from more than one, so the name has to be in the subject line -- and
+# a machine's name identifies somebody's server, so it is read from the host
+# rather than written down here. WHATSAPP_HOST_LABEL overrides it where the
+# fully-qualified name is not the one a person would recognize.
+HOST_LABEL = os.environ.get("WHATSAPP_HOST_LABEL", "").strip() or socket.getfqdn()
+# Where this checkout is, for the commands the alert tells a reader to run.
+NUDGE_CMD = os.path.join(PROJECT_DIR, "auth-nudge")
+NUDGE_PY = os.path.join(PROJECT_DIR, "auth_alert.py")
 
 HOME = Path(os.path.expanduser("~"))
 ROOT = Path(__file__).resolve().parent
@@ -411,7 +424,7 @@ def check_all(now=None):
 def fmt_when(epoch, now=None):
     now = now or time.time()
     delta = epoch - now
-    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))
+    stamp = local_stamp(epoch)
     if delta < 0:
         return f"{stamp} (expired {fmt_duration(-delta)} ago)"
     return f"{stamp} (in {fmt_duration(delta)})"
@@ -696,10 +709,10 @@ def compose_message(severity, problems, facts, url, url_note, now=None,
     """The alert body. Same text by email and WhatsApp, so there is one story."""
     now = now or time.time()
     head = {
-        "failed": "Claude auth has FAILED on host.example -- the WhatsApp watchers cannot answer.",
-        "expiring": "Claude auth on host.example is about to expire.",
-        "unknown": "Claude auth on host.example could not be fully checked.",
-        "ok": "Claude auth on host.example is healthy.",
+        "failed": f"Claude auth has FAILED on {HOST_LABEL} -- the WhatsApp watchers cannot answer.",
+        "expiring": f"Claude auth on {HOST_LABEL} is about to expire.",
+        "unknown": f"Claude auth on {HOST_LABEL} could not be fully checked.",
+        "ok": f"Claude auth on {HOST_LABEL} is healthy.",
     }[severity]
 
     lines = [head, ""]
@@ -737,18 +750,18 @@ def compose_message(severity, problems, facts, url, url_note, now=None,
 
     lines += [
         "",
-        "  Or on host.example directly:",
+        f"  Or on {HOST_LABEL} directly:",
         "    claude auth login          # sign in again",
         "    claude setup-token         # mint a long-lived token instead",
         "",
-        "To ask for a fresh alert with a new URL (a 'nudge'), run this on host.example:",
+        f"To ask for a fresh alert with a new URL (a 'nudge'), run this on {HOST_LABEL}:",
         "",
-        "    ~/whatsapp-mcp/auth-nudge",
+        f"    {NUDGE_CMD}",
         "",
-        "  (that is  python3 ~/whatsapp-mcp/auth_alert.py --nudge  -- it re-checks,",
+        f"  (that is  python3 {NUDGE_PY} --nudge  -- it re-checks,",
         "   mints a new URL, and emails it regardless of the rate limit)",
         "",
-        f"Checked at {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now))}.",
+        f"Checked at {local_stamp(now)}.",
     ]
     return redact("\n".join(lines))
 
@@ -829,11 +842,11 @@ def alert(force=False, mint=True, now=None):
     body = compose_message(severity, problems, facts, url, url_note, now,
                            transition_note=transition_note)
     subject = {
-        "failed": "[host.example] Claude auth FAILED -- WhatsApp watchers are down",
-        "switched": "[host.example] Claude auth switched to the long-lived token",
-        "expiring": "[host.example] Claude auth expires soon",
-        "unknown": "[host.example] Claude auth could not be checked",
-        "ok": "[host.example] Claude auth is healthy",
+        "failed": f"[{HOST_LABEL}] Claude auth FAILED -- WhatsApp watchers are down",
+        "switched": f"[{HOST_LABEL}] Claude auth switched to the long-lived token",
+        "expiring": f"[{HOST_LABEL}] Claude auth expires soon",
+        "unknown": f"[{HOST_LABEL}] Claude auth could not be checked",
+        "ok": f"[{HOST_LABEL}] Claude auth is healthy",
     }["switched" if facts.get("transitioned") and severity == "ok" else severity]
 
     # WhatsApp first: when it works it is the fastest way to be seen, and its

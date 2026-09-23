@@ -1,4 +1,10 @@
-#!/home/user/.venvs/pdf/bin/python
+#!/bin/sh
+''''exec "${WHATSAPP_ATTACH_PYTHON:-$HOME/.venvs/pdf/bin/python}" "$0" "$@" # '''
+# Those two lines are read twice: the shell runs the second one and execs
+# the virtualenv that has matplotlib, cairo and the rest onto this same
+# file; Python sees only a string literal and ignores it. That is what
+# keeps one machine's home directory out of a tracked shebang. Point
+# WHATSAPP_ATTACH_PYTHON at the interpreter if the venv lives elsewhere.
 """find-eyes <image> [--face N] [--min-score S] [--points] [--check <output-name>]
 
 Find the faces in a picture and print where their eyes are, so a morph spec
