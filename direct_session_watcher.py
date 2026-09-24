@@ -105,6 +105,12 @@ POLL_SECONDS = 10
 WAKE_PORT = 8091
 REPLY_PREFIX = "[claude] "
 CLAUDE_TIMEOUT = 900
+# Which model answers here. Unset, the CLI's own default (~/.claude/settings.json)
+# decides, which is what this watcher did before the variable existed -- so the
+# self-chat can be pinned to one model without moving every terminal session
+# with it, or left to follow the global setting.
+DIRECT_MODEL = os.environ.get("WHATSAPP_DIRECT_MODEL", "").strip()
+MODEL_ARGS = ["--model", DIRECT_MODEL] if DIRECT_MODEL else []
 # Describing an interjected photo happens between two reads of a resident's
 # pipe, so it is capped well under the 120 s a first-turn attachment gets:
 # better a bare path than a turn that goes quiet for two minutes.
@@ -396,13 +402,15 @@ LANE_GENERATED_FILE_RULE = (
     "the user can keep it, move it or delete it without asking where it "
     "went. If something really is a throwaway and you would rather it did "
     "not land in a working tree at all, " + ATTACH_DIR + " is there for it. "
-    "Say the path on a line of its own -- 'FILE: /absolute/path  (what it "
-    "is)' -- when the file might later belong in somebody else's chat: that "
-    "line is written down as an offer, and `wadraft attach <draft> <offer>` "
-    "is how the user puts it there -- `wadraft offers <lane> --last` finds "
-    "the newest one a lane made, and `lane:<prefix>` names it wherever an "
-    "offer handle goes. ATTACH: uploads to the user's own chat "
-    "and stays the way to show them something; it cannot reach anyone else's."
+    "Every path you name as a file -- whether you upload it with ATTACH: or "
+    "only point at it with a line of its own, 'FILE: /absolute/path  (what "
+    "it is)' -- is written down as an offer from this lane, so either line "
+    "makes it reachable later: `wadraft attach <draft> <offer>` puts it in "
+    "somebody else's chat, `wadraft offers <lane> --last` finds the newest "
+    "one a lane made, and `lane:<prefix>` names it wherever an offer handle "
+    "goes. Use ATTACH: when the user should see the file now -- it uploads "
+    "to their own chat and cannot reach anyone else's -- and FILE: when the "
+    "file is only worth naming, too big or too dull to push at them."
 )
 
 
@@ -745,7 +753,7 @@ def summarize_session(state):
     args = [
         "claude", "-p",
         "--disallowedTools", "Bash Edit Write NotebookEdit",
-    ]
+    ] + MODEL_ARGS
     try:
         result = subprocess.run(args, input=prompt, capture_output=True,
                                 text=True, timeout=120)
@@ -790,7 +798,7 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
         "--permission-mode", "bypassPermissions",
         "--output-format", "stream-json",
         "--verbose",
-    ]
+    ] + MODEL_ARGS
     if not with_mcp:
         # No MCP unless this turn asked for it: the whatsapp server and the
         # claude.ai connectors together are ~190 MB of resident memory while
@@ -822,7 +830,7 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
         in teaches the model the shape, so the text is stripped of a
         self-written footer as well -- otherwise the loop feeds itself.
         """
-        return strip_rate_footer(text), rate_limit_note(rate_info)
+        return strip_rate_footer(text), rate_limit_note(rate_info, always=True)
 
     # Binary pipes, unbuffered, for the same reason the lane runner uses
     # them: the loop waits on select(), which cannot see bytes a text
@@ -1226,6 +1234,39 @@ def run_lane(runner, lane, message, on_progress, interjections=None):
     return reply
 
 
+def record_lane_offers(key, reply_text, attach_path=None, log=log,
+                       offers_file=None):
+    """Write down every file a turn named, and return the note about them.
+
+    Two lines name a file and both are offers. `FILE:` points at one without
+    moving it; `ATTACH:` uploads it to the owner's own chat. Which one the
+    agent wrote says where the file is going *now*, not that it may never go
+    anywhere else -- so both land in the register, and `wadraft offers
+    <lane>` answers whichever the agent happened to pick. The register is
+    the only thing a lane and a chat share: a lane agent cannot reach a
+    chat, so naming the file is all it can do, and `wadraft attach` is the
+    owner's separate step that puts it in front of somebody.
+
+    The note is for the reply: the path is already in the text, but
+    `wadraft attach` wants the handle, and nobody can type `lane:vz` without
+    being told something was registered at all.
+    """
+    found = list(file_offers.parse(reply_text))
+    if attach_path:
+        found.append((attach_path, "attached to your chat"))
+    note = ""
+    for path, said in found:
+        try:
+            rec = file_offers.offer(path, file_offers.lane_byline(key), key,
+                                    f"the {key} lane", said,
+                                    offers_file=offers_file)
+        except Exception as e:
+            log(f"Could not record the offered file {path}: {e}")
+            continue
+        note += f"\n```\noffered: {rec['id']}  {rec['name']}\n```"
+    return note
+
+
 def resolve_quoted_message(quoted_message_id):
     """If the new message is a WhatsApp reply-to-earlier-message, look that
     message up directly by ID -- it can be arbitrarily old, well outside
@@ -1408,17 +1449,7 @@ def main():
                     # past it below, so nothing needs to remember it.
                     answered.discard(msg_id)
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)
-                    # A FILE: line names a file without sending it. Here the
-                    # reader is the owner, who can open a path, so the line
-                    # stays in the reply -- it is only written down as well,
-                    # so `wadraft attach` can put it in somebody else's chat
-                    # later without the agent reaching into that chat itself.
-                    for _path, _note in file_offers.parse(reply_text):
-                        try:
-                            file_offers.offer(_path, f"lane:{key}", key,
-                                              f"the {key} lane", _note)
-                        except Exception as e:
-                            log(f"Could not record the offered file {_path}: {e}")
+                    offer_note = record_lane_offers(key, reply_text, attach_path, log)
 
                     if key == lanes.DIRECT_PREFIX:
                         state["pending_sudo_confirmation"] = (
@@ -1435,7 +1466,7 @@ def main():
                     # The footer goes on the message only, after the
                     # history above has already stored the reply without it.
                     sent_text = (f"{reply_text}\n\n{rate_note}"
-                                 if rate_note else reply_text)
+                                 if rate_note else reply_text) + offer_note
                     try:
                         result = send_reply(
                             tag + sent_text, media_path=attach_path, gif=attach_gif,

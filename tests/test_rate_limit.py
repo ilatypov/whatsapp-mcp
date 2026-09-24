@@ -64,6 +64,18 @@ class RateLimitNoteTests(unittest.TestCase):
         self.assertRegex(today, r"resets \d+:\d\d [AP]M\)")
         self.assertRegex(later, r"resets [A-Z][a-z]{2} \d+:\d\d [AP]M\)")
 
+    def test_always_reports_both_windows_however_low(self):
+        # The owner's own chat asked for the numbers on every reply: this is
+        # the status line, not a warning, so no floor applies to it.
+        note = rate_limit_note(info(0.03, 0.01), always=True)
+        self.assertIn("5h 3%", note)
+        self.assertIn("7d 1%", note)
+        self.assertIn("resets", note)
+
+    def test_always_still_has_nothing_to_say_without_a_reading(self):
+        self.assertIsNone(rate_limit_note(None, always=True))
+        self.assertIsNone(rate_limit_note({}, always=True))
+
     def test_junk_and_missing_fields_are_survived(self):
         self.assertIsNone(rate_limit_note(None))
         self.assertIsNone(rate_limit_note({}))

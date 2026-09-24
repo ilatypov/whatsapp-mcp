@@ -605,13 +605,18 @@ def _rate_reset_clock(epoch, now=None):
     return clock if when.date() == now.date() else f"{when:%a} {clock}"
 
 
-def rate_limit_note(info, now=None):
+def rate_limit_note(info, now=None, always=False):
     """One short line about the account's usage, or None to stay quiet.
 
     `info` is the `rate_limit_info` of a stream-json `rate_limit_event`, which
     every turn emits just before its result -- the same numbers the status
     line shows, already on the wire, so nothing has to be asked for. Returns
     None below the thresholds above, which is most of the time.
+
+    `always` drops the thresholds and reports whatever the reading says. That
+    is for the owner's own chat, where the numbers are the status line he
+    would otherwise have to go to a terminal to read; a friend's chat gets
+    the quiet default, since the account's usage is none of their business.
     """
     if not isinstance(info, dict):
         return None
@@ -626,7 +631,7 @@ def rate_limit_note(info, now=None):
             continue
         # A refused turn is shown whatever the number says: being told the
         # window is full is the whole point of the footer.
-        if used < floor and not blocked:
+        if used < floor and not blocked and not always:
             continue
         piece = f"{label} {round(used * 100)}%"
         clock = _rate_reset_clock(window.get("resetsAt"), now)

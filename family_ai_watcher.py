@@ -90,6 +90,14 @@ MAX_TURN_ATTEMPTS = 3  # how many times one message may be tried before it is sk
 # MAX_TURN_ATTEMPTS before the message is finally skipped.
 CLAUDE_TIMEOUT = 600
 
+# Which model answers in the family group, summarizes its history and reads
+# its attachments. Empty by default, meaning the CLI's own setting in
+# ~/.claude/settings.json decides -- set it to pin this watcher without
+# moving every terminal session on the box with it. Any alias or id the CLI
+# takes ("opus", "sonnet", "haiku", or a full model id) works.
+CLAUDE_MODEL = os.environ.get("WHATSAPP_FAMILY_MODEL", "").strip()
+MODEL_ARGS = ["--model", CLAUDE_MODEL] if CLAUDE_MODEL else []
+
 REFERENCE_RE = re.compile(
     r"\b(photo|picture|pic|image|video|pdf|document|doc|file|attachment)\b",
     re.IGNORECASE,
@@ -394,7 +402,8 @@ def maybe_fetch_referenced_media(content, history_rows):
         try:
             dl = download_media(_id, CHAT_JID)
             if dl.get("success"):
-                desc = describe_media(_id, dl["path"], media_type, LOG_PATH)
+                desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
+                                      model=CLAUDE_MODEL or None)
                 if desc:
                     notes.append(f"({ts}, {media_type} '{filename or 'unnamed'}': {desc})")
                 else:
@@ -426,7 +435,8 @@ def resolve_quoted_message(quoted_message_id):
         try:
             dl = download_media(_id, CHAT_JID)
             if dl.get("success"):
-                desc = describe_media(_id, dl["path"], media_type, LOG_PATH)
+                desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
+                                      model=CLAUDE_MODEL or None)
                 if desc:
                     note += f" [attached {media_type} file: {desc}]"
                 else:
@@ -447,7 +457,8 @@ def build_media_note(msg_id, media_type):
     try:
         dl = download_media(msg_id, CHAT_JID)
         if dl.get("success"):
-            desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH)
+            desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
+                                  model=CLAUDE_MODEL or None)
             if desc:
                 return f"(This message has an attached {media_type} file -- {desc})\n"
             return (
@@ -522,7 +533,7 @@ def summarize_older_history(before_ts, prior=None):
     prompt = SUMMARIZE_PROMPT.format(carry=carry, words=SUMMARY_WORDS,
                                      history=format_history(rows))
     try:
-        result = subprocess.run(["claude", "-p"], input=prompt,
+        result = subprocess.run(["claude", "-p"] + MODEL_ARGS, input=prompt,
                                 capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
             # The CLI reports some failures -- a hit rate limit above all --
@@ -577,7 +588,8 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
     )
     result = subprocess.run(
         ["claude", "-p", "--allowedTools", ALLOWED_TOOLS,
-         "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"],
+         "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"]
+        + MODEL_ARGS,
         # Stdin, not argv: the family chat's history is in here.
         input=prompt,
         capture_output=True,

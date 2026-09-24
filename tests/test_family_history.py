@@ -73,10 +73,6 @@ class FormatHistoryTest(unittest.TestCase):
         self.assertEqual(out.count("at eight"), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SummaryCarryTest(unittest.TestCase):
     """The family's long-term summary amends itself rather than starting over.
 
@@ -95,6 +91,7 @@ class SummaryCarryTest(unittest.TestCase):
 
         def fake_run(cmd, **kw):
             seen["input"] = kw.get("input", "")
+            seen["cmd"] = cmd
             return Done()
 
         rows = [row("1", "999", "hello", "2026-01-01 10:00:00+00:00")]
@@ -130,3 +127,61 @@ class SummaryCarryTest(unittest.TestCase):
             watcher.SUMMARY_WORDS = real
         self.assertIn("kept", out)
         self.assertNotIn("dropped", out)
+
+
+class ModelPinTest(unittest.TestCase):
+    """The family group runs whichever model WHATSAPP_FAMILY_MODEL names, and
+    the CLI's own setting when it names none -- so pinning this watcher does
+    not move every terminal session on the box with it."""
+
+    def summary_cmd(self):
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stdout = "[3] Grandma is in Kyiv."
+
+        def fake_run(cmd, **kw):
+            seen["cmd"] = cmd
+            return Done()
+
+        real_fetch, real_run = watcher._fetch_history, watcher.subprocess.run
+        watcher._fetch_history = lambda *a, **k: [
+            row("1", "999", "hello", "2026-01-01 10:00:00+00:00")]
+        watcher.subprocess.run = fake_run
+        try:
+            watcher.summarize_older_history("2026-01-02 00:00:00+00:00")
+        finally:
+            watcher._fetch_history, watcher.subprocess.run = real_fetch, real_run
+        return seen["cmd"]
+
+    def with_model_args(self, args):
+        real = watcher.MODEL_ARGS
+        watcher.MODEL_ARGS = args
+        try:
+            return self.summary_cmd()
+        finally:
+            watcher.MODEL_ARGS = real
+
+    def test_the_env_var_reaches_the_summarizing_call(self):
+        cmd = self.with_model_args(["--model", "opus"])
+        self.assertIn("--model", cmd)
+        self.assertEqual(cmd[cmd.index("--model") + 1], "opus")
+
+    def test_no_model_flag_when_the_var_is_unset(self):
+        self.assertNotIn("--model", self.with_model_args([]))
+
+    def test_the_default_is_the_cli_setting(self):
+        source = Path(watcher.__file__).read_text()
+        self.assertIn('os.environ.get("WHATSAPP_FAMILY_MODEL", "").strip()', source)
+        self.assertIn('MODEL_ARGS = ["--model", CLAUDE_MODEL] if CLAUDE_MODEL else []',
+                      source)
+
+    def test_the_reply_turn_and_the_media_reader_are_pinned_too(self):
+        source = Path(watcher.__file__).read_text()
+        self.assertIn("+ MODEL_ARGS", source)
+        self.assertEqual(source.count("model=CLAUDE_MODEL or None"), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -79,6 +79,12 @@ INTERJECT_SECONDS = 2
 # rather than in the middle of one the user is waiting on.
 AUTOCOMPACT_TOKENS = "120000"
 
+# Which model a lane resident runs. Unset, the CLI's default decides -- and a
+# lane's transcript is shared with a terminal `claude --resume`, so pinning
+# one here only changes who writes the next turn, not what is already in it.
+LANES_MODEL = os.environ.get("WHATSAPP_LANES_MODEL", "").strip()
+MODEL_ARGS = ["--model", LANES_MODEL] if LANES_MODEL else []
+
 # A resident cannot change its flags between turns, so the sudo block is
 # fixed for the lane's whole life. The direct lane's "reply GO" escalation is
 # therefore direct-only; a lane that genuinely needs a privileged command is
@@ -180,7 +186,7 @@ class Resident:
             # Through a file, not argv: a resident lives for hours and its
             # whole command line is readable in `ps` for all of them.
             "--append-system-prompt-file", self._write_system_prompt(),
-        ] + self.lane.claude_args()
+        ] + MODEL_ARGS + self.lane.claude_args()
         # Binary pipes, unbuffered: the reads are raw and the line splitting
         # is PipeReader's, so a text wrapper would only add a buffer nobody can
         # see into.
@@ -350,7 +356,7 @@ class Resident:
             # all, so it learns to write one itself; drop that before adding
             # the live one, or every reply carries two.
             reply = strip_rate_footer(reply)
-            note = rate_limit_note(rate.get("info"))
+            note = rate_limit_note(rate.get("info"), always=True)
             return f"{reply}\n\n{note}" if note else reply
 
         while True:

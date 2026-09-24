@@ -473,9 +473,13 @@ class UsageFooterTests(ResidentTestCase):
         self.assertIn("5h 81%", reply)
         self.assertTrue(any("rate limits: 5h 81%" in line for line in self.logged))
 
-    def test_a_low_reading_only_reaches_the_log(self):
+    def test_a_low_reading_is_shown_too_since_this_chat_is_the_owner_s(self):
+        # A lane answers into the owner's own self-chat, where the footer is
+        # the status line rather than a warning -- so no floor applies.
         res = self.resident("usage_low")
-        self.assertEqual(res.ask("hello", lambda item: None), "echo: hello")
+        reply = res.ask("hello", lambda item: None)
+        self.assertTrue(reply.startswith("echo: hello"))
+        self.assertIn("5h 11%", reply)
         self.assertTrue(any("rate limits: 5h 11%" in line for line in self.logged))
 
 

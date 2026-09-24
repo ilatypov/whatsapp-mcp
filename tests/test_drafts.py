@@ -11,6 +11,7 @@ back to a draft when sending fails.
 """
 
 import json
+import pathlib
 import os
 import sys
 import tempfile
@@ -200,7 +201,14 @@ class WatcherDecisionTests(unittest.TestCase):
         cmd = seen["cmd"]
         self.assertIn("--model", cmd)
         self.assertEqual(cmd[cmd.index("--model") + 1], self.w.CLAUDE_MODEL)
-        self.assertEqual(self.w.CLAUDE_MODEL, "sonnet")
+        self.assertTrue(self.w.CLAUDE_MODEL)
+        # Read off the source, not off os.environ: the watchers run with
+        # WHATSAPP_FRIENDS_MODEL set in .env, and so do the tests when they
+        # are run from a watcher's own environment -- asserting the live
+        # value would only be asserting that .env exists.
+        source = pathlib.Path(self.w.__file__).read_text()
+        self.assertIn('os.environ.get("WHATSAPP_FRIENDS_MODEL", "").strip() or "sonnet"',
+                      source)
 
     def test_the_self_chat_notice_is_tagged_so_the_direct_watcher_skips_it(self):
         # The notice lands in the owner's own chat, which another watcher is

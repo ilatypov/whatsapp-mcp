@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 import file_offers  # noqa: E402
 import friends  # noqa: E402
 import lanes  # noqa: E402
+import direct_session_watcher as watcher  # noqa: E402
 
 _path = ROOT / "bin" / "wadraft"
 _spec = spec_from_file_location(
@@ -140,6 +141,54 @@ class CommandCase(unittest.TestCase):
     def test_an_unknown_lane_is_named_rather_than_guessed_at(self):
         with self.assertRaises(SystemExit):
             self.run_offers(lane="nope")
+
+
+class LaneReplyRecordingCase(unittest.TestCase):
+    """What the direct watcher takes out of a lane's answer.
+
+    The bug this pins: a lane agent asked to "offer the pdf" uploaded it with
+    ATTACH: instead of naming it with FILE:, and `wadraft offers vz` then said
+    nothing had been offered. Both lines name a file the agent made, so both
+    are offers -- ATTACH: only says where it is going first.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = str(Path(self.tmp.name) / "offers.json")
+        self.made = Path(self.tmp.name) / "summary.pdf"
+        self.made.write_bytes(b"%PDF-1.4\n")
+
+    def record(self, text, attach=None):
+        return watcher.record_lane_offers(
+            "vz", text, attach, log=lambda *a: None, offers_file=self.store)
+
+    def test_an_uploaded_file_is_offered_too(self):
+        self.record("Here it is again.", attach=str(self.made))
+        rec = file_offers.last_from_lane("vz", self.store)
+        self.assertEqual(rec["path"], str(self.made))
+        self.assertEqual(rec["byline"], "lane:vz")
+
+    def test_a_named_file_is_still_offered(self):
+        self.record(f"Done.\nFILE: {self.made}  (the summary)")
+        rec = file_offers.last_from_lane("vz", self.store)
+        self.assertEqual(rec["path"], str(self.made))
+        self.assertEqual(rec["note"], "the summary")
+
+    def test_naming_and_uploading_the_same_file_offers_it_once(self):
+        self.record(f"Done.\nFILE: {self.made}  (the summary)",
+                    attach=str(self.made))
+        self.assertEqual(len(file_offers.from_lane("vz", self.store)), 1)
+
+    def test_the_reply_is_told_the_handle(self):
+        note = self.record("Here it is.", attach=str(self.made))
+        rec = file_offers.last_from_lane("vz", self.store)
+        self.assertIn(rec["id"], note)
+        self.assertIn("summary.pdf", note)
+
+    def test_a_turn_with_no_file_says_nothing(self):
+        self.assertEqual(self.record("Nothing to show."), "")
+        self.assertEqual(file_offers.from_lane("vz", self.store), [])
 
 
 if __name__ == "__main__":

@@ -101,7 +101,15 @@ unattended and still cannot put a document in front of a friend.
 
 In the owner's own self-chat the rule relaxes: `ATTACH:` uploads straight to
 them, and a `FILE:` line there is recorded as an offer *and* left in the
-reply, since the owner can open a path perfectly well.
+reply, since the owner can open a path perfectly well. Either line registers
+the file, so a project lane asked to "offer" something can upload it and it
+is still reachable later as `lane:<prefix>`; the choice only says whether the
+owner sees it now. The reply comes back with the handle appended, so there is
+nothing to look up:
+
+```
+offered: f4  q3-summary.pdf
+```
 
 ## Picking up a reference
 
