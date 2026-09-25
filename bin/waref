@@ -15,11 +15,12 @@ A reference is one of:
     wa:<chat_jid>/<message_id>     a file that came through WhatsApp
     wa:<message_id>                the same, when the id is unambiguous
 
-Inbound WhatsApp media is written to whatsapp-bridge/store/<chat_jid>/ the
-first time anything asks for it, so `resolve` downloads on demand and is
-cheap to call twice. Outbound media is never copied into the store -- the
-file we uploaded stays wherever it was made, so a sent message falls back
-to attachments/ by name.
+WhatsApp media is written to whatsapp-bridge/store/<chat_jid>/ the first
+time anything asks for it, so `resolve` downloads on demand and is cheap to
+call twice. That includes what the owner uploaded from their phone: it
+arrives here as an ordinary message with its key. Only what this machine
+itself sent cannot be fetched -- the bridge kept no key for it -- so such a
+message falls back to attachments/ by name and says so when that is gone.
 
 There is no ledger of received files and there should not be one: messages.db
 already records every message's filename next to its id, which is what this
@@ -119,6 +120,24 @@ def lookup(ref):
     return rows[0]
 
 
+def has_key(msg_id, chat_jid):
+    """Whether WhatsApp can still be asked for this message's file.
+
+    Media the owner uploads from their phone reaches this machine as an
+    ordinary message, key and all, so it downloads like anything inbound --
+    only what the bridge itself sent has no key, because it wrote the row
+    from its own send rather than from a received envelope.
+    """
+    con = connect()
+    try:
+        row = con.execute(
+            "SELECT media_key FROM messages WHERE id=? AND chat_jid=?",
+            (msg_id, chat_jid)).fetchone()
+    finally:
+        con.close()
+    return bool(row and row[0])
+
+
 def download(msg_id, chat_jid):
     payload = json.dumps({"message_id": msg_id, "chat_jid": chat_jid}).encode()
     req = urllib.request.Request(
@@ -147,10 +166,11 @@ def resolve(ref, quiet=False):
         made = os.path.join(ATTACH_DIR, filename)
         if os.path.exists(made):
             return made
-    if is_from_me:
-        die(f"{filename or 'that file'} was sent from here and is no longer on "
-            f"disk -- outbound media is not kept in the store, and the bridge "
-            f"cannot fetch our own uploads back")
+    if is_from_me and not has_key(_id, chat_jid):
+        die(f"{filename or 'that file'} was uploaded by this machine and is no "
+            f"longer where it was made -- what we send is not copied into the "
+            f"store, and a message we sent ourselves keeps no key to fetch it "
+            f"back with")
     try:
         got = download(_id, chat_jid)
     except urllib.error.HTTPError as e:

@@ -164,6 +164,14 @@ ALLOWED_TOOLS = "Read WebFetch " + " ".join(
     AUTHORING_TOOLS + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS
 )
 
+# WhatsApp's own markup, handed to every prompt that writes a message into a
+# chat. Left alone a model writes Markdown, and Markdown is not what a phone
+# renders: a heading, a ** pair and a single backtick all arrive as the
+# characters themselves, and a stray _ inside a file name eats the words
+# after it.
+WHATSAPP_MARKUP = """FORMATTING. This is a WhatsApp message, not Markdown. WhatsApp understands *bold*, _italic_, ~strikethrough~ and a triple-backtick fence for a monospace block, and nothing else: a # heading, a **pair**, a [link](url) and a single `backtick` all arrive as the literal characters, and a bare name carrying _ or * in it -- a path, a file name -- loses them along with the words around it. Most messages need none of this: write plain sentences. Use a fence when the message carries something that has to keep its shape -- a command, a path, a code snippet, a short table -- and keep such a line under about thirty characters, because on a phone a fenced line wraps instead of scrolling. There are no lists either: a line starting "- " or "1." arrives with those characters showing, and one starting "* " loses the asterisk and turns the words after it bold. So make your points sentences in a paragraph -- that is what a message looks like anyway -- and if something really is a list of items, put it in a fence, where a leading dash stays a dash."""
+
+
 CLASSIFY_PROMPT = """You are writing a reply on behalf of {owner} in a WhatsApp conversation with {audience}. You are not a separate personality in the room and not a mascot: you write what {owner} would plausibly write, in {owner}'s voice, and every reply you produce is tagged as machine-written so nobody is deceived about it.
 
 {chat_note}
@@ -183,7 +191,9 @@ Ground everything you say about an attachment in what is actually in the file, n
 
 {tools_note}
 
-If a reply is worth writing, output ONLY that reply: what would actually be sent, plain text, no markdown, WhatsApp-length (a sentence or three unless the question genuinely needs more), in the language of the conversation.
+{markup_note}
+
+If a reply is worth writing, output ONLY that reply: what would actually be sent, WhatsApp-length (a sentence or three unless the question genuinely needs more), in the language of the conversation.
 
 If no reply is worth writing, output exactly: SKIP
 
@@ -592,6 +602,7 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         history=history, media_note=media_note, past_media_note=past_media_note,
         quoted_note=quoted_note, chat_note=chat_note, brief_note=brief,
         audience_note=audience_note, tools_note=tools_note,
+        markup_note=WHATSAPP_MARKUP,
     )
     # A resumed session already holds the briefing, the notes, the tool
     # instructions and the history, so the follow-up says only what is new.
@@ -691,7 +702,9 @@ Render it as the message to send:
 - Keep it the length the note implies. A one-line note is a one-line message.
 - Do not sign it or tag it. The sender does that.
 
-Output ONLY the message, plain text, no markdown, nothing else.
+{markup_note}
+
+Output ONLY the message, nothing else.
 
 If the note is not something to send at all -- a question aimed at you, an instruction you cannot carry out -- output exactly: SKIP"""
 
@@ -729,7 +742,7 @@ def compose_owner_message(roster, chat, text, language=""):
         chat_note=f"About this conversation: {chat.notes}" if chat.notes else "",
         brief_note=chat_brief.brief_note(brief_key(chat)),
         history=format_history(roster, chat, pairs),
-        language_note=language_note,
+        language_note=language_note, markup_note=WHATSAPP_MARKUP,
     )
     try:
         result = subprocess.run(
@@ -755,6 +768,99 @@ def compose_owner_message(roster, chat, text, language=""):
     if not out or out.upper().startswith("SKIP"):
         return None, "the model read the note as something other than a message to send"
     return out, ""
+
+
+AMEND_PROMPT = """You wrote the draft below, as a reply on behalf of {owner} in a WhatsApp conversation with {audience}. {owner} has read it and written a remark about it. Rewrite the draft so the remark is answered, and change nothing the remark does not ask you to change.
+
+{chat_note}
+{brief_note}
+Recent history of this conversation (oldest first):
+{history}
+{trigger_note}
+The draft as it stands:
+\"\"\"
+{draft}
+\"\"\"
+
+What {owner} says about it:
+\"\"\"
+{comment}
+\"\"\"
+
+- The remark outranks your own judgment about the draft. If it says shorter, cut; if it says warmer, warm it; if it names a fact to add, add that fact and nothing else with it.
+- Invent nothing. No new promise, date, number or commitment that is not in the remark, the draft or the history above.
+- Keep the language of the conversation unless the remark asks for another one -- the tag it is signed with is chosen from its language.
+- Keep the register this chat is already written in, and what the briefing says about how to write to this person.
+
+{markup_note}
+
+Output ONLY the rewritten message, nothing else -- the whole message, not a diff and not the changed part alone.
+
+If the remark is a question to you rather than a change to make, or the draft already does what it asks, output KEEP followed by one short line answering it. Do not output a rewrite you believe is identical to the draft: say KEEP instead."""
+
+
+def amend_draft(roster, chat, draft, comment):
+    """Put the owner's remark about a waiting draft back to the chat's agent.
+
+    The desk used to fix a draft by overwriting its text, which meant the
+    owner wrote the correction themselves, in the chat's language, in the
+    register the briefing describes. A remark is cheaper to type and says
+    what is wrong rather than what to put instead, so it goes to the same
+    model, against the same history and briefing the draft was written
+    against, and what comes back replaces the draft.
+
+    Stateless on purpose, like compose_owner_message: the chat's live
+    session believes its draft was the last thing it said, and a rewriting
+    turn folded into that transcript would leave it answering the next
+    message as a follow-up to words it never sent.
+
+    Returns (text, note, error). Exactly one of text (a rewrite to store) and
+    note (the agent declining to rewrite, with its one line) is set when the
+    call succeeded; error is set when it did not and the draft stands.
+    """
+    audience = chat.label if chat.kind == "dm" else f"the group \"{chat.label}\""
+    trigger = draft.get("trigger") or {}
+    if trigger.get("excerpt"):
+        trigger_note = (f"\nIt answers what {trigger.get('from', 'they')} said at "
+                        f"{trigger.get('ts', 'the time')}: \"{trigger['excerpt']}\"\n")
+    else:
+        trigger_note = ""
+    pairs = fetch_linked_history(roster, chat, "9999-12-31", HISTORY_LIMIT)
+    prompt = AMEND_PROMPT.format(
+        owner=OWNER, audience=audience, draft=draft.get("text", ""),
+        comment=comment, trigger_note=trigger_note,
+        chat_note=f"About this conversation: {chat.notes}" if chat.notes else "",
+        brief_note=chat_brief.brief_note(brief_key(chat)),
+        history=format_history(roster, chat, pairs),
+        markup_note=WHATSAPP_MARKUP,
+    )
+    try:
+        result = subprocess.run(
+            ["claude", "-p", "--model", CLAUDE_MODEL,
+             # Same reasoning as composing: this turn rewrites words that are
+             # already written, and a lookup here would be a fact nobody
+             # asked for in a message the owner is about to approve.
+             "--allowedTools", "", "--disallowedTools", DISALLOWED_TOOLS,
+             "--output-format", "json"],
+            input=prompt, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "", f"the amending call timed out after {CLAUDE_TIMEOUT}s"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        payload = None
+    if result.returncode != 0 or payload is None or payload.get("is_error"):
+        reason = (payload or {}).get("result") or result.stderr.strip()[:200] \
+            or "no output"
+        return None, "", f"the amending call failed: {reason}"
+    usage_budget.record(chat.jid, payload.get("total_cost_usd"), kind="amend")
+    out = friends.strip_ai_tag((payload.get("result") or "").strip())
+    if not out:
+        return None, "", "the amending call came back empty"
+    if out.upper().startswith("KEEP"):
+        return None, out[4:].lstrip(" :-").strip() or "it says the draft stands", ""
+    return out, "", ""
 
 
 def invalidate_session(roster, chat):

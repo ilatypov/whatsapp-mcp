@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +27,9 @@ import friend_lookup  # noqa: E402
 
 LID = "900000000000001@lid"
 PHONE = "12265550000@s.whatsapp.net"
+NOW = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+LAST_YEAR = (datetime.now(timezone.utc)
+             - timedelta(days=400)).strftime("%Y-%m-%d %H:%M:%S+00:00")
 
 
 class LookupTests(unittest.TestCase):
@@ -38,14 +42,25 @@ class LookupTests(unittest.TestCase):
         con.execute("create table chats (jid text primary key, name text, "
                     "last_message_time text)")
         con.execute("create table messages (id text, chat_jid text, sender text, "
-                    "content text, timestamp text, is_from_me int)")
+                    "content text, timestamp text, is_from_me int, "
+                    "media_type text, filename text)")
         # The live chat: a bare number for a name, which is all the mirror knows.
         con.executemany("insert into chats values (?,?,?)", [
             (LID, "900000000000001", "2026-09-22 16:00:00+00:00"),
             ("120363000000000001@g.us", "Кни Club", "2026-09-01 10:00:00+00:00"),
         ])
-        con.execute("insert into messages values ('m1',?,?,'hi',"
-                    "'2026-09-22 16:00:00+00:00',0)", (LID, "900000000000001"))
+        con.executemany(
+            "insert into messages (id, chat_jid, sender, content, timestamp, "
+            "is_from_me, media_type, filename) values (?,?,?,?,?,?,?,?)", [
+                ("m1", LID, "900000000000001", "hi",
+                 "2026-09-22 16:00:00+00:00", 0, None, None),
+                # What the owner handed over, what they were handed, and one
+                # sent long enough ago to have fallen out of "recently".
+                ("m2", LID, "", "", NOW, 1, "document", "offer.pdf"),
+                ("m3", LID, "900000000000001", "", NOW, 0, "image", "theirs.jpg"),
+                ("m4", "120363000000000001@g.us", "", "", LAST_YEAR, 1,
+                 "image", "old.jpg"),
+            ])
         con.commit()
         con.close()
 
@@ -100,6 +115,23 @@ class LookupTests(unittest.TestCase):
         phones = friend_lookup.counterpart_phones(LID)
         self.assertIn("900000000000001", phones)
         self.assertIn("12265550000", phones)
+
+    def test_uploads_list_what_the_owner_sent_and_nothing_else(self):
+        got = friend_lookup.recent_uploads()
+        # Their photo is theirs, and last year is not "recently".
+        self.assertEqual([(u["id"], u["filename"]) for u in got],
+                         [("m2", "offer.pdf")])
+        self.assertEqual(got[0]["chat_jid"], LID)
+
+    def test_uploads_can_be_asked_for_one_chat(self):
+        self.assertEqual(friend_lookup.recent_uploads(jids=[LID])[0]["id"], "m2")
+        self.assertEqual(friend_lookup.recent_uploads(jids=["nobody@lid"]), [])
+
+    def test_a_chat_is_named_from_the_address_book_not_its_number(self):
+        # The mirror calls this chat by its bare number; the phone knows it
+        # as a person, through the other half of the lid pairing.
+        self.assertEqual(friend_lookup.display_names([LID]),
+                         {LID: "Corner Books"})
 
     def test_a_missing_contacts_database_is_not_fatal(self):
         with unittest.mock.patch.object(friend_lookup, "CONTACTS_DB_PATH",

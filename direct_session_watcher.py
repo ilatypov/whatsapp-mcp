@@ -155,10 +155,12 @@ SUDO_DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
 # sits in front of it -- the whole point is to reach the review desk without
 # spending a turn on a session that would only have run the same command.
 WADRAFT_BIN = os.path.join(PROJECT_DIR, "bin", "wadraft")
-# Most subcommands are a file read and print. Three build a briefing, which is
-# a `claude -p` of their own, so the ceiling has to clear that.
+# Most subcommands are a file read and print. The ones below run a `claude -p`
+# of their own -- a briefing, a note put into the chat's voice, a draft
+# rewritten to a remark -- so the ceiling has to clear that, and the phone is
+# told to wait rather than left watching nothing.
 WADRAFT_TIMEOUT = 600
-WADRAFT_SLOW = ("brief", "briefs", "redraft")
+WADRAFT_SLOW = ("brief", "briefs", "redraft", "amend", "say")
 # Its output is read on a phone, so a long one is trimmed rather than sent
 # whole. Which end to keep depends on the command: a transcript's newest line
 # is its last, a listing's most important line is its first.
@@ -444,7 +446,8 @@ DRAFTS_RULE = (
     "\"" + lanes.WADRAFT_PREFIX + ":\" is run as a wadraft command line "
     "directly by the watcher, no model involved -- so if what they want is "
     "one command, it is fair to answer with the line to type rather than "
-    "running it yourself. "
+    "running it yourself -- `wadraft help` prints the examples, and `w: "
+    "help` is how the user reads the same page without you. "
 )
 
 
@@ -1011,7 +1014,7 @@ def run_wadraft(body, on_progress=None):
     if not argv:
         argv = ["drafts"]
     if on_progress and argv[0] in WADRAFT_SLOW:
-        on_progress(f"running wadraft {argv[0]} -- it builds a briefing, so give it a minute")
+        on_progress(f"running wadraft {argv[0]} -- it runs a model turn of its own, so give it a minute")
     try:
         proc = subprocess.run([sys.executable, WADRAFT_BIN] + argv,
                               cwd=PROJECT_DIR, capture_output=True, text=True,

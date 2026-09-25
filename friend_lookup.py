@@ -18,6 +18,7 @@ the cue to add one rather than answer in the room.
 
 import os
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 from friends import is_ai_message
 from wa_watcher_common import DB_PATH
@@ -29,6 +30,10 @@ from wa_watcher_common import DB_PATH
 # message here is invisible -- there is no row to match a name against -- and
 # a live @lid chat looks like a bare number belonging to nobody.
 CONTACTS_DB_PATH = os.path.join(os.path.dirname(DB_PATH), "whatsapp.db")
+
+# How far back "recently" reaches when listing what the owner has uploaded.
+# A file handed over months ago is not what "what did I send them" means.
+UPLOAD_DAYS = 30
 
 # A 1:1 chat's JID, as opposed to a group's (@g.us) or a status feed's.
 DM_SUFFIXES = ("@lid", "@s.whatsapp.net", "@c.us")
@@ -227,13 +232,28 @@ def _local_chats():
     return {j: (n or "", str(t or "")) for j, n, t in rows}
 
 
+def display_name(jid, book=None, pairs=None, local=None):
+    """The most human name known for a chat.
+
+    The address book wins, since that is the name the owner typed; then the
+    contact behind this chat's other identity; then whatever the message
+    mirror stored, which is a group's subject or a 1:1's bare number; then
+    the jid, which at least identifies the chat.
+    """
+    book = address_book() if book is None else book
+    pairs = identity_map() if pairs is None else pairs
+    local = _local_chats() if local is None else local
+    other = pairs.get(jid)
+    return (book.get(jid) or (book.get(other) if other else "")
+            or local.get(jid, ("", ""))[0] or jid)
+
+
 def _hit(jid, book, local, pairs):
-    name, last = local.get(jid, ("", ""))
+    last = local.get(jid, ("", ""))[1]
     other = pairs.get(jid)
     return {
         "jid": jid,
-        # The address book wins: the mirror's name for a 1:1 is its number.
-        "name": book.get(jid) or (book.get(other) if other else "") or name or jid,
+        "name": display_name(jid, book, pairs, local),
         "last": last,
         "kind": "dm" if is_dm(jid) else "group",
         "known": jid in local,
@@ -290,6 +310,54 @@ def recent_chats(limit=20):
     book, local, pairs = address_book(), _local_chats(), identity_map()
     jids = sorted(local, key=lambda j: local[j][1] or "", reverse=True)
     return [_hit(j, book, local, pairs) for j in jids[:limit]]
+
+
+def recent_uploads(limit=10, days=UPLOAD_DAYS, jids=None):
+    """[{id, chat_jid, ts, media_type, filename}] -- files the owner sent,
+    newest first, across every chat unless `jids` narrows it.
+
+    The half of the file trail nothing else lists. Inbound media is found by
+    what was said around it; an upload of the owner's own is remembered only
+    as "that PDF I sent them", which is a question about time and chat, not
+    about content -- so it is answered by a list in that order.
+
+    Read straight from the message rows, which the bridge writes before any
+    watcher sees them. There is no ledger of files and should not be one.
+    """
+    if jids is not None and not jids:
+        return []
+    # A date-shaped string stays text and compares against the stored
+    # timestamps; a bare number would be cast by the column's affinity.
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(days=days)).strftime("%Y-%m-%d")
+    sql = ("select id, chat_jid, timestamp, media_type, filename from messages "
+           "where is_from_me=1 and media_type is not null and media_type != '' "
+           "and timestamp >= ?")
+    params = [cutoff]
+    if jids is not None:
+        jids = list(jids)
+        sql += f" and chat_jid in ({','.join('?' * len(jids))})"
+        params += jids
+    sql += " order by timestamp desc limit ?"
+    params.append(limit)
+    con = _connect()
+    try:
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+    return [{"id": msg_id, "chat_jid": chat_jid, "ts": str(ts),
+             "media_type": media_type, "filename": filename or ""}
+            for msg_id, chat_jid, ts, media_type, filename in rows]
+
+
+def display_names(jids):
+    """{jid: the most human name known for it}, for several chats at once.
+
+    One pass over the two address sources instead of three queries per jid,
+    which matters when naming a list of chats rather than one.
+    """
+    book, pairs, local = address_book(), identity_map(), _local_chats()
+    return {jid: display_name(jid, book, pairs, local) for jid in jids}
 
 
 def counterpart_phones(chat_jid, limit=5):

@@ -29,13 +29,14 @@ read the usage after something has actually failed unexplained.
 ## The commands
 
 ```
+wadraft help [<command>]
 wadraft chats [--notes]
 wadraft drafts [--chat <name>] [--all]
 wadraft show <id>
-wadraft edit <id> "new text"
-wadraft send <id> [--reply|--no-reply] [--no-file]
+wadraft amend <what is wrong with it>
+wadraft send [<id>] [--reply|--no-reply] [--no-file]
 wadraft drop <id> [reason]
-wadraft say <name> "text" [--quote] [--attach F] [--gif] [--draft] [--raw]
+wadraft say <name> <text> [--quote] [--attach F] [--gif] [--draft] [--raw]
 wadraft offers [<name>|<lane>] [--last] [--all]
 wadraft attach <id> <offer|path> [--gif] [--none]
 wadraft held [<name>]
@@ -53,6 +54,11 @@ wadraft lang <name> auto|ru|uk|en
 wadraft person <name> [--phone N] [--alias A] [--dm <jid>] [--from-chat <name>]
 wadraft link <name> <chat> [<chat>...] [--unlink]
 ```
+
+`wadraft help` -- or a bare `wadraft` -- prints the same list as worked
+examples instead of a grammar, short enough to read out into the chat;
+`wadraft help send` prints one command's own flags. When the user asks what
+they can type, read that out rather than paraphrasing this file.
 
 ## One draft at a time
 
@@ -80,8 +86,8 @@ is written against it and everything after it. It lands on the next poll, not
 immediately -- say so rather than reporting a draft that is not there yet.
 
 So when the user has read a draft and wants a different one, the question to
-settle first is which message the reply should answer: the same one (`edit`
-the draft), or a newer one (`redraft`).
+settle first is which message the reply should answer: the same one (`amend`
+it), or a newer one (`redraft`).
 
 ## What a newly watched chat knows
 
@@ -136,15 +142,47 @@ too — a line `ATTACH: <that path>` in your reply sends it along. Never
 describe an attachment you have not opened.
 
 Then wait. Send only on a clear instruction ("send it", "yes", "send but
-change X"). If they want a change, `edit` it and show the new text before
-sending, unless the change they asked for is trivially exact.
+change X"). If they want a change, `amend` it and show the new text before
+sending.
+
+```
+wadraft amend make it shorter and drop the apology
+wadraft send
+```
+
+`amend` takes no id and no quotes: the draft is the one that is waiting, and
+the remark is the rest of the line. It does not write the remark into the
+draft -- it hands the remark to that chat's own agent, which rewrites the
+message against the same briefing, history and language the draft came out
+of. So "warmer", "say I'll be late", "too formal" is the whole instruction;
+the correction does not have to be in the chat's language, or even be
+wording at all. What comes back replaces the draft, and is printed for the
+user to read before it goes. If the remark was a question rather than a
+change, the agent answers it and leaves the draft alone.
+
+`send` with no id means the same draft. Both refuse to guess when more than
+one is waiting: they print the queue and ask which. Pass the id then.
+
+When the user dictates the exact words they want instead, that is not an
+amend -- `drop` the draft and `say` the message, or `send <id> --text` if
+they want those words on this draft.
 
 `send` decides the language tag itself from the final text (`[ии] ` for
-Russian, `[ші] ` for Ukrainian, `[ai] ` for English), so an edit that changes
-the language re-tags correctly. It quote-replies when the draft says to;
+Russian, `[ші] ` for Ukrainian, `[ai] ` for English), so an amend that
+changes the language re-tags correctly. It quote-replies when the draft says to;
 `--reply` / `--no-reply` overrides.
 
-## Files an agent made
+## What a draft may be formatted with
+
+The chat agents are told what WhatsApp actually renders -- `*bold*`,
+`_italic_`, `~strikethrough~`, and a triple-backtick block for a command, a
+path or a short table -- and that Markdown is not it. Most drafts are plain
+sentences and should be. If one comes back with a fenced block in it, that
+is deliberate and the fence goes out with the message: do not flatten it
+when you read the draft to the user, and keep it inside your own fenced
+block so their phone does not eat the markup on the way past.
+
+## Files an agent made, and files you sent
 
 A chat's agent can produce a file -- a chart, a PDF, a cropped photo -- but it
 cannot send one. The watcher takes the file out of the reply, writes the path
@@ -160,6 +198,21 @@ wadraft attach d7 f3        put it on the draft
 wadraft send d7             now it goes, text and file
 ```
 
+The same listing ends with the files the user themselves uploaded from their
+phone lately, newest first, under handles `u1`, `u2`, ... -- so "send Anna
+that PDF I sent my brother" is `wadraft attach d7 u2`, not a hunt through
+the history. `--uploads N` asks for more of them, `--uploads 0` for none,
+and `wadraft offers <name>` narrows both lists to one chat while keeping the
+handles as they were. The numbering is newest-first, like `lane:<prefix>`,
+so it shifts as more files go out -- read a handle off a fresh listing
+rather than one from earlier in the conversation.
+
+Those uploads live on WhatsApp's servers, not on this disk; attaching one
+fetches it back first, which takes a moment and can fail if WhatsApp has
+expired it (media older than a few weeks). What this machine itself sent is
+the one thing that cannot be fetched back -- no key was kept -- so those
+show only if they are still in `attachments/`.
+
 `attach` also takes a plain path, since the user naming a file is the
 authorisation. `--none` takes the file back off. Open the file with Read
 before telling the user it is worth sending, exactly as with a draft's own
@@ -167,7 +220,7 @@ attachment.
 
 ## Writing first, with no draft to answer
 
-`wadraft say <name> "text"` sends a message into a watched chat that is not
+`wadraft say <name> <text>` sends a message into a watched chat that is not
 a reply to anything the watcher drafted. It records the message as a draft
 and marks it sent in one step, so it shows up in `wadraft drafts --all` like
 every other message that left this desk, and a send that fails leaves a
@@ -176,7 +229,10 @@ pending draft to retry rather than nothing at all.
 `--quote` quotes their last message in that chat, `--attach` sends a file
 with it (an offer handle or a path), `--draft` queues it for the user to approve instead of sending now.
 The language and the `[ai]` tag are chosen the same way a drafted reply's
-are -- do not write either into the text.
+are -- do not write either into the text. The text is unquoted: everything
+after the name is the message, so a sentence with an apostrophe in it needs
+no escaping. Quote it only when it begins with something argparse would read
+as a flag.
 
 By default the text is ironed: put through that chat's own agent first -- the same model,
 briefing and history its drafts are written against, so a note typed in

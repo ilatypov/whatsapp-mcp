@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Review desk for the friend watcher, driven from the self-chat.
 
+    wadraft help [<command>]       these commands, with examples
     wadraft chats [--notes]        which conversations are watched, and how
     wadraft find <text>            chats on the phone, to add one
     wadraft watch <jid|text>       start watching a chat
@@ -17,14 +18,19 @@
     wadraft held [<name>]          messages arrived since, unanswered
     wadraft redraft <name> [-m N]  answer a held one instead of the draft
     wadraft say <name> <text>      write into a chat with no draft to answer
+                                   (the text needs no quotes)
       --raw                        send those exact words, no rewriting
                                    (by default the chat's agent renders them)
-    wadraft offers [<name>|<lane>] files an agent made, waiting to be released
+    wadraft offers [<name>|<lane>] files waiting to be released: what an agent
+                                   made, and what you uploaded from your phone
       --last                       just the newest one, ready to attach
+      --uploads N                  how many of your own uploads to list (0 off)
     wadraft attach <id> <offer>    put an offered file on a draft (--none clears)
     wadraft show <id>              one draft in full, with its attachment
-    wadraft edit <id> <text>       rewrite it before sending
-    wadraft send <id>              send it
+    wadraft amend <remark>         tell the chat's agent what is wrong with the
+                                   newest draft; its rewrite replaces it
+                                   (no id, no quotes -- the rest of the line)
+    wadraft send [<id>]            send it (the newest waiting one by default)
     wadraft drop <id> [reason]     discard it
 
 Everything it prints is meant to be read out loud into a WhatsApp reply, so
@@ -34,10 +40,16 @@ self-chat session is expected to use it.
 
 import argparse
 import os
+import re
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WAREF = os.path.join(PROJECT_DIR, "bin", "waref")
+UPLOAD_HANDLE = re.compile(r"^u\d+$")
+
+sys.path.insert(0, PROJECT_DIR)
 
 import chat_brief
 import drafts
@@ -56,6 +68,20 @@ from wa_watcher_common import send_reply
 # one exact sentence; WHATSAPP_SAY_IRON=0 turns the default off for good.
 IRON_BY_DEFAULT = os.environ.get("WHATSAPP_SAY_IRON", "").strip() \
     not in ("0", "no", "off")
+
+
+def joined(value):
+    """The words of a text argument, as one string.
+
+    `say` and `amend` take their text unquoted -- the rest of the command
+    line, however many words that is -- because they are typed from a phone,
+    where a pair of quotes around a sentence is three extra taps and an
+    apostrophe inside one is a parse error. argparse hands those back as a
+    list; a caller that already has the whole string passes it through.
+    """
+    if isinstance(value, str):
+        return value.strip()
+    return " ".join(value or []).strip()
 
 
 def die(msg, code=1):
@@ -583,6 +609,14 @@ def resolve_attachment(text):
     """
     if not text:
         return None, None
+    if UPLOAD_HANDLE.match(text) or text.startswith("wa:"):
+        rec = next((r for r in upload_offers() if r["id"] == text), None)
+        if not rec and text.startswith("wa:"):
+            return waref_path(text), None
+        if not rec:
+            die(f"No upload called {text} -- `wadraft offers` numbers the "
+                f"last {UPLOAD_HANDLES}, newest first.")
+        return waref_path(rec["ref"]), rec
     rec = file_offers.find(text)
     if rec:
         if not os.path.exists(rec["path"]):
@@ -592,32 +626,127 @@ def resolve_attachment(text):
     path = os.path.expanduser(text)
     if not os.path.exists(path):
         die(f"No such file, and no offer called that: {text}\n"
-            f"`wadraft offers` lists what the agents have made, "
-            f"`wadraft offers <lane> --last` what a project lane left.")
+            f"`wadraft offers` lists what the agents have made and what you "
+            f"uploaded yourself, `wadraft offers <lane> --last` what a "
+            f"project lane left.")
     return path, None
+
+
+# What the owner handed over from their own phone, offered back. A file that
+# went to one chat is the likeliest thing to be wanted in another -- "send
+# them that PDF too" -- and an upload is reachable the same way an agent's
+# file is, so it is listed in the same register rather than a second one.
+# The handles run newest first, so u1 moves as more files go out; that is the
+# same standing-reference bargain as lane:<prefix>.
+UPLOAD_HANDLES = 40  # how far back a "u7" can reach
+UPLOADS_SHOWN = 5
+NAME_PREVIEW = 30
+
+
+def file_preview(name, width=NAME_PREVIEW):
+    """A filename short enough for a phone line, extension kept.
+
+    The extension is what survives a cut: a trimmed name still says whether
+    the thing that went was a PDF or a photo, which is most of the question.
+    """
+    flat = " ".join((name or "unnamed").split())
+    if len(flat) <= width:
+        return flat
+    stem, dot, ext = flat.rpartition(".")
+    if dot and len(ext) <= 4:
+        return stem[:max(width - len(ext) - 3, 1)].rstrip() + "..." + ext
+    return flat[:width - 3].rstrip() + "..."
+
+
+def ago(ts, now=None):
+    """How long ago a stored timestamp was, as '20m' / '4h' / '3d'.
+
+    Stored timestamps are UTC and some carry nanoseconds, which
+    fromisoformat refuses, so only the seconds-resolution head is parsed.
+    """
+    now = now or datetime.now(timezone.utc)
+    try:
+        when = datetime.fromisoformat(str(ts)[:19]).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return "?"
+    minutes = max(int((now - when).total_seconds()) // 60, 0)
+    if minutes < 60:
+        return f"{minutes}m"
+    if minutes < 60 * 24:
+        return f"{minutes // 60}h"
+    return f"{minutes // (60 * 24)}d"
+
+
+def upload_offers(jid=None):
+    """The owner's own recent uploads, shaped like offer records.
+
+    Numbered over everything sent, then filtered, so u3 means the same file
+    whether the list was asked for whole or for one chat. They carry a `ref`
+    rather than a `path`: the file itself is on WhatsApp's servers, and
+    `waref` fetches it back the moment one is attached.
+    """
+    ups = friend_lookup.recent_uploads(limit=UPLOAD_HANDLES)
+    names = friend_lookup.display_names({u["chat_jid"] for u in ups})
+    records = []
+    for n, up in enumerate(ups, 1):
+        if jid and up["chat_jid"] != jid:
+            continue
+        records.append({
+            "id": f"u{n}",
+            "name": up["filename"] or up["media_type"],
+            "ref": f"wa:{up['chat_jid']}/{up['id']}",
+            "origin": up["chat_jid"],
+            "origin_label": names.get(up["chat_jid"], up["chat_jid"]),
+            "at": up["ts"],
+            "status": f"sent {ago(up['ts'])} ago",
+            "upload": True,
+        })
+    return records
+
+
+def waref_path(ref):
+    """The local file behind a WhatsApp reference, fetching it if need be.
+
+    Asks bin/waref rather than keeping a second copy of the fetch here: what
+    the owner uploaded from their phone is not on this disk at all, but the
+    message row kept its key, so it downloads like any other media.
+    """
+    proc = subprocess.run([sys.executable, WAREF, "resolve", ref],
+                          capture_output=True, text=True)
+    out = (proc.stdout + proc.stderr).strip()
+    if proc.returncode != 0 or not out:
+        die(out or f"Could not get {ref} back from WhatsApp.")
+    return out.splitlines()[-1]
 
 
 def offer_lines(rec):
     """One offer as short stacked lines -- read out loud on a phone."""
-    out = [f"{rec['id']}  {rec['name']}",
+    out = [f"{rec['id']}  {file_preview(rec['name'])}",
            f"  {rec.get('origin_label') or rec.get('origin', '?')}",
            f"  {str(rec.get('at', ''))[:16]}  {rec.get('status', '')}"]
     if rec.get("note"):
         out.append(f"  {rec['note'][:120]}")
-    if not os.path.exists(rec["path"]):
+    if rec.get("path") and not os.path.exists(rec["path"]):
         out.append("  (gone from disk)")
     return out
 
 
 def cmd_offers(args, roster):
-    """What the agents have made: a chat's agent, or a project lane's.
+    """Files waiting to be released: what an agent made, and what the owner
+    uploaded themselves.
 
     A lane runs in its own project directory and talks to nobody -- it names a
     file in its answer and the direct watcher writes it down. This is the
     other end of that register: `wadraft offers vz` is how the friend side
     sees what the vz lane left for it.
+
+    The owner's own uploads are listed under the same handles because they
+    are wanted for the same second step -- a file sent to one chat is the
+    likeliest thing to want in another -- and because nothing else lists
+    them: `waref find` searches media by what was said around it, which is
+    not how anybody remembers a file they sent themselves.
     """
-    lane = None
+    lane = chat = None
     records = file_offers.load()
     if args.lane or args.target:
         key = file_offers.lane_key(args.lane or args.target)
@@ -633,21 +762,31 @@ def cmd_offers(args, roster):
             records = [r for r in records if r.get("origin") == chat.jid]
     if not args.all:
         records = [r for r in records if r.get("status") == file_offers.OFFERED]
-    where = f" from {lane.prefix}" if lane else ""
-    if not records:
-        print(f"No files offered{where}." if not args.all
-              else f"Nothing offered{where} yet.")
+    # A lane is asked about what it made; nothing the owner sent is its
+    # business. Everywhere else the two lists answer one question together.
+    uploads = [] if lane or not args.uploads \
+        else upload_offers(chat.jid if chat else None)[:args.uploads]
+    where = f" from {lane.prefix}" if lane else \
+        (f" to {chat.label}" if chat else "")
+    if not records and not uploads:
+        print(f"No files offered{where}, and nothing sent{where} lately."
+              if not args.all else f"Nothing offered{where} yet.")
         return
     if args.last:
-        rec = records[-1]
+        rec = (records or uploads)[-1 if records else 0]
         print("\n".join(offer_lines(rec)))
-        print(f"  {rec['path']}")
+        print(f"  {rec.get('path') or rec['ref']}")
         print(f"attach: --attach lane:{lane.prefix}" if lane
               else f"attach: --attach {rec['id']}")
         return
     for rec in records[-args.limit:]:
         print("\n".join(offer_lines(rec)))
-    print("attach: wadraft attach d7 f3")
+    if uploads:
+        print(f"you sent{where}:")
+        for rec in uploads:
+            print("\n".join(offer_lines(rec)))
+    print("attach: wadraft attach d7 "
+          + ("f3" if records else uploads[0]["id"]))
 
 
 def cmd_attach(args, roster):
@@ -694,26 +833,68 @@ def cmd_show(args, roster):
         print(f"sent at {d.get('sent_at')} as {d['sent_id']}")
 
 
-def cmd_edit(args, roster):
-    text = args.text
-    if args.file:
-        text = open(os.path.expanduser(args.file)).read().strip()
+def newest_pending(verb):
+    """The draft a command means when it is given no id.
+
+    Which is the newest one still waiting. A phone types `send`, not `send
+    d12`, and nearly always there is exactly one draft to mean -- but when
+    there is more than one, the newest is not safe to assume: drafts arrive
+    on their own while a chat is being read, so the one the owner has in
+    front of them is not necessarily the one that came last. So several
+    waiting is an answer, not a guess.
+    """
+    waiting = drafts.pending()
+    if not waiting:
+        die("Nothing is waiting. `wadraft drafts --all` shows what has been.")
+    if len(waiting) > 1:
+        lines = "\n".join("  " + drafts.summarize(d, width=90) for d in waiting)
+        die(f"{len(waiting)} drafts are waiting -- say which to {verb}:\n{lines}")
+    return waiting[0]
+
+
+def cmd_amend(args, roster):
+    """Hand the owner's remark about the waiting draft back to its agent.
+
+    Not an edit: the owner says what is wrong with the draft and the chat's
+    own agent writes the fix, in that chat's language and register, against
+    the briefing and history the draft came out of. A correction typed on a
+    phone in English does not have to be the words that go to a Ukrainian
+    friend.
+    """
+    comment = joined(args.text)
+    if not comment:
+        die("Nothing to say about it -- `wadraft amend make it shorter`.")
+    d = newest_pending("amend")
+    chat = roster.chats.get(d["chat_jid"])
+    if not chat:
+        die(f"{d['id']} is for {d['chat_label']}, which is no longer watched -- "
+            f"its agent cannot be asked. `wadraft send {d['id']} --text ...` "
+            f"sets the words by hand.")
+    before = d["text"]
+    text, note, err = friend_ai_watcher.amend_draft(roster, chat, d, comment)
+    if err:
+        die(f"{d['id']} is unchanged -- {err}.")
     if not text:
-        die("Nothing to save -- pass the new text, or --file.")
-    d = drafts.update(args.id, text=text)
-    if not d:
-        die(f"No draft {args.id}.")
-    print(f"{args.id} rewritten:\n{d['text']}")
+        print(f"{d['id']} left as it is -- {note}")
+        return
+    drafts.update(d["id"], text=text)
+    print(f"{d['id']} for {d['chat_label']} rewritten:")
+    print("---")
+    print(text)
+    print("---")
+    if text == before:
+        print("(which is what it already said)")
+    print(f"`wadraft send {d['id']}` sends it, `wadraft amend ...` again to keep going.")
 
 
 def cmd_send(args, roster):
-    d = drafts.get(args.id)
+    d = drafts.get(args.id) if args.id else newest_pending("send")
     if not d:
         die(f"No draft {args.id}.")
     if d["status"] != drafts.PENDING and not args.again:
-        die(f"{args.id} is already {d['status']}. `--again` sends it anyway.")
+        die(f"{d['id']} is already {d['status']}. `--again` sends it anyway.")
     if args.text:
-        d = drafts.update(args.id, text=args.text)
+        d = drafts.update(d["id"], text=args.text)
     chat = roster.chats.get(d["chat_jid"])
     if chat:
         lang = chat.language(friends_samples(chat) + [d["text"]])
@@ -732,7 +913,7 @@ def cmd_send(args, roster):
                             reply_to_message_id=quote)
     except Exception as e:
         die(f"Send failed: {e}")
-    drafts.mark_sent(args.id, (result or {}).get("message_id"))
+    drafts.mark_sent(d["id"], (result or {}).get("message_id"))
     if attachment:
         sent = file_offers.find(attachment)
         if sent and sent["path"] == attachment:
@@ -777,7 +958,7 @@ def cmd_say(args, roster):
     WHATSAPP_SAY_IRON=0 for good.
     """
     chat = one_chat(roster, args.target)
-    text = args.text
+    text = joined(args.text)
     if args.file:
         text = open(os.path.expanduser(args.file)).read().strip()
     if not text:
@@ -819,7 +1000,7 @@ def cmd_say(args, roster):
         die(f"Send failed: {e}\nKept as {record['id']} -- "
             f"`wadraft send {record['id']}` retries it.")
     drafts.mark_sent(record["id"], (result or {}).get("message_id"))
-    if offered:
+    if offered and not offered.get("upload"):
         file_offers.mark_sent(offered["id"], chat.label)
     # The chat's warm session has no idea this went out -- a resumed turn is
     # told only what newly arrived, so it would answer their next message as
@@ -869,10 +1050,93 @@ def cmd_drop(args, roster):
     _report_held(roster, d)
 
 
+# What `help` prints. It is read out loud into a WhatsApp reply as often as
+# it is read in a terminal, so it is examples rather than a grammar: every
+# line is a command that would actually run, short enough not to wrap, and
+# the few rules that are not guessable from a command line are spelled out
+# at the end in prose.
+HELP_TEXT = """what is waiting
+  wadraft drafts
+  wadraft show d7
+  wadraft amend too formal, and shorter
+  wadraft send
+  wadraft drop d7 answered by phone
+
+writing first, and reading
+  wadraft say Anna running late, sorry
+  wadraft say Anna I'll call at six --raw
+  wadraft read Anna
+  wadraft who Anna
+  wadraft held Anna
+  wadraft redraft Anna
+
+files
+  wadraft offers
+  wadraft attach d7 f3
+  wadraft attach d7 u2
+  wadraft say Anna here it is --attach u2
+
+the roster
+  wadraft chats
+  wadraft find sergey
+  wadraft watch <jid> --person Sergey
+  wadraft mode Anna auto
+  wadraft lang Anna ru
+  wadraft brief Anna
+  wadraft unwatch Anna
+
+worth knowing
+  say and amend take the rest of
+  the line: no quotes needed, and
+  an apostrophe is just a word.
+  send and amend with nothing after
+  them mean the one waiting draft,
+  and refuse to guess when more
+  than one is waiting.
+  say goes through the chat's own
+  agent unless you add --raw.
+  From the self-chat, "w: send d7"
+  runs the same line, no model.
+  wadraft help <command> for one
+  command's own flags."""
+
+
+def cmd_help(args, roster):
+    """The examples, or one subcommand's own flags."""
+    name = getattr(args, "topic", None)
+    if not name:
+        print(HELP_TEXT)
+        return
+    parser = SUBPARSERS.get(name)
+    if not parser:
+        die(f"No such command '{name}'. `wadraft help` lists them.")
+    parser.print_help()
+
+
+# Filled in by build_parser, so `help <command>` can print that command's own
+# argparse usage rather than a second hand-written copy of its flags.
+SUBPARSERS = {}
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="wadraft", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    # Not required: a bare `wadraft` prints the examples, which is what
+    # somebody who typed the bare name was asking for.
+    sub = p.add_subparsers(dest="cmd")
+    p.set_defaults(fn=cmd_help, topic=None)
+
+    real_add = sub.add_parser
+
+    def add_parser(name, **kw):
+        SUBPARSERS[name] = real_add(name, **kw)
+        return SUBPARSERS[name]
+
+    sub.add_parser = add_parser
+
+    h = sub.add_parser("help")
+    h.add_argument("topic", nargs="?", help="one command, for its own flags")
+    h.set_defaults(fn=cmd_help)
 
     c = sub.add_parser("chats")
     c.add_argument("--notes", action="store_true",
@@ -948,7 +1212,10 @@ def build_parser():
     rdf.set_defaults(fn=cmd_redraft)
 
     sy = sub.add_parser("say"); sy.add_argument("target")
-    sy.add_argument("text", nargs="?", default="")
+    # The rest of the line, unquoted: this is typed on a phone, where quoting
+    # a sentence is three extra taps and an apostrophe inside the quotes is a
+    # parse error rather than a word.
+    sy.add_argument("text", nargs="*", default=[])
     sy.add_argument("--file", help="read the text from a file instead")
     sy.add_argument("--attach", help="send a file with it -- f3, a path, or lane:vz")
     sy.add_argument("--gif", action="store_true", help="play the video as a GIF")
@@ -972,6 +1239,8 @@ def build_parser():
     of.add_argument("--last", action="store_true", help="only the newest, with its path")
     of.add_argument("--all", action="store_true", help="including ones already sent")
     of.add_argument("--limit", type=int, default=20)
+    of.add_argument("--uploads", type=int, default=UPLOADS_SHOWN, metavar="N",
+                    help="how many of your own recent uploads to list (0 off)")
     of.set_defaults(fn=cmd_offers)
 
     at = sub.add_parser("attach"); at.add_argument("id")
@@ -983,10 +1252,13 @@ def build_parser():
 
     s = sub.add_parser("show"); s.add_argument("id"); s.set_defaults(fn=cmd_show)
 
-    e = sub.add_parser("edit"); e.add_argument("id"); e.add_argument("text", nargs="?", default="")
-    e.add_argument("--file"); e.set_defaults(fn=cmd_edit)
+    # No id and no quotes: the draft is the one that is waiting, and the
+    # remark is the rest of the line.
+    am = sub.add_parser("amend"); am.add_argument("text", nargs="*", default=[])
+    am.set_defaults(fn=cmd_amend)
 
-    sd = sub.add_parser("send"); sd.add_argument("id"); sd.add_argument("--text")
+    sd = sub.add_parser("send"); sd.add_argument("id", nargs="?")
+    sd.add_argument("--text")
     sd.add_argument("--reply", action="store_true", help="quote their message")
     sd.add_argument("--no-reply", action="store_true", help="send without quoting")
     sd.add_argument("--no-file", action="store_true", help="send the text without the attachment")

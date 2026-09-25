@@ -146,9 +146,12 @@ database; so should anything else that needs to find an old file.
 
 Two limits worth knowing before promising a file:
 
-- **Outbound media is not kept in the store.** What we uploaded stays wherever it
-  was made, so `resolve` falls back to `attachments/` by name for a sent message,
-  and says so plainly when neither exists.
+- **What this machine sent is not kept.** A file the bridge uploaded stays
+  wherever it was made, and no key was kept to fetch it back, so `resolve`
+  falls back to `attachments/` by name and says so plainly when that is gone.
+  A file the *owner* uploaded from their phone is different: it arrived here
+  as an ordinary message, key and all, so it downloads on demand like inbound
+  media. `wadraft offers` lists those under `u1`, `u2`, ... ready to attach.
 - **WhatsApp expires media after a few weeks.** A file nobody downloaded at the
   time is gone, and the bridge returns a 403. Say it is gone; do not offer to
   re-fetch it.

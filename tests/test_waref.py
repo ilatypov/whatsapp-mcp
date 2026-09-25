@@ -6,9 +6,11 @@ from the repo root.
 
 What is being pinned: a reference resolves to a path without a ledger of its
 own -- the message database is the record -- and the three ways a file can be
-missing are told apart. Inbound media sits in the store; media we sent is not
-copied there and falls back to the attachments directory by name; media
-WhatsApp has expired is gone, and the answer says so instead of retrying.
+missing are told apart. Inbound media sits in the store; a file the
+owner uploaded from their phone kept its key and is fetched back like any
+other; a file this machine sent kept none and falls back to the attachments
+directory by name; media WhatsApp has expired is gone, and the answer says
+so instead of retrying.
 """
 
 import io
@@ -37,25 +39,32 @@ _spec.loader.exec_module(waref)
 SCHEMA = """
 CREATE TABLE messages (
     id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TIMESTAMP,
-    is_from_me INTEGER, media_type TEXT, filename TEXT,
+    is_from_me INTEGER, media_type TEXT, filename TEXT, media_key BLOB,
     quoted_message_id TEXT, edited_at TIMESTAMP
 )
 """
 
+# The key column is the difference between the two outbound rows: PHONE1 was
+# uploaded by the owner and reached this machine as a message, so WhatsApp can
+# still be asked for it; OUT1 and OUT2 were sent by the bridge itself.
 ROWS = [
-    # id, chat, sender, content, ts, from_me, media_type, filename
+    # id, chat, sender, content, ts, from_me, media_type, filename, media_key
     ("IN1", "friend@lid", "friend", "look", "2026-09-23 10:00:00+00:00",
-     0, "image", "photo.jpg"),
+     0, "image", "photo.jpg", b"k"),
     ("IN2", "friend@lid", "friend", "old one", "2026-08-01 10:00:00+00:00",
-     0, "image", "gone.jpg"),
+     0, "image", "gone.jpg", b"k"),
     ("OUT1", "friend@lid", "", "here", "2026-09-23 11:00:00+00:00",
-     1, "document", "made.pdf"),
+     1, "document", "made.pdf", None),
     ("OUT2", "friend@lid", "", "here", "2026-09-23 11:30:00+00:00",
-     1, "document", "vanished.pdf"),
+     1, "document", "vanished.pdf", None),
+    ("PHONE1", "friend@lid", "", "from the phone",
+     "2026-09-23 11:45:00+00:00", 1, "image", "shot.jpg", b"k"),
     ("TEXT1", "friend@lid", "friend", "just words", "2026-09-23 12:00:00+00:00",
-     0, "", ""),
-    ("DUP", "a@lid", "a", "x", "2026-09-23 12:00:00+00:00", 0, "image", "d.jpg"),
-    ("DUP", "b@lid", "b", "x", "2026-09-23 12:00:00+00:00", 0, "image", "d.jpg"),
+     0, "", "", None),
+    ("DUP", "a@lid", "a", "x", "2026-09-23 12:00:00+00:00", 0, "image",
+     "d.jpg", b"k"),
+    ("DUP", "b@lid", "b", "x", "2026-09-23 12:00:00+00:00", 0, "image",
+     "d.jpg", b"k"),
 ]
 
 
@@ -73,7 +82,8 @@ class WarefCase(unittest.TestCase):
         con.execute(SCHEMA)
         con.executemany(
             "INSERT INTO messages (id, chat_jid, sender, content, timestamp, "
-            "is_from_me, media_type, filename) VALUES (?,?,?,?,?,?,?,?)", ROWS)
+            "is_from_me, media_type, filename, media_key) "
+            "VALUES (?,?,?,?,?,?,?,?,?)", ROWS)
         con.commit()
         con.close()
 
@@ -144,7 +154,16 @@ class WarefCase(unittest.TestCase):
         with unittest.mock.patch.object(waref, "download") as dl:
             said = self.expect_exit(["resolve", "wa:friend@lid/OUT2"])
         dl.assert_not_called()
-        self.assertIn("sent from here", said)
+        self.assertIn("uploaded by this machine", said)
+
+    def test_a_file_the_owner_uploaded_is_fetched_back(self):
+        fetched = str(self.store / "friend@lid" / "shot.jpg")
+        with unittest.mock.patch.object(
+                waref, "download",
+                return_value={"success": True, "path": fetched}) as dl:
+            got = self.run_cli(["resolve", "wa:friend@lid/PHONE1"]).strip()
+        dl.assert_called_once_with("PHONE1", "friend@lid")
+        self.assertEqual(got, fetched)
 
     def test_an_undownloaded_inbound_file_is_fetched_once(self):
         fetched = str(self.store / "friend@lid" / "gone.jpg")
