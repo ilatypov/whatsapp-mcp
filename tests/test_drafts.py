@@ -120,11 +120,12 @@ class WatcherDecisionTests(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("WHATSAPP_DRAFTS_FILE", None)
 
-    def answer(self, text, session=None):
-        # classify_and_answer hands back the session its turn ran in as well
-        # as the reply, so the next message in the chat can resume it.
+    def answer(self, text, session=None, model="Sonnet 5"):
+        # classify_and_answer hands back the session its turn ran in and the
+        # model that wrote the reply, as well as the reply itself: the next
+        # message in the chat resumes the one, and the owner is told the other.
         return unittest.mock.patch.object(
-            self.w, "classify_and_answer", lambda *a, **k: (text, session))
+            self.w, "classify_and_answer", lambda *a, **k: (text, session, model))
 
     ROW = ("MSGID", "привет, ты дома?", "2026-09-21 10:00:00+00:00", 0, None, None, None)
 
@@ -189,14 +190,12 @@ class WatcherDecisionTests(unittest.TestCase):
         # Sonnet rather than on whatever `claude -p` would pick by default.
         seen = {}
 
-        class Done:
-            returncode = 0
-            stdout = json.dumps({"result": "SKIP"})
+        def done(cmd, prompt, timeout, on_tool=None):
+            seen["cmd"] = cmd
+            return 0, {"result": "SKIP"}, "", "claude-sonnet-5"
 
         chat = friends.FriendChat("a@lid", label="Anna", kind="dm", mode="draft")
-        with unittest.mock.patch.object(
-                self.w.subprocess, "run",
-                lambda cmd, **k: (seen.update(cmd=cmd), Done())[1]):
+        with unittest.mock.patch.object(self.w, "run_streaming_turn", done):
             self.w.classify_and_answer(chat, "Anna", "Anna", "привет", "", "", "", "")
         cmd = seen["cmd"]
         self.assertIn("--model", cmd)

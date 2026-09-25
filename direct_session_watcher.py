@@ -68,6 +68,10 @@ from wa_watcher_common import (
     PROJECT_DIR,
     ATTACH_DIR,
     PipeReader,
+    describe_tool_use,
+    model_label,
+    tool_reporter,
+    tool_task,
     ATTACH_INSTRUCTIONS,
     DB_PATH,
     TRANSIT_INSTRUCTIONS,
@@ -556,169 +560,6 @@ def save_state(state):
     _save_state(STATE_PATH, state)
 
 
-# What each tool is *doing*, as a phrase someone reading the chat can follow.
-# The value is (verb, key): the verb says the task, the key names the one
-# argument worth showing with it -- a path, a pattern, a url. A note is meant
-# to read like a line of narration, not like the call that produced it, so
-# nothing here prints an argument list or a tool's raw name.
-TOOL_PHRASES = {
-    "Read": ("Reading", "file_path"),
-    "Write": ("Writing", "file_path"),
-    "Edit": ("Editing", "file_path"),
-    "NotebookEdit": ("Editing", "notebook_path"),
-    "Glob": ("Looking for files matching", "pattern"),
-    "Grep": ("Searching for", "pattern"),
-    "WebFetch": ("Reading", "url"),
-    "WebSearch": ("Searching the web for", "query"),
-    "ToolSearch": ("Looking up a tool for", "query"),
-    "TodoWrite": ("Updating its task list", None),
-    "ExitPlanMode": ("Putting up a plan", None),
-    "BashOutput": ("Checking on a background command", None),
-    "KillShell": ("Stopping a background command", None),
-}
-
-# Tools whose own input already carries a sentence written for a human. Bash
-# is the one that matters -- its description ("Show working tree status") is
-# better than any verb we could put in front of the command line.
-TOOL_OWN_DESCRIPTION = ("Bash", "Task", "Agent")
-
-
-def tool_display_name(name):
-    """mcp__claude_ai_Gmail__search_threads -> Gmail, search threads.
-
-    Returns (server, action) with the transport spelling taken off: the
-    mcp__ prefix carries no information once you know a connector answered,
-    and the underscores would be eaten by WhatsApp's italics anyway.
-    """
-    if not name.startswith("mcp__"):
-        return None, name
-    parts = name[len("mcp__"):].split("__")
-    if len(parts) < 2:
-        return None, name
-    server = parts[0]
-    if server.startswith("claude_ai_"):
-        server = server[len("claude_ai_"):]
-    action = " ".join("__".join(parts[1:]).split("_")).strip()
-    return server.replace("_", " "), action
-
-
-def first_detail(tool_input, keys):
-    for key in keys:
-        value = tool_input.get(key)
-        if isinstance(value, str) and value.strip():
-            return " ".join(value.split())
-    return ""
-
-
-# Fallback order for a tool nobody here has heard of -- a connector tool, a
-# skill's own tool. Whichever of these it happens to carry is the closest
-# thing it has to saying what it is about.
-GENERIC_DETAIL_KEYS = (
-    "description", "query", "prompt", "command", "file_path", "path",
-    "pattern", "url", "name",
-)
-
-
-# Words that start a command without being the point of it -- the scaffolding
-# in front of the program actually being run.
-COMMAND_SCAFFOLD = ("cd", "export", "set", "source", ".", "exec", "time")
-
-# A leading VAR=value, which is scaffolding of the same kind.
-ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-
-def summarize_command(command):
-    """A command line reduced to the program it runs.
-
-    Only ever the fallback: a Bash call is supposed to carry a description,
-    and when it does that sentence is used instead. Pasting the line itself
-    is the wrong thing for a chat -- a pipeline or a heredoc is a screenful,
-    and the note is meant to be glanceable -- so keep the part that says what
-    is happening: a `cd` and a leading VAR=value are scaffolding, and the
-    first real program, with its subcommand where it has one, is the news.
-    """
-    text = " ".join(command.split())
-    for segment in re.split(r"\s*(?:&&|\|\||[|;])\s*", text):
-        words = segment.split()
-        while words and ASSIGNMENT.match(words[0]):
-            words.pop(0)
-        if not words or words[0] in COMMAND_SCAFFOLD:
-            continue
-        phrase = words[0].rsplit("/", 1)[-1]
-        # A subcommand ("git status") is worth the second word; a flag, a
-        # path or a quoted script body is not -- that is the command line
-        # again, which is what this is here to avoid.
-        if len(words) > 1 and re.fullmatch(r"[a-z][a-z0-9_-]{0,15}", words[1]):
-            phrase += " " + words[1]
-        return phrase
-    return text[:40]
-
-
-def tool_task(name, tool_input):
-    """One phrase saying what this call is for, in the present tense."""
-    if name in TOOL_OWN_DESCRIPTION:
-        said = first_detail(tool_input, ("description",))
-        if said:
-            return said
-        # No description written for us: fall back to the thing itself rather
-        # than to a bare tool name, which would say nothing at all.
-        if name == "Bash":
-            return "Running " + summarize_command(
-                first_detail(tool_input, ("command",)))
-        return "Handing a subtask to " + (
-            first_detail(tool_input, ("subagent_type",)) or "a subagent")
-    if name == "Skill":
-        return f"Using the {first_detail(tool_input, ('skill',))} skill".strip()
-    if name in TOOL_PHRASES:
-        verb, key = TOOL_PHRASES[name]
-        detail = first_detail(tool_input, (key,)) if key else ""
-        if name == "Grep":
-            where = first_detail(tool_input, ("path", "glob"))
-            if detail and where:
-                return f"{verb} {detail} in {where}"
-        return f"{verb} {detail}".strip()
-    server, action = tool_display_name(name)
-    detail = first_detail(tool_input, GENERIC_DETAIL_KEYS)
-    if server:
-        phrase = f"Asking {server} to {action}"
-    else:
-        phrase = f"Running {action}"
-    return f"{phrase}: {detail}" if detail else phrase
-
-
-def describe_tool_use(item):
-    task = tool_task(item.get("name", "?"), item.get("input", {}) or {})
-    task = " ".join(task.split())[:140]
-    # A progress note is a turn with no prose in it -- just the one line. Fence
-    # it: WhatsApp leaves nothing inside a fence interpreted, so the paths and
-    # snake_case names in a task survive with their underscores intact, and the
-    # note reads as machinery rather than as something we said.
-    # Nothing in the note is columnar, so let WhatsApp wrap it: hard-wrapping
-    # would split a path across lines and cost the one-tap copy.
-    return "```\n" + f"→ {task}" + "\n```"
-
-
-def tool_reporter(on_progress):
-    """Wraps on_progress so a turn reports every tool it uses.
-
-    Every call gets its note, however long the turn runs: the notes are how
-    the user follows a turn, so going quiet partway through is worse than a
-    busy thread. The one guard is about the chat rather than the tools -- a
-    repeat of the note just sent is dropped, since a retried command reads as
-    a duplicate message, not as news.
-    """
-    seen = {"last": None}
-
-    def report(item):
-        note = describe_tool_use(item)
-        if note == seen["last"]:
-            return
-        seen["last"] = note
-        on_progress(note)
-
-    return report
-
-
 def render_turns(history):
     """Plain user/assistant text for each past turn -- no tool calls, no tool
     output, just what was actually said. This is the whole point: it's the
@@ -821,6 +662,10 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
     last_text = None
     cost_usd = None
     rate_info = None
+    # Which model the CLI actually resolved to. MODEL_ARGS names an alias at
+    # most, and may name nothing at all, so the id in the stream is the only
+    # place the answer is written down.
+    model_id = None
 
     def with_rate(text):
         """This turn's text and its usage footer, kept apart.
@@ -833,7 +678,8 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
         in teaches the model the shape, so the text is stripped of a
         self-written footer as well -- otherwise the loop feeds itself.
         """
-        return strip_rate_footer(text), rate_limit_note(rate_info, always=True)
+        return strip_rate_footer(text), rate_limit_note(rate_info, always=True,
+                                                        model=model_id)
 
     # Binary pipes, unbuffered, for the same reason the lane runner uses
     # them: the loop waits on select(), which cannot see bytes a text
@@ -918,7 +764,10 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
                         continue
 
                     etype = event.get("type")
-                    if etype == "assistant":
+                    if etype == "system" and event.get("subtype") == "init":
+                        model_id = event.get("model") or model_id
+                    elif etype == "assistant":
+                        model_id = event.get("message", {}).get("model") or model_id
                         for item in event.get("message", {}).get("content", []):
                             if item.get("type") == "tool_use":
                                 report_tool(item)
@@ -955,6 +804,8 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
 
     if cost_usd:
         log(f"turn cost: ${cost_usd:.4f}")
+    if model_id:
+        log(f"answered by {model_label(model_id)} ({model_id})")
     rate_summary = rate_limit_summary(rate_info)
     if rate_summary:
         log(f"rate limits: {rate_summary}")

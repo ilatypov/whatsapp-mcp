@@ -11,6 +11,15 @@ the default — it does not send: it queues the reply here and posts a short
 notice in the self-chat. In a chat on **autopilot** it sends immediately.
 Autopilot is refused for groups, and that refusal is not negotiable from here.
 
+A drafting turn narrates itself while it runs, the way the self-chat watcher
+does: one line per tool call into the self-chat, so a turn that spends a
+minute reading a timetable does not look stuck. Autopilot chats stay silent —
+nobody is waiting on a turn that sends by itself. The notice at the end names
+the model that wrote the draft (`draft d12 for Anna · Sonnet 5`), which is the
+only place that says it: the watcher is pinned by alias, and an alias does not
+say which numbered version answered. `WHATSAPP_FRIENDS_WATCH=0` turns the
+narration off.
+
 Everything is driven by one command. Always call it by the path below,
 leading `~` and all — the shell expands it, and a relative path is
 refused:

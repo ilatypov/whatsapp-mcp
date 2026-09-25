@@ -26,6 +26,7 @@ carrying one of those tags, in any language, so it never answers itself or
 another watcher (friends.AI_TAG_RE).
 """
 
+import collections
 import json
 import os
 import re
@@ -60,11 +61,14 @@ from wa_watcher_common import (
     fetch_new_messages,
     home_env,
     log as _log,
+    model_label,
     ride_home_note,
     ride_instructions,
+    run_streaming_turn,
     save_state as _save_state,
     send_reply as _send_reply,
     start_wake_listener,
+    tool_reporter,
     transit_home_note,
 )
 
@@ -568,8 +572,65 @@ def drop_session(cursor):
     cursor.pop("session", None)
 
 
+# What one reply turn came back with, beyond its payload: the exit status,
+# whatever the process said on stderr, and the id of the model that actually
+# answered (an alias in CLAUDE_MODEL does not say which numbered version the
+# CLI resolved it to).
+Turn = collections.namedtuple("Turn", "returncode stderr model")
+
+def turn_model(payload):
+    """The model a finished turn actually ran on, as a name ("Sonnet 5").
+
+    A turn that reports its result rather than its stream has no init event
+    to read the id off, but it bills what it used -- and what it billed is
+    what answered.
+    """
+    used = list((payload or {}).get("modelUsage") or {})
+    return model_label(used[0]) if used else ""
+
+
+# Whether a drafting turn narrates itself into the self-chat while it runs.
+# On by default, off with WHATSAPP_FRIENDS_WATCH=0 for a machine where the
+# owner would rather the chat stayed quiet until there is a draft in it.
+WATCH = os.environ.get("WHATSAPP_FRIENDS_WATCH", "1").strip() not in ("0", "no", "off")
+
+
+def watcher_progress(label, watched=True):
+    """A sink for this turn's tool calls, or None when nobody is watching.
+
+    The self-chat watcher narrates its own turns as they run, one line per
+    tool call, because a turn that goes quiet for a minute looks stuck. A
+    draft is read at the same desk by the same person, so the turn that
+    writes one is narrated the same way and to the same place -- tagged like
+    the draft notice, which is what keeps the direct watcher from reading it
+    back as a question the owner typed.
+
+    An autopilot chat gets None. It answers unattended by design, so nobody
+    is waiting on the turn, and narrating it would put a line in the owner's
+    chat every time a friend said hello.
+    """
+    if not (watched and WATCH and NOTIFY and NOTIFY_JID):
+        return None
+
+    def send(note):
+        try:
+            _send_reply(NOTIFY_JID, NOTIFY_PREFIX, f"{label}\n{note}")
+        except Exception as e:
+            log(f"Could not send a progress note for {label}: {e}")
+
+    return tool_reporter(send)
+
+
 def classify_and_answer(chat, who, audience, content, history, media_note,
                         past_media_note, quoted_note, resume_id=None):
+    """The reply this message deserves, or None for one not worth sending.
+
+    Returns (answer, session, model): the text (CLASSIFY_FAILED when the call
+    itself failed), the session the turn ran in for the next one to resume,
+    and the name of the model that wrote it -- which the owner is told along
+    with the draft, since a watcher pinned to an alias cannot say it
+    otherwise.
+    """
     autopilot = chat.may_autopilot
     audience_note = (AUTOPILOT_NOTE if autopilot else DRAFT_NOTE).format(
         audience=audience, owner=OWNER)
@@ -612,28 +673,26 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         quoted_note=quoted_note,
     )
 
+    # Somewhere for the turn to narrate itself while it runs -- None when
+    # this chat answers unattended. See watcher_progress.
+    on_tool = watcher_progress(chat.label, watched=not autopilot)
+
     def run(resume):
         cmd = ["claude", "-p", "--model", CLAUDE_MODEL,
                "--allowedTools", ALLOWED_TOOLS,
-               "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"]
+               "--disallowedTools", DISALLOWED_TOOLS]
         if resume:
             cmd += ["--resume", resume]
         try:
-            result = subprocess.run(
-                cmd,
-                # The prompt carries the chat's own words and its briefing, so
-                # it goes in on stdin rather than into `ps`.
-                input=followup_prompt if resume else full_prompt,
-                capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
-            )
+            # The prompt carries the chat's own words and its briefing, so it
+            # goes in on stdin rather than into `ps`.
+            rc, payload, stderr, model_id = run_streaming_turn(
+                cmd, followup_prompt if resume else full_prompt,
+                CLAUDE_TIMEOUT, on_tool=on_tool)
         except subprocess.TimeoutExpired:
             log(f"claude -p timed out after {CLAUDE_TIMEOUT}s for {chat.label}")
             return None, None
-        try:
-            payload = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            payload = None
-        return result, payload
+        return Turn(rc, stderr, model_id), payload
 
     resumed = bool(resume_id)
     result, payload = run(resume_id)
@@ -649,7 +708,7 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         result, payload = run(None)
 
     if result is None:
-        return CLASSIFY_FAILED, None
+        return CLASSIFY_FAILED, None, ""
     if result.returncode != 0 or (payload and payload.get("is_error")):
         if payload:
             reason = payload.get("result") or payload.get("subtype") or "unknown API error"
@@ -657,15 +716,18 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         else:
             log(f"claude -p failed: {result.stderr.strip()[:300] or '(no output)'}")
         auth_alert.report_failure_from_watcher(
-            f"{(payload or {}).get('result', '')}\n{result.stdout}\n{result.stderr}")
-        return CLASSIFY_FAILED, None
+            f"{(payload or {}).get('result', '')}\n{result.stderr}")
+        return CLASSIFY_FAILED, None, ""
     if payload is None:
-        log(f"claude -p returned non-JSON output: {result.stdout.strip()[:500]}")
-        return CLASSIFY_FAILED, None
+        log(f"claude -p ended without a result: {result.stderr.strip()[:500] or '(no output)'}")
+        return CLASSIFY_FAILED, None, ""
     cost = payload.get("total_cost_usd")
     if cost is not None:
         log(f"turn cost ({chat.label}, "
             f"{'resumed' if resumed else 'fresh'}): ${cost:.4f}")
+    model = model_label(result.model)
+    if model:
+        log(f"drafted for {chat.label} by {model} ({result.model})")
     # Billed to the chat: the reply turn is most of what a chat spends, so a
     # share computed without it would say the windows are all photographs.
     usage_budget.record(chat.jid, cost, kind="reply")
@@ -675,11 +737,11 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     session_id = payload.get("session_id") if resumed or RESUME else None
     out = (payload.get("result") or "").strip()
     if not out or out.upper().startswith("SKIP"):
-        return None, (session_id, resumed)
+        return None, (session_id, resumed), model
     if HEDGE_RE.search(out):
         log(f"Treating as SKIP -- reply hedged about its own necessity: {out[:150]}")
-        return None, (session_id, resumed)
-    return out, (session_id, resumed)
+        return None, (session_id, resumed), model
+    return out, (session_id, resumed), model
 
 
 COMPOSE_PROMPT = """You are putting {owner}'s own words into a WhatsApp message to {audience}. {owner} typed the note below and it goes out over their name, tagged as machine-written. Your job is to render that note as the message -- not to answer it, not to decide anything it leaves open, and not to improve on what it decides.
@@ -764,6 +826,7 @@ def compose_owner_message(roster, chat, text, language=""):
             or "no output"
         return None, f"the composing call failed: {reason}"
     usage_budget.record(chat.jid, payload.get("total_cost_usd"), kind="say")
+    log(f"Composed for {chat.label} by {turn_model(payload) or 'the default model'}")
     out = friends.strip_ai_tag((payload.get("result") or "").strip())
     if not out or out.upper().startswith("SKIP"):
         return None, "the model read the note as something other than a message to send"
@@ -855,6 +918,7 @@ def amend_draft(roster, chat, draft, comment):
             or "no output"
         return None, "", f"the amending call failed: {reason}"
     usage_budget.record(chat.jid, payload.get("total_cost_usd"), kind="amend")
+    log(f"Amended {draft.get('id')} by {turn_model(payload) or 'the default model'}")
     out = friends.strip_ai_tag((payload.get("result") or "").strip())
     if not out:
         return None, "", "the amending call came back empty"
@@ -928,16 +992,22 @@ def notify_offers(chat_label, offered):
         log(f"Could not notify the self-chat about the offer: {e}")
 
 
-def notify_owner(record, reason=""):
+def notify_owner(record, reason="", model=""):
     """Tell the self-chat a draft is waiting. Best-effort: a failed notice
-    must not lose the draft, which is already on disk by now."""
+    must not lose the draft, which is already on disk by now.
+
+    `model` names what wrote it ("Sonnet 5"). The owner is about to decide
+    whether to send these words over their own name, and which model chose
+    them is part of what that decision is made on.
+    """
     if not (NOTIFY and NOTIFY_JID):
         return
     text = " ".join((record.get("text") or "").split())
     if len(text) > 300:
         text = text[:299] + "…"
     trigger = " ".join((record.get("trigger", {}).get("excerpt") or "").split())[:160]
-    lines = [f"draft {record['id']} for {record['chat_label']}"]
+    head = f"draft {record['id']} for {record['chat_label']}"
+    lines = [f"{head} \u00b7 {model}" if model else head]
     if trigger:
         lines.append(f"they said: {trigger}")
     lines.append(f"reply: {text}")
@@ -980,9 +1050,9 @@ def handle_message(roster, chat, row, cursor):
     history = "" if resume_id else format_history(roster, chat, history_pairs)
     past_media_note = maybe_fetch_referenced_media(chat, content, history_pairs)
 
-    answer, session = classify_and_answer(chat, who, audience, display, history,
-                                          media_note, past_media_note, quoted_note,
-                                          resume_id=resume_id)
+    answer, session, model = classify_and_answer(
+        chat, who, audience, display, history, media_note, past_media_note,
+        quoted_note, resume_id=resume_id)
     if session:
         remember_session(cursor, key, chat, session[0], session[1])
     elif answer is CLASSIFY_FAILED:
@@ -1048,7 +1118,8 @@ def handle_message(roster, chat, row, cursor):
                                 attachment=attach_path, gif=attach_gif,
                                 reply_to=msg_id if quote else None,
                                 trigger=trigger, lang=lang)
-            notify_owner(record, reason="(autopilot send failed -- it is a draft instead)")
+            notify_owner(record, reason="(autopilot send failed -- it is a draft instead)",
+                         model=model)
             notify_offers(chat.label, offered)
         return
 
@@ -1057,7 +1128,7 @@ def handle_message(roster, chat, row, cursor):
                         reply_to=msg_id if quote else None,
                         trigger=trigger, lang=lang)
     log(f"Drafted {record['id']} for {chat.label} [{lang}]: {answer[:150]}")
-    notify_owner(record)
+    notify_owner(record, model=model)
     notify_offers(chat.label, offered)
 
 

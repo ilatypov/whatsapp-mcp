@@ -9,6 +9,7 @@ import datetime
 import json
 import os
 import re
+import select
 import sqlite3
 import subprocess
 import tempfile
@@ -585,6 +586,36 @@ DESCRIBE_MEDIA_PROMPT = (
 # reading in a day, and then it says nothing on the one morning it matters --
 # so it appears only once there is something to act on: half the five-hour
 # window gone, or most of the week's.
+# A model id as a person names it: "claude-opus-5" -> "Opus 5",
+# "claude-haiku-4-5-20251001" -> "Haiku 4.5". Every watcher is pinned by
+# alias ("sonnet", or nothing at all and the CLI's default decides), and an
+# alias does not say which numbered version actually answered -- which is the
+# whole reason a reply carries this. Anything unrecognised is returned as it
+# came: a wrong guess about the name would be worse than the raw id.
+_MODEL_RE = re.compile(r"^claude-([a-z]+)-(\d+(?:-\d+)*)")
+# The older ordering, where the number came first: claude-3-5-sonnet-20241022.
+_MODEL_RE_OLD = re.compile(r"^claude-(\d+(?:-\d+)*)-([a-z]+)")
+
+
+def model_label(model_id):
+    """"Opus 5" for a model id, "" for nothing."""
+    text = (model_id or "").strip()
+    if not text:
+        return ""
+    match = _MODEL_RE.match(text)
+    if match:
+        family, number = match.group(1), match.group(2)
+    else:
+        match = _MODEL_RE_OLD.match(text)
+        if not match:
+            return text
+        number, family = match.group(1), match.group(2)
+    # The release date, where the id carries one, is not part of the name
+    # anybody uses: claude-haiku-4-5-20251001 is Haiku 4.5.
+    parts = [p for p in number.split("-") if len(p) < 6]
+    return f"{family.capitalize()} {'.'.join(parts)}".strip()
+
+
 RATE_FIVE_HOUR_FLOOR = 0.50
 RATE_SEVEN_DAY_FLOOR = 0.80
 
@@ -605,7 +636,7 @@ def _rate_reset_clock(epoch, now=None):
     return clock if when.date() == now.date() else f"{when:%a} {clock}"
 
 
-def rate_limit_note(info, now=None, always=False):
+def rate_limit_note(info, now=None, always=False, model=None):
     """One short line about the account's usage, or None to stay quiet.
 
     `info` is the `rate_limit_info` of a stream-json `rate_limit_event`, which
@@ -617,9 +648,16 @@ def rate_limit_note(info, now=None, always=False):
     is for the owner's own chat, where the numbers are the status line he
     would otherwise have to go to a terminal to read; a friend's chat gets
     the quiet default, since the account's usage is none of their business.
+
+    `model` is the id the turn actually ran on, and leads the note when it is
+    known: which model answered is the other half of the status line, and a
+    watcher pinned by alias cannot say it any other way. It is reported even
+    when the windows have nothing worth mentioning -- unlike a utilization,
+    it is news on every turn.
     """
+    name = model_label(model)
     if not isinstance(info, dict):
-        return None
+        return f"({name})" if name else None
     windows = info.get("unifiedWindows") or {}
     blocked = info.get("status") not in (None, "allowed")
     parts = []
@@ -639,8 +677,9 @@ def rate_limit_note(info, now=None, always=False):
             piece += f" \u00b7 resets {clock}"
         parts.append(piece)
     if not parts:
-        return None
-    return "(" + "; ".join(parts) + ")"
+        return f"({name})" if name else None
+    windows = "; ".join(parts)
+    return f"({name} \u00b7 {windows})" if name else f"({windows})"
 
 
 # A footer the model wrote itself, imitating one it saw on its own past
@@ -650,7 +689,8 @@ def rate_limit_note(info, now=None, always=False):
 # the live note lands under it -- two footers, the top one wrong. Cutting a
 # footer-shaped last line off the model's text breaks that loop: ours is
 # added afterwards, so nothing real is lost.
-_RATE_FOOTER_RE = re.compile(r"\n\s*\((?:5h|7d)\s+\d{1,3}%[^()\n]*\)\s*$")
+_RATE_FOOTER_RE = re.compile(
+    r"\n\s*\((?:[^()\n]*\u00b7\s*)?(?:5h|7d)\s+\d{1,3}%[^()\n]*\)\s*$")
 
 
 def strip_rate_footer(text):
@@ -680,6 +720,270 @@ def rate_limit_summary(info):
     if status and status != "allowed":
         parts.append(str(status))
     return " ".join(parts)
+
+
+# ---------------------------------------------------------------------
+# Narrating a turn while it runs.
+#
+# A turn that goes quiet for a minute looks stuck, so every tool call it
+# makes is turned into one short line and sent to whoever is waiting on
+# it. That started in the self-chat watcher and now serves all of them:
+# the owner reviewing a friend's draft is waiting on that turn the same
+# way, and should be able to watch it work.
+# ---------------------------------------------------------------------
+
+# What each tool is *doing*, as a phrase someone reading the chat can follow.
+# The value is (verb, key): the verb says the task, the key names the one
+# argument worth showing with it -- a path, a pattern, a url. A note is meant
+# to read like a line of narration, not like the call that produced it, so
+# nothing here prints an argument list or a tool's raw name.
+TOOL_PHRASES = {
+    "Read": ("Reading", "file_path"),
+    "Write": ("Writing", "file_path"),
+    "Edit": ("Editing", "file_path"),
+    "NotebookEdit": ("Editing", "notebook_path"),
+    "Glob": ("Looking for files matching", "pattern"),
+    "Grep": ("Searching for", "pattern"),
+    "WebFetch": ("Reading", "url"),
+    "WebSearch": ("Searching the web for", "query"),
+    "ToolSearch": ("Looking up a tool for", "query"),
+    "TodoWrite": ("Updating its task list", None),
+    "ExitPlanMode": ("Putting up a plan", None),
+    "BashOutput": ("Checking on a background command", None),
+    "KillShell": ("Stopping a background command", None),
+}
+
+# Tools whose own input already carries a sentence written for a human. Bash
+# is the one that matters -- its description ("Show working tree status") is
+# better than any verb we could put in front of the command line.
+TOOL_OWN_DESCRIPTION = ("Bash", "Task", "Agent")
+
+
+def tool_display_name(name):
+    """mcp__claude_ai_Gmail__search_threads -> Gmail, search threads.
+
+    Returns (server, action) with the transport spelling taken off: the
+    mcp__ prefix carries no information once you know a connector answered,
+    and the underscores would be eaten by WhatsApp's italics anyway.
+    """
+    if not name.startswith("mcp__"):
+        return None, name
+    parts = name[len("mcp__"):].split("__")
+    if len(parts) < 2:
+        return None, name
+    server = parts[0]
+    if server.startswith("claude_ai_"):
+        server = server[len("claude_ai_"):]
+    action = " ".join("__".join(parts[1:]).split("_")).strip()
+    return server.replace("_", " "), action
+
+
+def first_detail(tool_input, keys):
+    for key in keys:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
+
+# Fallback order for a tool nobody here has heard of -- a connector tool, a
+# skill's own tool. Whichever of these it happens to carry is the closest
+# thing it has to saying what it is about.
+GENERIC_DETAIL_KEYS = (
+    "description", "query", "prompt", "command", "file_path", "path",
+    "pattern", "url", "name",
+)
+
+
+# Words that start a command without being the point of it -- the scaffolding
+# in front of the program actually being run.
+COMMAND_SCAFFOLD = ("cd", "export", "set", "source", ".", "exec", "time")
+
+# A leading VAR=value, which is scaffolding of the same kind.
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def summarize_command(command):
+    """A command line reduced to the program it runs.
+
+    Only ever the fallback: a Bash call is supposed to carry a description,
+    and when it does that sentence is used instead. Pasting the line itself
+    is the wrong thing for a chat -- a pipeline or a heredoc is a screenful,
+    and the note is meant to be glanceable -- so keep the part that says what
+    is happening: a `cd` and a leading VAR=value are scaffolding, and the
+    first real program, with its subcommand where it has one, is the news.
+    """
+    text = " ".join(command.split())
+    for segment in re.split(r"\s*(?:&&|\|\||[|;])\s*", text):
+        words = segment.split()
+        while words and ASSIGNMENT.match(words[0]):
+            words.pop(0)
+        if not words or words[0] in COMMAND_SCAFFOLD:
+            continue
+        phrase = words[0].rsplit("/", 1)[-1]
+        # A subcommand ("git status") is worth the second word; a flag, a
+        # path or a quoted script body is not -- that is the command line
+        # again, which is what this is here to avoid.
+        if len(words) > 1 and re.fullmatch(r"[a-z][a-z0-9_-]{0,15}", words[1]):
+            phrase += " " + words[1]
+        return phrase
+    return text[:40]
+
+
+def tool_task(name, tool_input):
+    """One phrase saying what this call is for, in the present tense."""
+    if name in TOOL_OWN_DESCRIPTION:
+        said = first_detail(tool_input, ("description",))
+        if said:
+            return said
+        # No description written for us: fall back to the thing itself rather
+        # than to a bare tool name, which would say nothing at all.
+        if name == "Bash":
+            return "Running " + summarize_command(
+                first_detail(tool_input, ("command",)))
+        return "Handing a subtask to " + (
+            first_detail(tool_input, ("subagent_type",)) or "a subagent")
+    if name == "Skill":
+        return f"Using the {first_detail(tool_input, ('skill',))} skill".strip()
+    if name in TOOL_PHRASES:
+        verb, key = TOOL_PHRASES[name]
+        detail = first_detail(tool_input, (key,)) if key else ""
+        if name == "Grep":
+            where = first_detail(tool_input, ("path", "glob"))
+            if detail and where:
+                return f"{verb} {detail} in {where}"
+        return f"{verb} {detail}".strip()
+    server, action = tool_display_name(name)
+    detail = first_detail(tool_input, GENERIC_DETAIL_KEYS)
+    if server:
+        phrase = f"Asking {server} to {action}"
+    else:
+        phrase = f"Running {action}"
+    return f"{phrase}: {detail}" if detail else phrase
+
+
+def describe_tool_use(item):
+    task = tool_task(item.get("name", "?"), item.get("input", {}) or {})
+    task = " ".join(task.split())[:140]
+    # A progress note is a turn with no prose in it -- just the one line. Fence
+    # it: WhatsApp leaves nothing inside a fence interpreted, so the paths and
+    # snake_case names in a task survive with their underscores intact, and the
+    # note reads as machinery rather than as something we said.
+    # Nothing in the note is columnar, so let WhatsApp wrap it: hard-wrapping
+    # would split a path across lines and cost the one-tap copy.
+    return "```\n" + f"→ {task}" + "\n```"
+
+
+def tool_reporter(on_progress):
+    """Wraps on_progress so a turn reports every tool it uses.
+
+    Every call gets its note, however long the turn runs: the notes are how
+    the user follows a turn, so going quiet partway through is worse than a
+    busy thread. The one guard is about the chat rather than the tools -- a
+    repeat of the note just sent is dropped, since a retried command reads as
+    a duplicate message, not as news.
+    """
+    seen = {"last": None}
+
+    def report(item):
+        note = describe_tool_use(item)
+        if note == seen["last"]:
+            return
+        seen["last"] = note
+        on_progress(note)
+
+    return report
+
+
+def run_streaming_turn(cmd, prompt, timeout, on_tool=None):
+    """One `claude -p` turn, narrated while it runs instead of after it.
+
+    Same contract as the `--output-format json` call this replaces: returns
+    (returncode, payload, stderr, model_id), where payload is the turn's
+    `result` event -- the very dict that mode would have printed, so a caller
+    still reads result/is_error/session_id/total_cost_usd straight out of it.
+    What the stream buys is timing. The events arrive as the turn works, so
+    every tool call can be put in front of whoever is waiting on it, and the
+    id of the model that actually answered is on the wire rather than only
+    in the bill.
+
+    `cmd` is the argument list without the output flags, which are added
+    here. `on_tool` is called with each tool_use block (see tool_reporter).
+    Raises subprocess.TimeoutExpired, like subprocess.run would.
+    """
+    args = list(cmd) + ["--output-format", "stream-json", "--verbose"]
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, bufsize=0)
+    try:
+        proc.stdin.write(prompt.encode())
+    except OSError:
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    payload = None
+    model_id = None
+    last_text = None
+    stderr_tail = []
+    readers = [PipeReader(proc.stdout, "out"), PipeReader(proc.stderr, "err")]
+    deadline = time.time() + timeout
+    try:
+        while True:
+            if time.time() > deadline:
+                proc.kill()
+                raise subprocess.TimeoutExpired(args, timeout)
+            live = [r for r in readers if not r.eof]
+            if not live:
+                break
+            ready = select.select([r.fd for r in live], [], [], 1.0)[0]
+            lines = []
+            for reader in live:
+                if reader.fd in ready:
+                    got = reader.read()
+                    if reader.tag == "err":
+                        stderr_tail = (stderr_tail + got)[-40:]
+                    else:
+                        lines += got
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                etype = event.get("type")
+                if etype == "system" and event.get("subtype") == "init":
+                    model_id = event.get("model") or model_id
+                elif etype == "assistant":
+                    model_id = event.get("message", {}).get("model") or model_id
+                    for item in event.get("message", {}).get("content", []):
+                        if item.get("type") == "tool_use" and on_tool:
+                            on_tool(item)
+                        elif (item.get("type") == "text"
+                              and item.get("text", "").strip()):
+                            last_text = item["text"].strip()
+                elif etype == "rate_limit_event":
+                    # The account's utilization, which a one-shot `json` turn
+                    # is never told -- the per-chat budget can only learn it
+                    # from a stream like this one (usage_budget.note_windows).
+                    usage_budget.note_windows(event.get("rate_limit_info"))
+                elif etype == "result":
+                    payload = event
+    finally:
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    if payload is not None and not (payload.get("result") or "").strip() and last_text:
+        # A result that came back empty but had text along the way: the turn
+        # said something, and losing it would report a failure that did not
+        # happen.
+        payload = dict(payload, result=last_text)
+    return proc.returncode, payload, "\n".join(stderr_tail).strip(), model_id
 
 
 def require_chat_jid(var_name):

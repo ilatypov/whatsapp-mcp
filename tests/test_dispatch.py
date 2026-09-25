@@ -367,6 +367,31 @@ class DirectTurnArgsTest(unittest.TestCase):
         self.assertEqual(reply, "ok")
         self.assertTrue(note.startswith("(5h 90%"), note)
 
+    def test_the_footer_names_the_model_that_answered(self):
+        """The alias in MODEL_ARGS does not say which numbered version ran,
+        and the self-chat's footer is the status line -- so the id the CLI
+        reports in its init event is what goes in front of the owner."""
+        init = json.dumps({"type": "system", "subtype": "init",
+                           "model": "claude-opus-5"}) + "\n"
+        rate = json.dumps({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"unifiedWindows": {
+                "five_hour": {"utilization": 0.9}}},
+        }) + "\n"
+        with unittest.mock.patch("subprocess.Popen",
+                                 return_value=FakeProc([init, rate, self.RESULT])):
+            reply, note = watcher.run_claude("hi", {}, False, lambda _n: None)
+        self.assertEqual(reply, "ok")
+        self.assertTrue(note.startswith("(Opus 5 \u00b7 5h 90%"), note)
+
+    def test_the_model_is_reported_even_with_no_usage_reading(self):
+        init = json.dumps({"type": "system", "subtype": "init",
+                           "model": "claude-sonnet-5"}) + "\n"
+        with unittest.mock.patch("subprocess.Popen",
+                                 return_value=FakeProc([init, self.RESULT])):
+            _reply, note = watcher.run_claude("hi", {}, False, lambda _n: None)
+        self.assertEqual(note, "(Sonnet 5)")
+
     def test_a_footer_the_model_wrote_itself_is_cut_off(self):
         """One stale footer in history teaches the shape, and from then on
         the model writes its own and the live one lands underneath it."""

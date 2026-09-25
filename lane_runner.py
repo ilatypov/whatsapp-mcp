@@ -43,7 +43,7 @@ import time
 
 import lanes
 import usage_budget
-from wa_watcher_common import (PipeReader, rate_limit_note,
+from wa_watcher_common import (PipeReader, model_label, rate_limit_note,
                                rate_limit_summary, strip_rate_footer,
                                user_message_json, write_prompt_file)
 
@@ -336,6 +336,10 @@ class Resident:
         last_text = None
         denied = []
         rate = {}
+        # Which model the resident is running on. A lane is pinned by alias
+        # if at all (LANES_MODEL), so the id in its own stream is the only
+        # place that says which numbered version is answering.
+        model = {}
 
         def finish(reply):
             if denied:
@@ -356,7 +360,8 @@ class Resident:
             # all, so it learns to write one itself; drop that before adding
             # the live one, or every reply carries two.
             reply = strip_rate_footer(reply)
-            note = rate_limit_note(rate.get("info"), always=True)
+            note = rate_limit_note(rate.get("info"), always=True,
+                                   model=model.get("id"))
             return f"{reply}\n\n{note}" if note else reply
 
         while True:
@@ -424,7 +429,13 @@ class Resident:
                 if note not in denied:
                     denied.append(note)
                 self.log(f"[{self.lane.prefix}] permission denied: {note}")
+            elif etype == "system" and event.get("subtype") == "init":
+                model["id"] = event.get("model") or model.get("id")
+                if model.get("id"):
+                    self.log(f"[{self.lane.prefix}] running on "
+                             f"{model_label(model['id'])} ({model['id']})")
             elif etype == "assistant":
+                model["id"] = event.get("message", {}).get("model") or model.get("id")
                 for item in event.get("message", {}).get("content", []):
                     if item.get("type") == "tool_use":
                         on_progress(item)

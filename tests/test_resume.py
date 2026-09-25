@@ -86,22 +86,24 @@ class ResumeEligibilityTests(unittest.TestCase):
 
 
 class Done:
-    def __init__(self, result="SKIP", rc=0, session_id="NEW"):
-        self.returncode = rc
-        self.stdout = json.dumps({"result": result, "session_id": session_id,
-                                  "is_error": rc != 0})
-        self.stderr = ""
+    """One finished turn, in the shape run_streaming_turn hands back:
+    (returncode, the result event, stderr, the model that answered)."""
+
+    def __init__(self, result="SKIP", rc=0, session_id="NEW",
+                 model="claude-sonnet-5"):
+        self.value = (rc, {"result": result, "session_id": session_id,
+                           "is_error": rc != 0}, "", model)
 
 
 class ResumedTurnTests(unittest.TestCase):
     def run_turn(self, resume_id, results):
         seen = []
 
-        def fake_run(cmd, **kwargs):
-            seen.append((cmd, kwargs.get("input") or ""))
-            return results.pop(0)
+        def fake_run(cmd, prompt, timeout, on_tool=None):
+            seen.append((cmd, prompt))
+            return results.pop(0).value
 
-        with unittest.mock.patch.object(w.subprocess, "run", fake_run), \
+        with unittest.mock.patch.object(w, "run_streaming_turn", fake_run), \
              unittest.mock.patch.object(w.chat_brief, "brief_note",
                                         lambda *a, **k: "brief"), \
              unittest.mock.patch.object(w.usage_budget, "record",
@@ -114,13 +116,13 @@ class ResumedTurnTests(unittest.TestCase):
         return out, seen
 
     def test_a_fresh_turn_carries_the_history_and_no_resume_flag(self):
-        (_answer, _session), seen = self.run_turn(None, [Done()])
+        (_answer, _session, _model), seen = self.run_turn(None, [Done()])
         cmd, prompt = seen[0]
         self.assertNotIn("--resume", cmd)
         self.assertIn("HISTORY LINE", prompt)
 
     def test_a_resumed_turn_drops_the_history_from_the_prompt(self):
-        (_answer, _session), seen = self.run_turn("SID", [Done()])
+        (_answer, _session, _model), seen = self.run_turn("SID", [Done()])
         cmd, prompt = seen[0]
         self.assertEqual(cmd[cmd.index("--resume") + 1], "SID")
         self.assertNotIn("HISTORY LINE", prompt)
@@ -129,7 +131,7 @@ class ResumedTurnTests(unittest.TestCase):
         self.assertLess(len(prompt), 1000)
 
     def test_a_session_the_cli_will_not_open_is_rebuilt_not_failed(self):
-        (answer, (session_id, resumed)), seen = self.run_turn(
+        (answer, (session_id, resumed), _model), seen = self.run_turn(
             "GONE", [Done(rc=1), Done(result="да", session_id="NEW")])
         self.assertEqual(answer, "да")
         self.assertEqual(session_id, "NEW")
@@ -142,7 +144,7 @@ class ResumedTurnTests(unittest.TestCase):
         with unittest.mock.patch.object(w.auth_alert,
                                         "report_failure_from_watcher",
                                         lambda *a, **k: None):
-            (answer, session_id), seen = self.run_turn(None, [Done(rc=1)])
+            (answer, session_id, _model), seen = self.run_turn(None, [Done(rc=1)])
         self.assertIs(answer, w.CLASSIFY_FAILED)
         self.assertIsNone(session_id)
         self.assertEqual(len(seen), 1, "a fresh turn must not be retried")

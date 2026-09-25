@@ -19,7 +19,8 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("WHATSAPP_DIRECT_CHAT_JID", "test@s.whatsapp.net")
 
 import wa_watcher_common  # noqa: E402
-from wa_watcher_common import rate_limit_note, rate_limit_summary  # noqa: E402
+from wa_watcher_common import (model_label, rate_limit_note,  # noqa: E402
+                               rate_limit_summary, strip_rate_footer)
 
 
 def info(five, seven, status="allowed", hours=2):
@@ -85,6 +86,55 @@ class RateLimitNoteTests(unittest.TestCase):
         broken = info(0.9, 0.1)
         broken["unifiedWindows"]["five_hour"]["resetsAt"] = "not a time"
         self.assertEqual(rate_limit_note(broken), "(5h 90%)")
+
+
+class ModelNameTests(unittest.TestCase):
+    """Which model answered, said the way a person says it.
+
+    Every watcher is pinned by alias -- "sonnet", or nothing at all -- so the
+    id the CLI reports back is the only place the version number exists.
+    """
+
+    def test_the_family_and_its_number(self):
+        self.assertEqual(model_label("claude-opus-5"), "Opus 5")
+        self.assertEqual(model_label("claude-fable-5-1"), "Fable 5.1")
+
+    def test_a_release_date_is_not_part_of_the_name(self):
+        self.assertEqual(model_label("claude-haiku-4-5-20251001"), "Haiku 4.5")
+        self.assertEqual(model_label("claude-opus-4-1-20250805"), "Opus 4.1")
+
+    def test_the_older_ordering_still_reads(self):
+        self.assertEqual(model_label("claude-3-5-sonnet-20241022"), "Sonnet 3.5")
+
+    def test_nothing_and_nonsense_are_survived(self):
+        self.assertEqual(model_label(""), "")
+        self.assertEqual(model_label(None), "")
+        # An id in a shape nobody here has seen goes through as it came: a
+        # guess at the name would be worse than the raw string.
+        self.assertEqual(model_label("some-new-thing"), "some-new-thing")
+
+
+class FooterModelTests(unittest.TestCase):
+    """The model leads the footer -- the other half of the status line."""
+
+    def test_the_model_comes_before_the_windows(self):
+        note = rate_limit_note(info(0.03, 0.01), always=True,
+                               model="claude-opus-5")
+        self.assertTrue(note.startswith("(Opus 5 \u00b7 5h 3%"), note)
+
+    def test_the_model_is_news_even_when_the_windows_are_not(self):
+        # Utilization below the floors says nothing worth reading; which
+        # model answered is worth reading on every turn.
+        self.assertEqual(rate_limit_note(info(0.02, 0.02), model="claude-sonnet-5"),
+                         "(Sonnet 5)")
+        self.assertEqual(rate_limit_note(None, always=True, model="claude-sonnet-5"),
+                         "(Sonnet 5)")
+
+    def test_a_footer_with_a_model_in_it_is_still_stripped_from_history(self):
+        # A session that has seen one of its own footers writes another; the
+        # stripper has to recognise the new shape or every reply ends in two.
+        reply = "да, дома\n\n(Opus 5 \u00b7 5h 12%; 7d 3%)"
+        self.assertEqual(strip_rate_footer(reply), "да, дома")
 
 
 class ResetClockZoneTests(unittest.TestCase):

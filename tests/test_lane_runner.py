@@ -109,7 +109,12 @@ while True:
                 if mode == "denied_explained" else "echo: " + text)
         print(json.dumps({"type": "result", "result": said}), flush=True)
         continue
-    if mode in ("usage_high", "usage_low"):
+    if mode in ("usage_high", "usage_low", "model"):
+        if mode == "model":
+            # The init event a real resident opens with, which is where the
+            # id of the model actually answering comes from.
+            print(json.dumps({"type": "system", "subtype": "init",
+                              "model": "claude-opus-5"}), flush=True)
         # The account's usage, which every real turn reports just before its
         # result -- high enough to be worth a footer, or not.
         used = 0.81 if mode == "usage_high" else 0.11
@@ -481,6 +486,14 @@ class UsageFooterTests(ResidentTestCase):
         self.assertTrue(reply.startswith("echo: hello"))
         self.assertIn("5h 11%", reply)
         self.assertTrue(any("rate limits: 5h 11%" in line for line in self.logged))
+
+    def test_the_footer_says_which_model_answered(self):
+        # A lane is pinned by alias at most, so the id the resident reports
+        # is the only thing that says which numbered version is on the line.
+        res = self.resident("model")
+        reply = res.ask("hello", lambda item: None)
+        self.assertIn("(Opus 5 \u00b7 5h 11%", reply)
+        self.assertTrue(any("running on Opus 5" in line for line in self.logged))
 
 
 if __name__ == "__main__":
