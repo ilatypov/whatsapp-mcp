@@ -1,6 +1,6 @@
 ---
 name: local-transit
-description: This skill should be used when the user asks when a bus, train or the ION leaves or arrives, whether they have missed the last one, how long a trip takes, what is delayed, how to get somewhere by transit, when a VIA Rail train runs or where it is right now, or asks for a ride link (Lyft/Uber). Covers GO Transit, Grand River Transit, the ION and VIA Rail from local data -- no browser, no API key.
+description: This skill should be used when the user asks when a bus, train, streetcar or the ION leaves or arrives, whether they have missed the last one, how long a trip takes, what is delayed, how to get somewhere by transit, when a VIA Rail train runs or where it is right now, or asks for a ride link (Lyft/Uber). Covers GO Transit, Grand River Transit, the ION, the TTC and VIA Rail from local data -- no browser, no API key.
 ---
 
 # Local transit, rail and ride lookups
@@ -11,7 +11,7 @@ leading `~`, and a relative path is refused by the watchers' permission
 rules. A checkout somewhere other than `~/whatsapp-mcp` is called by its own
 absolute path instead.
 
-## Buses and regional trains (GO, GRT, ION)
+## Buses and regional trains (GO, GRT, ION, TTC)
 
 ```
 ~/whatsapp-mcp/transit_tools/transit next <stop>
@@ -21,9 +21,16 @@ absolute path instead.
 ```
 
 Answers from a sqlite copy of the published GTFS feeds, with realtime delays
-layered on where the agency publishes them. Flags: `--feed go|grt|ion`,
+layered on where the agency publishes them. Flags: `--feed go|grt|ion|ttc`,
 `-r/--route`, `-n <count>`, `--at "YYYY-MM-DD HH:MM"` (the agency's own
 timezone; without it, now).
+
+TTC covers Toronto, where a trip out of Waterloo ends: GO gets somebody to
+Union and the subway and streetcars take them from there. Its schedules and
+its realtime are both keyless. One quirk belongs to it and not to the others:
+Toronto publishes a board that can start days in the future, so a query
+inside that gap is answered by naming the window on disk rather than by
+"nothing scheduled" — run `transit update ttc` if that window is stale.
 
 Times are the scheduled ones unless a live delay is shown. Say which you are
 quoting. If nothing runs — late evening, a Sunday — say that plainly instead
@@ -61,6 +68,25 @@ Prints both resolved addresses, road distance, drive time, and a link that
 opens the app with the trip filled in. Send the addresses **with** the link —
 a place name can resolve to the wrong side of town. It cannot book and cannot
 quote a fare; the app shows the price before the rider confirms.
+
+### The user's own route in: "r:"
+
+A message the user types in their self-chat prefixed `r:` is handed straight
+to this script by the watcher — no model, no turn, no tokens:
+
+```
+r: home to Conestoga Mall
+r: uber home to Union Station
+r: both home to the airport
+r: -p xl home to Pearson
+r: where Kitchener GO
+r: help
+```
+
+Lyft unless another service is named, and the bare word `home` becomes their
+own address. So when all they want is one link, the useful answer is often
+the line to type rather than the output of running the script yourself. Like
+`w:`, the prefix sticks until they address something else.
 
 ## Where "home" is
 

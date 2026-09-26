@@ -32,6 +32,25 @@ FEEDS = {
         },
         "weak_dh": True,
     },
+    # Toronto's schedules come off their CKAN open-data portal, where the
+    # zip keeps one resource id and is overwritten in place; if that URL ever
+    # 404s, the current one is in
+    # api/3/action/package_show?id=ttc-routes-and-schedules. Realtime is
+    # keyless. This is by far the biggest feed in the region -- loading it
+    # roughly quintuples transit.db -- but it is what answers anything past
+    # Union.
+    "ttc": {
+        "name": "TTC",
+        "static": "https://ckan0.cf.opendata.inter.prod-toronto.ca/dataset/"
+                  "7795b45e-e65a-4465-81fc-c36b9dfff169/resource/"
+                  "cfb6b2b8-6191-41e3-bda1-b175c51148cb/download/"
+                  "opendata_ttc_schedules.zip",
+        "rt": {
+            "tripupdates": "https://bustime.ttc.ca/gtfsrt/trips",
+            "vehicles": "https://bustime.ttc.ca/gtfsrt/vehicles",
+            "alerts": "https://bustime.ttc.ca/gtfsrt/alerts",
+        },
+    },
     "ion": {
         "name": "ION light rail",
         "static": "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/2",
@@ -397,6 +416,28 @@ def _keyring_key(feed):
         return keyring.get_password(KEYRING_SERVICE, os.environ.get("USER", "")) or ""
     except Exception:
         return ""
+
+
+def out_of_window(db, feeds, when):
+    """The loaded feeds whose service window does not contain `when`.
+
+    Returns [(feed, start_date, end_date)]. An agency can publish a board
+    that starts days from now -- Toronto routinely does -- and a query inside
+    that gap comes back empty for want of data, not for want of buses. The
+    difference matters to anyone reading the answer, so callers say which one
+    it is rather than printing "nothing scheduled" for both.
+    """
+    day = when.strftime("%Y%m%d")
+    gaps = []
+    for feed in sorted(set(feeds)):
+        row = db.execute(
+            "SELECT start_date, end_date FROM feeds WHERE feed=?", (feed,)
+        ).fetchone()
+        if not row or not row["start_date"]:
+            continue
+        if day < row["start_date"] or (row["end_date"] and day > row["end_date"]):
+            gaps.append((feed, row["start_date"], row["end_date"]))
+    return gaps
 
 
 def rt_url(feed, kind):

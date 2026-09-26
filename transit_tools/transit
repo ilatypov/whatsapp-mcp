@@ -81,6 +81,12 @@ def cmd_next(args, db):
     deps = G.departures(db, [r["stop_id"] for r in rows], when=when,
                         feed=args.feed, route=args.route, limit=args.limit)
     if not deps:
+        gaps = G.out_of_window(db, {r["feed"] for r in rows}, when.astimezone(tz))
+        if gaps:
+            sys.exit("; ".join(
+                f"the {f} schedule on disk covers {a}..{b or '?'}, which is not "
+                f"{when.astimezone(tz):%Y%m%d}" for f, a, b in gaps)
+                + " -- run: transit update")
         sys.exit(f"nothing scheduled from {rows[0]['stop_name']} in the next 6 h")
 
     live = {}

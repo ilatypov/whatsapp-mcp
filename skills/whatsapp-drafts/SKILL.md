@@ -20,6 +20,19 @@ only place that says it: the watcher is pinned by alias, and an alias does not
 say which numbered version answered. `WHATSAPP_FRIENDS_WATCH=0` turns the
 narration off.
 
+A voice note is transcribed the moment it is seen — locally, by Whisper — and
+the words go back into the chat it was spoken in, as a quote-reply to the note
+itself (`🎤 "…"`), signed with that chat's own language tag like any reply. So
+the transcript sits under the recording where both sides can read it, and the
+other party sees what they are about to be answered about. That happens in the
+poll loop, not in the turn that answers, so a message held behind a waiting
+draft and a message an autopilot chat answers unattended are both transcribed;
+and the draft notice quotes the words as `they said (voice): …` instead of
+leaving the trigger blank, which is what a voice note used to do. A note in
+the owner's own chat keeps the `[claude] [voice] ` tag instead, so the
+self-chat watcher skips it. `WHATSAPP_FRIENDS_TRANSCRIPTS=0` turns the echo
+off.
+
 Everything is driven by one command. Always call it by the path below,
 leading `~` and all — the shell expands it, and a relative path is
 refused:
@@ -274,6 +287,9 @@ So when what they asked for is exactly one command, the useful answer is
 often the line to type rather than the output of running it yourself. The
 prefix sticks: their next message with no prefix is a wadraft command too,
 until they address something else.
+
+`r:` is the same arrangement for ride links (`r: home to Conestoga Mall`,
+`r: help`) — see the local-transit skill.
 
 ## Reading what they actually said
 

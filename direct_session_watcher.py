@@ -171,6 +171,119 @@ WADRAFT_SLOW = ("brief", "briefs", "redraft", "amend", "say")
 WADRAFT_MAX_CHARS = 3000
 WADRAFT_TAIL_COMMANDS = ("read", "held")
 
+# The ride lane: "r: home to Conestoga Mall" is the trip, and the ride script
+# answers it with no model in front of it. Same bargain as the wadraft lane --
+# a link is one command's worth of work, and a session that would only have
+# run that command is a turn spent on nothing. Lyft unless another service is
+# named, which is this chat's own preference and matches its prompt.
+RIDE_SCRIPT = os.path.join(PROJECT_DIR, "ride_tools", "ride")
+RIDE_SERVICES = ("lyft", "uber", "both", "where")
+# Two geocodes and an OSRM route, each of which can be slow the first time and
+# is cached after; nothing here waits on a model.
+RIDE_TIMEOUT = 120
+RIDE_HELP = (
+    "```\n"
+    "r: home to Conestoga Mall\n"
+    "  a Lyft link, both ends\n"
+    "  resolved, road distance\n"
+    "r: uber home to Union\n"
+    "  Uber instead of Lyft\n"
+    "r: both home to the airport\n"
+    "  one link of each\n"
+    "r: -p xl home to Pearson\n"
+    "  a bigger Lyft (xl, lux)\n"
+    "r: where Kitchener GO\n"
+    "  what an address resolves\n"
+    "  to, before riding on it\n"
+    "r: help\n"
+    "  this page\n"
+    "```\n"
+    "The word *home* is your own address. No model runs on these, and "
+    "nothing is booked: the link opens the app, which shows the fare before "
+    "you confirm."
+)
+
+
+def ride_argv(text):
+    """The argv a "r:" message means.
+
+    Three conveniences, and nothing else -- this lane is the script, not a
+    layer over it. A trip with no service named gets Lyft, since that is what
+    this chat asks for by default. A flag may lead, so the service is looked
+    for at the first word that is not one. And a bare "home" becomes the
+    owner's own address, because that substitution is the one thing the
+    script cannot do for itself and the reason a person would rather type
+    three words than an address.
+    """
+    try:
+        argv = shlex.split(text)
+    except ValueError:
+        # An odd number of quotes: a plain split still runs, and the script
+        # says what it made of the words.
+        argv = text.split()
+    lead = next((a for a in argv if not a.startswith("-")), "")
+    if lead.lower() not in RIDE_SERVICES:
+        argv.insert(0, "lyft")
+    if HOME_ADDRESS:
+        argv = [HOME_ADDRESS if a.lower() in ("home", "дом") else a for a in argv]
+    return argv
+
+
+def ride_message(text):
+    """The script's output as one WhatsApp message.
+
+    The addresses, the distance and any warning go in a fence, where
+    WhatsApp cannot eat the punctuation in a street name. Every link stays
+    outside it on a line of its own: the whole point of the answer is a thing
+    to tap, and a URL is only reliably tappable as bare text.
+    """
+    parts, buf = [], []
+
+    def flush():
+        block = "\n".join(buf).strip()
+        buf.clear()
+        if block:
+            parts.append("```\n" + block + "\n```")
+
+    for line in text.splitlines():
+        if line.strip().startswith("http"):
+            flush()
+            parts.append(line.strip())
+        else:
+            buf.append(line)
+    flush()
+    return "\n".join(parts)
+
+
+def run_ride(body):
+    """One turn on the ride lane: the message after "r:" is the trip.
+
+    No model runs here and nothing is sent to one. A bad invocation is not
+    caught in advance either -- the script's own usage is a better answer
+    than anything this function could write about it.
+    """
+    text = (body or "").strip()
+    if not text or text.lower().lstrip("-") in ("help", "h", "?"):
+        return RIDE_HELP
+    argv = ride_argv(text)
+    try:
+        proc = subprocess.run([sys.executable, RIDE_SCRIPT] + argv,
+                              cwd=PROJECT_DIR, capture_output=True, text=True,
+                              timeout=RIDE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return f"(ride is still resolving that after {RIDE_TIMEOUT}s -- gave up waiting)"
+    except Exception as e:
+        return f"(could not run ride: {e})"
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if not out:
+        return "```\n" + (err or "(no output)") + "\n```"
+    body_text = ride_message("\n\n".join(p for p in (out, err) if p))
+    # Said every time, because it is the one thing about a ride link a person
+    # can get wrong: it is an offer, not a car on its way.
+    return body_text + "\nThe app shows the fare before you confirm; nothing is booked here."
+
+
 # How many "lane X answered, and here is what the chat looked like after it"
 # marks to keep. Only the newest one older than a given message is ever read,
 # so this is just enough history to survive a few turns answered out of order.
@@ -281,7 +394,13 @@ SYSTEM_PROMPT_BASE = (
     "with the trip already set up. "
     + ride_instructions(["lyft", "uber"])
     + ride_home_note(HOME_ADDRESS)
-    + "\n"
+    + "\nThe user can also run that script without you: a message prefixed "
+    "\"" + lanes.RIDE_PREFIX + ":\" is handed straight to it, no model "
+    "involved -- `r: home to Conestoga Mall` for a Lyft, `r: uber ...` or "
+    "`r: both ...` for the others, `r: where <address>` to check one, and "
+    "the bare word home standing for their own address. So when all they "
+    "want is one link, it is fair to answer with the line to type rather "
+    "than running the script yourself; `r: help` prints the examples.\n"
     "You already have Bash access to query the shared WhatsApp message "
     "database directly at " + DB_PATH + " "
     "(sqlite3, use Python's sqlite3 module -- the sqlite3 CLI binary isn't "
@@ -926,8 +1045,8 @@ def lane_tag(key, lane):
     """
     if lane is not None:
         return f"{lane.tag} "
-    if key == lanes.WADRAFT_PREFIX:
-        return f"[{lanes.WADRAFT_PREFIX}] "
+    if key in (lanes.WADRAFT_PREFIX, lanes.RIDE_PREFIX):
+        return f"[{key}] "
     return ""
 
 
@@ -1243,6 +1362,12 @@ def main():
                         if has_media:
                             body += saved_attachment(msg_id, media_type)
                         prompt = body
+                    elif key == lanes.RIDE_PREFIX:
+                        # Two addresses and nothing else. A photo attached to
+                        # one is not an argument to anything, so it is not
+                        # described either -- that would spend a model call
+                        # on the one lane whose point is not spending one.
+                        prompt = body
                     else:
                         prompt = body
                         quoted_note = resolve_quoted_message(quoted_message_id)
@@ -1287,6 +1412,10 @@ def main():
                         # rate footer, because nothing was spent on a model.
                         rate_note = None
                         reply = run_wadraft(body, on_progress)
+                    elif key == lanes.RIDE_PREFIX:
+                        # Same bargain, and the same reason for no footer.
+                        rate_note = None
+                        reply = run_ride(body)
                     elif lane is not None:
                         # A lane's footer is added by the runner itself,
                         # after its session has produced the text, so none of

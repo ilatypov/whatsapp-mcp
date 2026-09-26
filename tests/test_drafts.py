@@ -295,7 +295,7 @@ class HoldingWatcherTests(unittest.TestCase):
         self.handled = []
         h = unittest.mock.patch.object(
             self.w, "handle_message",
-            lambda roster, chat, row, cursor: self.handled.append(row[0]))
+            lambda roster, chat, row, cursor, **kw: self.handled.append(row[0]))
         h.start()
         self.addCleanup(h.stop)
         self.roster = friends.Roster(path=self.path)

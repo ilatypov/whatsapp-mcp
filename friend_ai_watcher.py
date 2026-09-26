@@ -129,6 +129,14 @@ CLAUDE_MODEL = os.environ.get("WHATSAPP_FRIENDS_MODEL", "").strip() or "sonnet"
 # owner finds them by asking.
 NOTIFY_JID = os.environ.get("WHATSAPP_DIRECT_CHAT_JID", "").strip()
 NOTIFY_PREFIX = "[claude] [draft] "
+# A transcript echoed into the owner's own chat carries this tag rather than
+# a language one, so the direct watcher skips it instead of reading it back as
+# a question the owner typed. Every other chat gets its own language's tag
+# (friends.prefix_for) -- see report_transcript.
+TRANSCRIPT_PREFIX = "[claude] [voice] "
+# What marks an echoed transcript as spoken rather than written, in any
+# language, so the line needs no wording of its own.
+VOICE_MARK = "\U0001f3a4"
 NOTIFY = os.environ.get("WHATSAPP_FRIENDS_NOTIFY", "1").strip() not in ("0", "no", "off")
 
 # Read a newly watched chat's recent past once and carry the briefing in every
@@ -594,6 +602,66 @@ def turn_model(payload):
 # owner would rather the chat stayed quiet until there is a draft in it.
 WATCH = os.environ.get("WHATSAPP_FRIENDS_WATCH", "1").strip() not in ("0", "no", "off")
 
+# Whether a voice note's words are put in the self-chat as they are read.
+# Off with WHATSAPP_FRIENDS_TRANSCRIPTS=0.
+TRANSCRIPTS = os.environ.get("WHATSAPP_FRIENDS_TRANSCRIPTS", "1").strip() not in ("0", "no", "off")
+
+
+def transcript_text(desc):
+    """The words out of an audio describe_media result, or None.
+
+    describe_media hands back a voice note as 'transcript: "..."' (see
+    wa_watcher_common.describe_media). That shape is right in a prompt, where
+    it tells the model what it is reading, and wrong everywhere the owner
+    reads it -- so it is unwrapped here rather than at each call site. A
+    result that arrives in some other shape is taken as the words.
+    """
+    text = (desc or "").strip()
+    if text.lower().startswith("transcript:"):
+        text = text.split(":", 1)[1].strip()
+    if len(text) > 1 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1].strip()
+    return text or None
+
+
+def report_transcript(chat, text, msg_id=None):
+    """Echo a voice note's words back into the chat it came from.
+
+    Not a notice to the owner: it goes where the note was spoken, quoting it,
+    so the words sit under the audio for everyone in that conversation -- the
+    other party can read what they will be answered about, the owner can read
+    it without leaving the chat, and a group gets one readable line instead of
+    a recording each member has to play.
+
+    A voice message reaches the database with empty `content`, so Whisper's
+    text is the only written record of it anywhere. That is why this ignores
+    both WATCH and autopilot: an autopilot chat is precisely the one whose
+    reply went without the owner, and the transcript is how they see what it
+    was answering. Best-effort -- a failed echo must not stop the draft it
+    belongs to.
+    """
+    if not TRANSCRIPTS:
+        return
+    body = " ".join((text or "").split())
+    if not body:
+        return
+    if len(body) > 600:
+        body = body[:599] + "\u2026"
+    if NOTIFY_JID and chat.jid == NOTIFY_JID:
+        # The owner's own chat, read by the direct watcher, which skips only
+        # its own tag -- anything else there comes back as a typed question.
+        prefix = TRANSCRIPT_PREFIX
+    else:
+        # Signed in the chat's own language, like a reply, since it is now a
+        # message in somebody else's conversation and not a note home.
+        prefix = friends.prefix_for(
+            chat.language(language_samples(chat, extra=[body])))
+    try:
+        _send_reply(chat.jid, prefix, f'{VOICE_MARK} "{body}"',
+                    reply_to_message_id=msg_id)
+    except Exception as e:
+        log(f"Could not echo a transcript into {chat.label}: {e}")
+
 
 def watcher_progress(label, watched=True):
     """A sink for this turn's tool calls, or None when nobody is watching.
@@ -1009,7 +1077,9 @@ def notify_owner(record, reason="", model=""):
     head = f"draft {record['id']} for {record['chat_label']}"
     lines = [f"{head} \u00b7 {model}" if model else head]
     if trigger:
-        lines.append(f"they said: {trigger}")
+        said = ("they said (voice)" if record.get("trigger", {}).get("voice")
+                else "they said")
+        lines.append(f"{said}: {trigger}")
     lines.append(f"reply: {text}")
     if record.get("attachment"):
         lines.append(f"attachment: {record['attachment']}")
@@ -1022,7 +1092,7 @@ def notify_owner(record, reason="", model=""):
         log(f"Could not notify the self-chat about {record['id']}: {e}")
 
 
-def handle_message(roster, chat, row, cursor):
+def handle_message(roster, chat, row, cursor, spoken=""):
     msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
     has_text = bool(content and content.strip())
     display = content if has_text else "(no caption -- just an attached file)"
@@ -1097,8 +1167,13 @@ def handle_message(roster, chat, row, cursor):
     lang = chat.language(language_samples(chat, extra=[answer, content or ""]))
     prefix = friends.prefix_for(lang)
     quote = should_quote(chat, ts)
+    # What the owner will read as "they said". A voice note has no text of
+    # its own, so the words Whisper heard stand in for it -- otherwise the
+    # draft arrives with the thing it answers left blank.
     trigger = {"id": msg_id, "ts": str(ts), "from": who,
-               "excerpt": (display or "")[:300]}
+               "excerpt": (spoken or display or "")[:300]}
+    if spoken:
+        trigger["voice"] = True
 
     if chat.may_autopilot:
         try:
@@ -1158,6 +1233,41 @@ def draft_in_the_way(roster, chat):
     return None
 
 
+def echo_transcript(roster, chat, row):
+    """Transcribe a voice note as it is seen, echoing the words into its chat.
+
+    Deliberately outside the drafting turn. Whisper runs locally, spends no
+    account tokens, and its result is cached by message id -- and the
+    transcript is the only record of what was said, since a voice message
+    reaches the database with empty `content`. So it is made as the message
+    arrives, whatever happens next: a message held behind a waiting draft, an
+    autopilot chat that answers without the owner, a turn that thinks for a
+    minute, a turn that never runs at all. The turn that does run then reads
+    the same text back out of the cache for nothing.
+
+    Returns the words, or "" if there are none to be had.
+    """
+    msg_id, _content, _ts, is_from_me, media_type, _filename, _quoted = row
+    try:
+        dl = download_media(msg_id, chat.jid)
+        if not dl.get("success"):
+            log(f"Could not fetch the voice note [{msg_id}] in {chat.label}: "
+                f"{dl.get('message')}")
+            return ""
+        desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
+                              budget_key=chat.jid, essential=True)
+    except Exception as e:
+        log(f"Could not transcribe [{msg_id}] in {chat.label}: {e}")
+        return ""
+    text = transcript_text(desc)
+    if not text:
+        return ""
+    who = message_speaker(roster, chat, msg_id, is_from_me)
+    log(f"Transcript [{msg_id}] in {chat.label} ({who}): {text[:200]}")
+    report_transcript(chat, text, msg_id=msg_id)
+    return text
+
+
 def poll_chat(state, roster, chat):
     cursor = chat_state(state, chat)
     if drafts.take_session_drop(chat.jid) and cursor.get("session"):
@@ -1178,13 +1288,17 @@ def poll_chat(state, roster, chat):
         if (has_text or media_type) and not is_ai_message(content):
             log(f"New in {chat.label} [{msg_id}] (from_me={is_from_me}): "
                 f"{(content or '(media)')[:150]}")
+            # Before anything else decides this message's fate: a voice note
+            # is transcribed and echoed here, not in the turn that answers it.
+            spoken = echo_transcript(roster, chat, row) if media_type == "audio" else ""
             waiting = draft_in_the_way(roster, chat)
             if waiting:
                 drafts.note_held(chat.jid, {
                     "id": msg_id,
                     "ts": str(ts),
                     "from": message_speaker(roster, chat, msg_id, is_from_me),
-                    "excerpt": (content or f"({media_type or 'no text'})")[:300],
+                    "excerpt": (spoken or content
+                                or f"({media_type or 'no text'})")[:300],
                     # The watermark a reply to this message must rewind to:
                     # where the cursor stands right now, before it moves past.
                     "from_ts": str(cursor["last_timestamp"]),
@@ -1209,7 +1323,7 @@ def poll_chat(state, roster, chat):
                 save_state(state)
                 continue
             try:
-                handle_message(roster, chat, row, cursor)
+                handle_message(roster, chat, row, cursor, spoken=spoken)
             finally:
                 cursor.setdefault("attempts", {}).pop(msg_id, None)
                 # handle_message may have opened or retired this chat's

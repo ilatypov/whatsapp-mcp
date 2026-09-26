@@ -45,7 +45,12 @@ DEFAULT_LANES_PATH = Path(__file__).resolve().parent / "lanes.json"
 # decides whether a leading word is a route or just prose with a colon in it.
 DIRECT_PREFIX = "d"
 WADRAFT_PREFIX = "w"
-BUILTIN_PREFIXES = (DIRECT_PREFIX, WADRAFT_PREFIX)
+# The ride lane: "r: home to Union Station" is a trip, run by the ride script
+# with no model in front of it. A built-in for the same reason wadraft is --
+# a link is one command's worth of work, and a turn spent deciding to run that
+# command is a turn wasted.
+RIDE_PREFIX = "r"
+BUILTIN_PREFIXES = (DIRECT_PREFIX, WADRAFT_PREFIX, RIDE_PREFIX)
 
 # Where Claude Code keeps a session's transcript: one directory per working
 # directory, with the path's separators flattened to dashes.
@@ -149,7 +154,7 @@ def prefix_menu(lanes):
     belongs to: the answer has to name the ways out, and the project ones are
     only knowable from the map.
     """
-    keys = [f"{DIRECT_PREFIX}:", f"{WADRAFT_PREFIX}:"]
+    keys = [f"{DIRECT_PREFIX}:", f"{WADRAFT_PREFIX}:", f"{RIDE_PREFIX}:"]
     keys += [f"{prefix}:" for prefix in sorted(lanes)]
     return ", ".join(keys)
 
