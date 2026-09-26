@@ -28,7 +28,9 @@ which is the only way to reach a connector with no local equivalent
 Not every message is a prompt. A message prefixed "w:" is a wadraft command
 line, run as typed with no model behind it at all (see run_wadraft) -- the
 review desk reached directly, because a turn spent on a session that would
-only have run the same command is a turn wasted. A message prefixed with a
+only have run the same command is a turn wasted. "r:" is the same for a ride
+link, and "x:" the general case: any of this machine's local tools, named by
+the first word after the colon (see run_raw and RAW_TOOLS). A message prefixed with a
 project's letters goes to that project's own resumed session instead (see
 lanes.py). Both are sticky, and route() declines to guess which one an
 unprefixed message belongs to when the last answer the user saw came from a
@@ -76,6 +78,7 @@ from wa_watcher_common import (
     DB_PATH,
     TRANSIT_INSTRUCTIONS,
     RAIL_INSTRUCTIONS,
+    VOICE_RULES,
     home_env,
     ride_home_note,
     ride_instructions,
@@ -284,6 +287,125 @@ def run_ride(body):
     return body_text + "\nThe app shows the fare before you confirm; nothing is booked here."
 
 
+# The raw lane: "x: transit next 4023" is one of this machine's own tools,
+# run as typed. Same bargain as the wadraft and ride lanes, generalised -- a
+# command whose answer is its own output does not need a model in front of it,
+# and a turn spent deciding to run it is a turn wasted. The whitelist is what
+# makes it a lane rather than a shell: each entry is a tool this chat already
+# talks about, so "x:" is a second way into the same toolbox, not a new
+# capability. Aliases exist because the phone keyboard charges by the letter.
+RAW_TOOLS = {
+    "transit": (os.path.join(PROJECT_DIR, "transit_tools", "transit"), 300,
+                "next trip stops alerts"),
+    "via": (os.path.join(PROJECT_DIR, "rail_tools", "via"), 300,
+            "station status trains"),
+    "ride": (RIDE_SCRIPT, RIDE_TIMEOUT, "Lyft/Uber link (r: too)"),
+    "wadraft": (WADRAFT_BIN, WADRAFT_TIMEOUT, "draft queue (w: too)"),
+    "waref": (os.path.join(PROJECT_DIR, "bin", "waref"), 300,
+              "resolve list put"),
+    "mail-search": (os.path.expanduser("~/mail/bin/mail-search"), 300,
+                    "search local mail"),
+    "mail-show": (os.path.expanduser("~/mail/bin/mail-show"), 300,
+                  "one message by cid"),
+    "gdrive": (os.path.expanduser("~/spells/bin/gdrive_sync.py"), 600,
+               "search download sync"),
+}
+# Short because the phone keyboard charges by the letter, and every line of
+# the help page has to fit WhatsApp's narrow monospace column.
+RAW_ALIASES = {
+    "t": "transit", "v": "via", "r": "ride", "w": "wadraft", "ref": "waref",
+    "m": "mail-search", "mail": "mail-search", "show": "mail-show",
+    "drive": "gdrive",
+}
+# Long enough that the phone is told to wait rather than left watching
+# nothing, in the same spirit as the wadraft lane's slow commands.
+RAW_SLOW_AFTER = 120
+
+
+def raw_help():
+    """The tools this lane will run, one fenced block.
+
+    Built from the table rather than written out, so a tool added above is
+    documented by the act of adding it. A tool whose script is not on this
+    machine is listed as missing instead of silently working until tried.
+    """
+    lines = []
+    for name, (path, _timeout, what) in RAW_TOOLS.items():
+        mark = "" if os.path.exists(path) else "  (not installed)"
+        alias = sorted(a for a, target in RAW_ALIASES.items() if target == name)
+        head = name + (" / " + ", ".join(alias) if alias else "")
+        lines.append(f"{head}{mark}\n  {what}")
+    return ("```\n"
+            "x: transit next 4023\n"
+            "x: t trip Waterloo to Union\n"
+            "x: via status 84\n"
+            "x: m from:anna since:week\n"
+            "x: help\n"
+            "```\n"
+            "The message after the colon is the command line, run as typed. "
+            "No model reads it and none reads the output -- you do. What it "
+            "will run:\n"
+            "```\n" + "\n".join(lines) + "\n```")
+
+
+def raw_argv(text):
+    """(name, path, timeout, argv) for an "x:" message, or (None, "", 0, argv).
+
+    The first word names the tool and the rest is its own argv, untouched --
+    no flag is rewritten and no default is inserted, because this lane is the
+    tools and not a layer over them. An unknown first word returns None, and
+    the caller answers with the list rather than guessing at a tool.
+    """
+    try:
+        argv = shlex.split(text)
+    except ValueError:
+        # An odd number of quotes: a plain split still runs, and the tool's
+        # own usage says what it made of the words.
+        argv = text.split()
+    if not argv:
+        return None, "", 0, argv
+    key = argv[0].lower()
+    name = RAW_ALIASES.get(key, key)
+    row = RAW_TOOLS.get(name)
+    if row is None:
+        return None, "", 0, argv
+    path, timeout, _what = row
+    return name, path, timeout, argv[1:]
+
+
+def run_raw(body, on_progress=None):
+    """One turn on the raw lane: the message after "x:" is a local command.
+
+    Nothing is sent to a model, in either direction. A bad invocation is not
+    caught in advance either -- every tool here prints its own usage, and
+    that usage is a better answer than anything this function could write.
+    """
+    text = (body or "").strip()
+    if not text or text.lower().lstrip("-") in ("help", "h", "?", "tools"):
+        return raw_help()
+    name, path, timeout, argv = raw_argv(text)
+    if name is None:
+        return f"No local tool called *{text.split()[0]}*.\n\n" + raw_help()
+    if not os.path.exists(path):
+        return f"```\n{name} is not installed on this machine:\n{path}\n```"
+    if on_progress and timeout > RAW_SLOW_AFTER:
+        on_progress(f"running {name} {' '.join(argv[:2])} -- give it a minute")
+    try:
+        proc = subprocess.run([sys.executable, path] + argv,
+                              cwd=PROJECT_DIR, capture_output=True, text=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"({name} is still running after {timeout}s -- gave up waiting)"
+    except Exception as e:
+        return f"(could not run {name}: {e})"
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    # Both streams matter: a usage message goes to stderr and an exit code of
+    # 2, while a tool that declines to answer often prints why on stdout.
+    whole = "\n\n".join(part for part in (out, err) if part) or "(no output)"
+    return "```\n" + trim_output(whole, argv[0] if argv else name) + "\n```"
+
+
 # How many "lane X answered, and here is what the chat looked like after it"
 # marks to keep. Only the newest one older than a given message is ever read,
 # so this is just enough history to survive a few turns answered out of order.
@@ -365,6 +487,7 @@ SYSTEM_PROMPT_BASE = (
     "You are answering messages sent from the user's own WhatsApp self-chat, "
     "which is being used as a remote interface to this Claude Code session. "
     + WHATSAPP_FORMAT_RULES
+    + VOICE_RULES
     + WHATSAPP_RELAY_RULE
     + TOOL_NOTE_RULE
     + "Normal actions (bash, file edits, writes) execute immediately, no "
@@ -401,6 +524,16 @@ SYSTEM_PROMPT_BASE = (
     "the bare word home standing for their own address. So when all they "
     "want is one link, it is fair to answer with the line to type rather "
     "than running the script yourself; `r: help` prints the examples.\n"
+    "Every other local tool has the same modelless route in: a message the "
+    "user prefixes \"" + lanes.RAW_PREFIX + ":\" is a command line run as "
+    "typed, against a fixed list of this machine's tools -- transit, via, "
+    "waref, wadraft, ride, the mail store's mail-search and mail-show, and "
+    "the Drive sync -- with short aliases (`x: t next 4023`, `x: v status "
+    "84`, `x: m from:anna`) and `x: help` listing them. It is the general "
+    "case of \"w:\" and \"r:\": no model reads the command and none reads "
+    "the output, the user does. So when what they want is one command's "
+    "output verbatim rather than an answer built out of it, say the line to "
+    "type instead of running it here.\n"
     "You already have Bash access to query the shared WhatsApp message "
     "database directly at " + DB_PATH + " "
     "(sqlite3, use Python's sqlite3 module -- the sqlite3 CLI binary isn't "
@@ -609,6 +742,7 @@ def lane_system_prompt(lane):
     return (
         LANE_PROMPT_HEADER.format(prefix=lane.prefix)
         + WHATSAPP_FORMAT_RULES
+        + VOICE_RULES
         + WHATSAPP_RELAY_RULE
         + TOOL_NOTE_RULE
         + LANE_TAG_RULE
@@ -1045,7 +1179,7 @@ def lane_tag(key, lane):
     """
     if lane is not None:
         return f"{lane.tag} "
-    if key in (lanes.WADRAFT_PREFIX, lanes.RIDE_PREFIX):
+    if key in (lanes.WADRAFT_PREFIX, lanes.RIDE_PREFIX, lanes.RAW_PREFIX):
         return f"[{key}] "
     return ""
 
@@ -1368,6 +1502,12 @@ def main():
                         # described either -- that would spend a model call
                         # on the one lane whose point is not spending one.
                         prompt = body
+                    elif key == lanes.RAW_PREFIX:
+                        # A command line and nothing else, for the same
+                        # reason: no description, no quoted context, nothing
+                        # that would cost a model call on the lane whose
+                        # point is not spending one.
+                        prompt = body
                     else:
                         prompt = body
                         quoted_note = resolve_quoted_message(quoted_message_id)
@@ -1416,6 +1556,11 @@ def main():
                         # Same bargain, and the same reason for no footer.
                         rate_note = None
                         reply = run_ride(body)
+                    elif key == lanes.RAW_PREFIX:
+                        # Same bargain again: a local tool's own output, and
+                        # no footer because no model was spent on it.
+                        rate_note = None
+                        reply = run_raw(body, on_progress)
                     elif lane is not None:
                         # A lane's footer is added by the runner itself,
                         # after its session has produced the text, so none of

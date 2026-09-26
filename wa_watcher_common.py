@@ -178,6 +178,30 @@ ATTACH_RE = re.compile(
 # means anything for a real video container.
 GIF_PLAYBACK_EXTS = (".mp4", ".mov")
 
+# How every reply from every watcher and lane should read. The chat window
+# rewards a plain answer and punishes a document: a reply built out of
+# headings, labelled points and closing offers reads as a report filed at
+# somebody who only asked a question. Kept apart from the formatting rules,
+# which say what the app renders; this says what to write.
+VOICE_RULES = (
+    "VOICE. Answer what was asked, at the length the answer needs, and then "
+    "stop. Write plain sentences in a paragraph. No headings, no labelled "
+    "sections, no list of numbered or bulleted points, and nothing put in "
+    "bold to mark one part of the reply as the part that counts. If "
+    "something matters, say it in its place; if it does not, leave it out. "
+    "Do not announce a piece of your own answer as the real one, the "
+    "important one, the thing worth knowing, or the one to look at first: "
+    "let it stand on its own. Report the outcome, not every step you took or "
+    "every file you opened. Keep advice, alternatives and next steps for "
+    "when they were asked for, or when a decision genuinely cannot be made "
+    "without them, and then give them in a sentence rather than a section. "
+    "Do not restate the request before answering it, do not close with an "
+    "offer of further work, and do not praise the question. "
+    "Punctuate with commas, colons and full stops. No long dash, and no "
+    "double hyphen standing in for one: the instructions you are reading use "
+    "them freely, your replies should not. "
+)
+
 ATTACH_INSTRUCTIONS = (
     "To send a file (image/video/document) along with your reply, put a "
     "line by itself anywhere in it: 'ATTACH: /absolute/path/to/file' -- "

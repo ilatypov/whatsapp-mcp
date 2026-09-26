@@ -88,6 +88,28 @@ own address. So when all they want is one link, the useful answer is often
 the line to type rather than the output of running the script yourself. Like
 `w:`, the prefix sticks until they address something else.
 
+### Every tool without a model: "x:"
+
+`r:` is the ride script and `w:` is wadraft; `x:` is the general case. The
+first word after the colon names one of this machine's tools and the rest is
+that tool's own command line, run as typed — no model reads it and none reads
+the output:
+
+```
+x: transit next 4023
+x: t trip Waterloo to Union
+x: via status 84
+x: m from:anna since:week
+x: help
+```
+
+Aliases: `t` transit, `v` via, `r` ride, `w` wadraft, `ref` waref, `m`/`mail`
+mail-search, `show` mail-show, `drive` gdrive. The table is `RAW_TOOLS` in
+`direct_session_watcher.py` and nothing outside it runs, so a word that isn't
+a tool prints the list rather than reaching a shell. `x: help` shows the same
+page, with any tool that isn't installed here marked. So when what the user
+wants is one command's output verbatim, the useful answer is the line to type.
+
 ## Where "home" is
 
 Not in these files. `WHATSAPP_HOME_ADDRESS` and `WHATSAPP_HOME_STOP` hold it,

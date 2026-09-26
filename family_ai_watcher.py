@@ -31,6 +31,7 @@ from wa_watcher_common import (
     PROJECT_DIR,
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
+    VOICE_RULES,
     AUTHORING_INSTRUCTIONS,
     AUTHORING_TOOLS,
     MAIL_INSTRUCTIONS,
@@ -312,6 +313,7 @@ If the attachment doesn't come together after that, just send the text answer.
 
 A morph is for fun rather than information -- two family photos, someone then and now -- and a morph of someone who didn't ask to be morphed can land badly, so make one when it's clearly wanted and welcome.
 
+{voice_note}
 If this message deserves a reply, respond with ONLY that reply: concise (a sentence or two), plain text, no markdown formatting, suitable to send as a WhatsApp message, in a caring and harmonizing voice -- but grounded in being actually useful, not just warm noise.
 
 If a reply wouldn't be genuinely useful to {who}, respond with exactly: SKIP
@@ -585,6 +587,7 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         owner=OWNER,
         people_note=PEOPLE_NOTE,
         lookup_script=LOOKUP_SCRIPT,
+        voice_note=VOICE_RULES,
     )
     result = subprocess.run(
         ["claude", "-p", "--allowedTools", ALLOWED_TOOLS,

@@ -289,7 +289,8 @@ prefix sticks: their next message with no prefix is a wadraft command too,
 until they address something else.
 
 `r:` is the same arrangement for ride links (`r: home to Conestoga Mall`,
-`r: help`) — see the local-transit skill.
+`r: help`), and `x:` the general case for every other local tool — including
+wadraft itself, as `x: w drafts`. See the local-transit skill for both.
 
 ## Reading what they actually said
 

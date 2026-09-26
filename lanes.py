@@ -50,7 +50,14 @@ WADRAFT_PREFIX = "w"
 # a link is one command's worth of work, and a turn spent deciding to run that
 # command is a turn wasted.
 RIDE_PREFIX = "r"
-BUILTIN_PREFIXES = (DIRECT_PREFIX, WADRAFT_PREFIX, RIDE_PREFIX)
+# The raw lane: "x: transit next 4023" runs one of this machine's own local
+# tools, as typed, with no model anywhere in it. The wadraft and ride lanes
+# are each one tool that earned its own letter by being asked for constantly;
+# this is the general case of the same bargain, so the rest of the toolbox --
+# transit, via, waref, the mail store, the Drive sync -- is reachable without
+# a turn spent on a session that would only have run the command.
+RAW_PREFIX = "x"
+BUILTIN_PREFIXES = (DIRECT_PREFIX, WADRAFT_PREFIX, RIDE_PREFIX, RAW_PREFIX)
 
 # Where Claude Code keeps a session's transcript: one directory per working
 # directory, with the path's separators flattened to dashes.
@@ -133,8 +140,9 @@ def load_lanes(path=None):
 def split_prefix(text, lanes):
     """("vz", "rest of the message") when text is addressed to a lane.
 
-    The two built-in prefixes answer here too and are not in the map: "d:" is
-    the watcher's own history, "w:" is the wadraft command line. Returns
+    The built-in prefixes answer here too and are not in the map: "d:" is the
+    watcher's own history, "w:" is the wadraft command line, "r:" a ride and
+    "x:" any other local tool. Returns
     (None, text) when nothing is addressed, which the caller resolves as
     "whichever lane was used last" rather than as "direct".
     """
@@ -154,7 +162,8 @@ def prefix_menu(lanes):
     belongs to: the answer has to name the ways out, and the project ones are
     only knowable from the map.
     """
-    keys = [f"{DIRECT_PREFIX}:", f"{WADRAFT_PREFIX}:", f"{RIDE_PREFIX}:"]
+    keys = [f"{DIRECT_PREFIX}:", f"{WADRAFT_PREFIX}:", f"{RIDE_PREFIX}:",
+            f"{RAW_PREFIX}:"]
     keys += [f"{prefix}:" for prefix in sorted(lanes)]
     return ", ".join(keys)
 

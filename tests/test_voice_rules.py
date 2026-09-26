@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Every prompt that writes a message carries the shared voice rule.
+
+The rule is what keeps a reply from arriving as a report: no headings, no
+list of points, nothing flagged as the important part, no long dash, no
+advice nobody asked for. It is easy to drop a slot from a prompt and never
+notice, since a missing rule shows up only as tone.
+"""
+import os
+import re
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("WHATSAPP_SELF_CHAT_JID", "test@s.whatsapp.net")
+os.environ.setdefault("WHATSAPP_FAMILY_CHAT_JID", "fam@g.us")
+
+import lanes                      # noqa: E402
+import direct_session_watcher     # noqa: E402
+import family_ai_watcher          # noqa: E402
+import friend_ai_watcher          # noqa: E402
+from wa_watcher_common import VOICE_RULES  # noqa: E402
+
+
+class VoiceRuleText(unittest.TestCase):
+    def test_says_what_it_forbids(self):
+        for phrase in ("VOICE.", "long dash", "double hyphen", "headings",
+                       "numbered or bulleted points"):
+            self.assertIn(phrase, VOICE_RULES)
+
+    def test_practises_what_it_preaches(self):
+        # A rule against dashes written with dashes teaches the dash.
+        self.assertNotIn("—", VOICE_RULES)
+        self.assertNotIn("–", VOICE_RULES)
+
+
+class DirectAndLanes(unittest.TestCase):
+    def test_direct_prompt(self):
+        for with_mcp in (False, True):
+            self.assertIn(VOICE_RULES,
+                          direct_session_watcher.direct_system_prompt(with_mcp))
+
+    def test_lane_prompt(self):
+        lane = lanes.Lane("vz", "/tmp", "sess", "Test")
+        self.assertIn(VOICE_RULES, direct_session_watcher.lane_system_prompt(lane))
+
+
+class WatcherPrompts(unittest.TestCase):
+    def prompts(self):
+        return {
+            "family reply": family_ai_watcher.CLASSIFY_PROMPT,
+            "friend reply": friend_ai_watcher.CLASSIFY_PROMPT,
+            "friend compose": friend_ai_watcher.COMPOSE_PROMPT,
+            "friend amend": friend_ai_watcher.AMEND_PROMPT,
+        }
+
+    def test_each_has_a_voice_slot(self):
+        for name, tmpl in self.prompts().items():
+            with self.subTest(name):
+                self.assertIn("voice_note", re.findall(r"\{(\w+)\}", tmpl))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=0)
