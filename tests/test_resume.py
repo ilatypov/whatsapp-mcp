@@ -99,7 +99,7 @@ class ResumedTurnTests(unittest.TestCase):
     def run_turn(self, resume_id, results):
         seen = []
 
-        def fake_run(cmd, prompt, timeout, on_tool=None):
+        def fake_run(cmd, prompt, timeout, on_tool=None, env=None):
             seen.append((cmd, prompt))
             return results.pop(0).value
 

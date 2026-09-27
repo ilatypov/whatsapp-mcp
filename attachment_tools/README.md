@@ -19,6 +19,41 @@ The bot writes a spec with its Write tool -- scoped to `attachments/` by the
 `Edit(~/whatsapp-mcp/attachments/**)` rule in the same list -- then runs one
 of these to turn it into a file.
 
+### One directory per conversation
+
+A watcher answering several different people cannot give them all the same
+directory: everything a bot writes there it can read back, so a file made for
+one friend would be readable from another friend's chat, and a person who can
+post in a chat can try to talk its bot into fetching one. So the friend
+watcher gives each *watch* -- a person and every chat that is them, the same
+unit the memory is keyed by -- a directory of its own:
+
+```
+attachments/chats/person-anna/
+attachments/chats/142580415205463-lid/
+```
+
+Two environment variables narrow the sandbox to it, both set by the watcher
+that launches the bot and never by the bot (which has no shell):
+
+```
+WHATSAPP_ATTACH_SUBDIR   chats/person-anna
+WHATSAPP_MEDIA_SUBDIRS   <jid>[:<jid>...]
+```
+
+The first moves where a result is written; the second limits which chats'
+media may be read as input. Both are resolved *inside* `attachments/` and the
+media store respectively -- an absolute path, or one climbing out with `..`,
+exits 2 rather than being followed -- so the worst a wrong value can do is
+pick the wrong workspace. Unset, both leave the old behaviour: the whole
+attachment directory, the whole media store. The matching `Edit(...)` rule is
+scoped the same way, via `authoring_tools(work_dir)`.
+
+That is the input half. The output half is the watcher's: a `FILE:` line
+pointing outside the workspace and its own chats' media is refused after the
+turn, nothing is recorded, and the owner is told it was tried
+(`file_offers.inside`).
+
 The prompt text that teaches a bot to do that -- what each script makes, what
 its spec holds, and how the finished path gets into a reply -- sits next to
 the list as `AUTHORING_INSTRUCTIONS`, the same pairing as `MAIL_TOOLS` and

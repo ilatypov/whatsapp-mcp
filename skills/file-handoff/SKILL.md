@@ -135,6 +135,14 @@ meant for a person goes in `~/whatsapp-mcp/attachments/` -- that is the one
 directory the chart, diagram, PDF, morph and photo makers are allowed to write
 to, and the one an `ATTACH:` line is expected to point at.
 
+A bot answering somebody else's chat gets a subdirectory of it to itself --
+`attachments/chats/person-anna/` -- and that is the whole of what it can write,
+read back and offer, alongside the media of its own chats. Files it made
+earlier for the same person are listed in its prompt, so "the chart you sent
+last week" is a file it can crop or offer again rather than redraw. A path from
+anywhere else is not its to name: an offer pointing outside is refused by the
+watcher and the owner is told. See `attachment_tools/README.md`.
+
 A picture that already exists is changed rather than re-sent: crop it, circle
 the thing being asked about, or black out the number in the corner with
 `make-photo`. See [[photo-edit]] for the spec, and prefer it to sending a

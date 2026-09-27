@@ -212,6 +212,16 @@ down as an *offer*, and sends the text alone; an autopilot chat can answer
 unattended and still not put a document in front of a friend. See the
 file-handoff skill for the convention.
 
+Each watch writes into a directory of its own, `attachments/chats/<slug>/`,
+and that plus its own chats' media is the whole of what it may offer. Files it
+made before are listed in its prompt, so it can offer one again instead of
+redrawing it. An offer pointing anywhere else -- another chat's directory,
+anything else on the machine -- is refused before it is written down, and the
+user gets a note in the self-chat saying it was tried. A refusal is worth
+reading rather than working around: an agent reaching for another
+conversation's file is either a bug in the prompt or somebody in that chat
+steering it.
+
 ```
 wadraft offers              what is waiting, with handles (f3)
 wadraft offers vz --last    the newest file the vz project lane made

@@ -48,6 +48,7 @@ from wa_watcher_common import (
     AUTHORING_INSTRUCTIONS,
     AUTHORING_TOOLS,
     DB_PATH,
+    MEDIA_ROOT,
     RAIL_INSTRUCTIONS,
     RAIL_TOOLS,
     RIDE_TOOLS,
@@ -55,6 +56,10 @@ from wa_watcher_common import (
     TRANSIT_TOOLS,
     SCOPE_RULES,
     VOICE_RULES,
+    attach_env,
+    authoring_instructions,
+    authoring_tools,
+    chat_attach_dir,
     describe_media,
     download_media,
     extract_attachment,
@@ -174,9 +179,16 @@ HEDGE_RE = re.compile(
 CLASSIFY_FAILED = object()
 
 DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
-ALLOWED_TOOLS = "Read WebFetch " + " ".join(
-    AUTHORING_TOOLS + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS
-)
+
+
+def allowed_tools(work_dir=None):
+    """What a chat's turn may call, writing only into its own workspace."""
+    return "Read WebFetch " + " ".join(
+        authoring_tools(work_dir) + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS
+    )
+
+
+ALLOWED_TOOLS = allowed_tools()
 
 # WhatsApp's own markup, handed to every prompt that writes a message into a
 # chat. Left alone a model writes Markdown, and Markdown is not what a phone
@@ -470,6 +482,75 @@ def brief_key(chat):
     return chat_brief.key_for(chat.jid, chat.person)
 
 
+class Workspace:
+    """One watch's own corner of the attachment directory, and the chat media
+    that goes with it.
+
+    A watch is a person and every chat that is them, which is the same unit
+    the memory is keyed by -- so the files an agent makes for somebody follow
+    them across their numbers, and stop at the edge of that person. Three
+    things come out of it: the write grant handed to that turn, the narrowing
+    the maker scripts run under, and the list of paths an offer may name when
+    the turn is over. A file made for one friend is therefore not readable,
+    not writable and not offerable from another friend's chat, however the
+    conversation there goes -- which matters because what is said in a chat
+    is not the owner's to control.
+    """
+
+    def __init__(self, work_dir, media_jids=()):
+        self.dir = work_dir
+        self.media_jids = list(media_jids)
+
+    @property
+    def offer_roots(self):
+        """Where a FILE: line may point: this watch's own workspace, and the
+        media of its own chats -- so "send that photo back" still works."""
+        return [self.dir] + [os.path.join(MEDIA_ROOT, j) for j in self.media_jids]
+
+    def env(self):
+        return attach_env(self.dir, self.media_jids)
+
+    def files(self, limit=12):
+        """What this watch has had made for it, newest first."""
+        try:
+            entries = [e for e in os.scandir(self.dir) if e.is_file()]
+        except OSError:
+            return []
+        entries.sort(key=lambda e: e.stat().st_mtime, reverse=True)
+        return entries[:limit]
+
+    def note(self, limit=12):
+        """The listing handed to the turn, so an agent knows what it already
+        made for this conversation instead of drawing the same chart twice.
+
+        Read off the directory rather than out of the offer list: the owner
+        may never have released any of it, and a file that was made is still
+        a file this agent can Read, crop or offer again.
+        """
+        entries = self.files(limit)
+        if not entries:
+            return ""
+        sent = {r["path"] for r in file_offers.load() if r.get("status") == file_offers.SENT}
+        now = time.time()
+        lines = []
+        for e in entries:
+            hours = max(int((now - e.stat().st_mtime) // 3600), 0)
+            when = f"{hours}h ago" if hours < 48 else f"{hours // 24}d ago"
+            lines.append(f"  {e.name}  ({when}"
+                         + (", already sent)" if e.path in sent else ")"))
+        return ("Files already made for this conversation, in your own "
+                "directory:\n" + "\n".join(lines) + "\nThey are yours to "
+                "Read, to use as the source for a new one, or to offer again "
+                "if that is what is being asked for. Nothing outside this "
+                "directory is: a path you were not given in this prompt is "
+                "somebody else's, and offering one is refused.\n\n")
+
+
+def workspace_for(roster, chat, make=True):
+    return Workspace(chat_attach_dir(brief_key(chat), make=make),
+                     [c.jid for c in roster.identity_chats(chat)])
+
+
 def reconcile_briefs(roster, state):
     """Fold any per-JID memory into its person's, now and then.
 
@@ -699,7 +780,8 @@ def watcher_progress(label, watched=True):
 
 
 def classify_and_answer(chat, who, audience, content, history, media_note,
-                        past_media_note, quoted_note, resume_id=None):
+                        past_media_note, quoted_note, resume_id=None,
+                        space=None):
     """The reply this message deserves, or None for one not worth sending.
 
     Returns (answer, session, model): the text (CLASSIFY_FAILED when the call
@@ -728,7 +810,11 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         f"line is taken out of the reply and shown to {OWNER}, who attaches it "
         f"if they agree; the rest of your answer goes as it is, so write it to "
         f"stand on its own without the file. Offer one only when the file is "
-        f"part of the answer, never as decoration. {AUTHORING_INSTRUCTIONS}\n\n"
+        f"part of the answer, never as decoration. Offer only a file you made "
+        f"for this conversation or a picture sent in it -- an offer pointing "
+        f"anywhere else is refused by the watcher and {OWNER} is told it was "
+        f"tried. {authoring_instructions(space.dir if space else None)}\n\n"
+        f"{space.note() if space else ''}"
         f"You cannot read {OWNER}'s mail or calendar from here and you have no "
         f"access to their other chats -- if answering would need any of that, "
         f"say what you'd need rather than guessing, or output SKIP and let "
@@ -756,7 +842,7 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
 
     def run(resume):
         cmd = ["claude", "-p", "--model", CLAUDE_MODEL,
-               "--allowedTools", ALLOWED_TOOLS,
+               "--allowedTools", allowed_tools(space.dir if space else None),
                "--disallowedTools", DISALLOWED_TOOLS]
         if resume:
             cmd += ["--resume", resume]
@@ -765,7 +851,8 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
             # goes in on stdin rather than into `ps`.
             rc, payload, stderr, model_id = run_streaming_turn(
                 cmd, followup_prompt if resume else full_prompt,
-                CLAUDE_TIMEOUT, on_tool=on_tool)
+                CLAUDE_TIMEOUT, on_tool=on_tool,
+                env=space.env() if space else None)
         except subprocess.TimeoutExpired:
             log(f"claude -p timed out after {CLAUDE_TIMEOUT}s for {chat.label}")
             return None, None
@@ -1060,6 +1147,22 @@ def should_quote(chat, trigger_ts):
     return bool(row and row[0])
 
 
+def notify_refused(chat_label, refused):
+    """Tell the self-chat that a turn tried to hand over a file it was not
+    given. Worth a message even though nothing went anywhere: an agent
+    reaching for another conversation's file is either a bug in the prompt or
+    somebody in that chat steering it, and both are the owner's to know."""
+    if not (NOTIFY and NOTIFY_JID) or not refused:
+        return
+    lines = [f"{chat_label}'s agent offered a file from outside its own "
+             f"directory -- refused, nothing recorded:"]
+    lines += [f"  {path}" for path, _ in refused[:4]]
+    try:
+        _send_reply(NOTIFY_JID, NOTIFY_PREFIX, "\n".join(lines))
+    except Exception as e:
+        log(f"Could not notify the self-chat about the refused offer: {e}")
+
+
 def notify_offers(chat_label, offered):
     """Tell the self-chat a file is waiting to be released, with the command
     that releases it. An offer nobody is told about is a file nobody sends."""
@@ -1140,9 +1243,12 @@ def handle_message(roster, chat, row, cursor, spoken=""):
     history = "" if resume_id else format_history(roster, chat, history_pairs)
     past_media_note = maybe_fetch_referenced_media(chat, content, history_pairs)
 
+    # This watch's own attachment directory: what the turn may write into,
+    # and -- once it answers -- the only place an offer of its may point.
+    space = workspace_for(roster, chat)
     answer, session, model = classify_and_answer(
         chat, who, audience, display, history, media_note, past_media_note,
-        quoted_note, resume_id=resume_id)
+        quoted_note, resume_id=resume_id, space=space)
     if session:
         remember_session(cursor, key, chat, session[0], session[1])
     elif answer is CLASSIFY_FAILED:
@@ -1160,17 +1266,32 @@ def handle_message(roster, chat, row, cursor, spoken=""):
     # someone, so both the ATTACH: line and any FILE: line are written down
     # for the owner to release with `wadraft attach`, and the reply goes out
     # as text. See file_offers.py.
-    offered = []
+    #
+    # Where it points is checked here rather than trusted. The line is the
+    # agent's own text, and anybody who can post in this chat can try to talk
+    # it into naming a file that belongs to another conversation, so an offer
+    # from outside this watch's workspace and its own media is dropped and
+    # the owner is told it was tried.
+    offered, refused = [], []
+    roots = space.offer_roots
     if attach_path:
-        offered.append(file_offers.offer(attach_path, f"chat:{chat.label}",
-                                         chat.jid, chat.label))
+        if file_offers.inside(attach_path, roots):
+            offered.append(file_offers.offer(attach_path, f"chat:{chat.label}",
+                                             chat.jid, chat.label))
+        else:
+            refused.append((attach_path, ""))
         attach_path, attach_gif = None, False
-    answer, from_text = file_offers.record_offers(
-        answer, f"chat:{chat.label}", chat.jid, chat.label)
+    answer, from_text, refused_text = file_offers.record_offers(
+        answer, f"chat:{chat.label}", chat.jid, chat.label, roots=roots)
     offered += from_text
+    refused += refused_text
     if offered:
         log(f"Offered for {chat.label}, not sent: "
             + ", ".join(f"{o['id']} {o['name']}" for o in offered))
+    if refused:
+        log(f"Refused an offer from outside {chat.label}'s own directory: "
+            + ", ".join(path for path, _ in refused))
+        notify_refused(chat.label, refused)
     if not answer:
         # A reply that was only a file line: there is nothing to send, but the
         # offer is real and the owner has to hear about it or it is invisible.

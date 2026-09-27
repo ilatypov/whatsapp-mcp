@@ -6,6 +6,7 @@ different from one watcher to the next."""
 
 import contextlib
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -37,7 +38,8 @@ def tool_dir(var_name, default):
     return os.path.expanduser(os.environ.get(var_name, "").strip() or default)
 
 
-DB_PATH = os.path.join(PROJECT_DIR, "whatsapp-bridge", "store", "messages.db")
+MEDIA_ROOT = os.path.join(PROJECT_DIR, "whatsapp-bridge", "store")
+DB_PATH = os.path.join(MEDIA_ROOT, "messages.db")
 API_URL = "http://localhost:8080/api/send"
 EDIT_API_URL = "http://localhost:8080/api/edit"
 REVOKE_API_URL = "http://localhost:8080/api/revoke"
@@ -250,10 +252,89 @@ ATTACH_INSTRUCTIONS = (
 # simply the absolute path.
 ATTACH_DIR = os.path.join(PROJECT_DIR, "attachments")
 _home = os.path.expanduser("~")
-ATTACH_DIR_RULE = (
-    "~/" + os.path.relpath(ATTACH_DIR, _home)
-    if ATTACH_DIR.startswith(_home + os.sep) else ATTACH_DIR
-)
+
+
+def attach_dir_rule(path):
+    """A file permission rule for one directory, tilde-relative where it can
+    be. See the note above for why the tilde is not cosmetic."""
+    return ("~/" + os.path.relpath(path, _home)
+            if path.startswith(_home + os.sep) else path)
+
+
+ATTACH_DIR_RULE = attach_dir_rule(ATTACH_DIR)
+
+# One conversation's own corner of that directory. A watcher answering
+# several people cannot give them all the same workspace: everything a bot
+# writes there it can also read back, so a file made for one friend would be
+# on offer in another friend's chat, and a person who can post in a chat
+# could talk its bot into fetching it. Each watch -- a person and every chat
+# that is them -- gets a directory of its own instead, granted to that
+# chat's turn and to nothing else, and an offer from outside it is refused
+# by the watcher after the turn (see file_offers.inside).
+#
+# The subdirectory is handed to the scripts in the environment rather than in
+# an argument, because an argument is the model's to write and the
+# environment is the watcher's. It can only ever name a place *inside* the
+# attachment directory -- attachkit resolves it there and dies otherwise --
+# so the worst a wrong value can do is pick the wrong workspace.
+CHAT_ATTACH_ROOT = os.path.join(ATTACH_DIR, "chats")
+ATTACH_SUBDIR_ENV = "WHATSAPP_ATTACH_SUBDIR"
+MEDIA_SUBDIRS_ENV = "WHATSAPP_MEDIA_SUBDIRS"
+_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+_JID_TAGS = {"lid": "lid", "g.us": "group", "s.whatsapp.net": "dm"}
+
+
+def _slug_part(text):
+    """One readable path component, unique to the text it came from.
+
+    A directory name has to stay inside [a-z0-9._-], and two watches must
+    never be handed the same one -- that is the whole point of the split. So
+    anything the pattern had to touch (a Cyrillic name, an @, a colon) adds a
+    digest of the original: "anna" stays anna, and a name written in another
+    alphabet becomes a short hash rather than an empty string that every such
+    name would share.
+    """
+    safe = _SLUG_RE.sub("-", text).strip("-.")
+    if safe == text:
+        return safe
+    digest = hashlib.sha1(text.encode()).hexdigest()[:6]
+    return f"{safe}-{digest}" if safe else digest
+
+
+def attach_slug(key):
+    """A directory name for a watch key ("person:anna", or a bare JID)."""
+    key = str(key or "").strip().lower()
+    if key.startswith("person:"):
+        return "person-" + (_slug_part(key[len("person:"):]) or "unnamed")
+    local, at, domain = key.partition("@")
+    parts = [_slug_part(local) or "chat"]
+    if at:
+        parts.append(_JID_TAGS.get(domain) or _slug_part(domain) or "chat")
+    return "-".join(parts)
+
+
+def chat_attach_dir(key, make=False):
+    """Where this watch's generated files live, absolute."""
+    path = os.path.join(CHAT_ATTACH_ROOT, attach_slug(key))
+    if make:
+        os.makedirs(path, exist_ok=True)
+    return path
+
+
+def attach_env(work_dir=None, media_jids=(), base=None):
+    """The environment a bot's turn runs in: which attachment directory the
+    maker scripts write to, and whose chat media they may read.
+
+    Both are narrowing only. Unset -- which is every watcher that has not
+    asked for a workspace -- leaves the scripts with the whole attachment
+    directory and the whole media store, as before.
+    """
+    env = dict(os.environ if base is None else base)
+    if work_dir:
+        env[ATTACH_SUBDIR_ENV] = os.path.relpath(work_dir, ATTACH_DIR)
+    if media_jids:
+        env[MEDIA_SUBDIRS_ENV] = os.pathsep.join(media_jids)
+    return env
 
 # Making an attachment (plotting a chart, rendering a PDF, drawing a diagram,
 # morphing one face into another) needs more than reading: the bot has to
@@ -284,11 +365,16 @@ ATTACH_MAKERS = ("make-chart", "make-diagram", "make-pdf", "make-morph",
 # makers because it is the same sandbox and the same question ("can this bot
 # produce an attachment"), not a wider one.
 ATTACH_HELPERS = ("find-eyes",)
-AUTHORING_TOOLS = [
-    # Edit(...), not Write(...): file permission checks only consult Edit
-    # rules, and one Edit rule covers every file-editing tool.
-    f"Edit({ATTACH_DIR_RULE}/**)",
-] + [f"Bash({ATTACH_BIN}/{s} *)" for s in ATTACH_MAKERS + ATTACH_HELPERS]
+def authoring_tools(work_dir=None):
+    """The maker grant, optionally narrowed to one conversation's workspace."""
+    return [
+        # Edit(...), not Write(...): file permission checks only consult Edit
+        # rules, and one Edit rule covers every file-editing tool.
+        f"Edit({attach_dir_rule(work_dir or ATTACH_DIR)}/**)",
+    ] + [f"Bash({ATTACH_BIN}/{s} *)" for s in ATTACH_MAKERS + ATTACH_HELPERS]
+
+
+AUTHORING_TOOLS = authoring_tools()
 
 # The mechanics of those scripts, for a prompt to drop in: what each one
 # makes, what its spec holds, and how the finished file gets back into a
@@ -297,84 +383,90 @@ AUTHORING_TOOLS = [
 # whom, since that depends entirely on who can read the chat (a morph of
 # someone who never asked for one is the obvious example). A granting
 # watcher's own prompt says that part.
-AUTHORING_INSTRUCTIONS = (
-    f"Write a spec file under {ATTACH_DIR} -- the one directory these tools "
-    f"read a spec from and write a result to -- then run one of them. Each "
-    f"puts the finished file in that same directory and prints its path, so "
-    f"point the ATTACH: line at what it printed.\n"
-    f"- `{ATTACH_BIN}/make-chart <spec.json> <name>` -- a chart PNG. Spec "
-    f"keys: type (bar, barh, line, scatter or pie), title, xlabel, ylabel, "
-    f'labels (the category names), series (a list of {{"name": ..., '
-    f'"values": [...]}}).\n'
-    f"- `{ATTACH_BIN}/make-diagram <spec.json> <name>` -- a boxes-and-arrows "
-    f'PNG. Spec keys: title, nodes (["a"] or [{{"id": "a", "label": "..."}}], '
-    f'newlines allowed in a label), edges ([["a", "b"]] or [["a", "b", "edge '
-    f'label"]]), layout (layered, spring or circular), directed.\n'
-    f"- `{ATTACH_BIN}/make-pdf <source.md> <name>` -- a PDF from a Markdown "
-    f"file you wrote. Handles headings, paragraphs, bullet and numbered "
-    f"lists, quotes, fenced code, `| a | b |` tables, `---` rules, and "
-    f"`![alt](path)` images taken from the attachment directory or from chat "
-    f"media already downloaded. Cyrillic renders fine.\n"
-    f"- `{ATTACH_BIN}/make-drawing <spec.json> <name>` -- a picture drawn "
-    f"shape by shape, when nothing else fits: a cartoon, a sketch of the "
-    f"back yard, a birthday card. Spec keys: size, background, title, shapes "
-    f'(a list). Each shape is {{"type": ...}} plus its own keys -- circle '
-    f"(xy, r), ellipse (xy, w, h, angle), rect (xy, w, h, angle, radius), "
-    f"polygon / path (points, smooth, closed), line (points, cap, dash), arc "
-    f"(xy, w, h, start, end), wedge (xy, r, start, end, inner), text (xy, "
-    f"text, size, color, weight, align). Any shape also takes fill, stroke, "
-    f"width, alpha and z for drawing order. Coordinates are pixels with y "
-    f"down from the top-left, so arc and wedge angles sweep clockwise on "
-    f"screen. `smooth` curves a polygon or path through its points, which is "
-    f"what makes a jaw or a lock of hair look drawn rather than folded. You "
-    f"are drawing blind, so after it renders, Read the PNG and look at it -- "
-    f"fix and re-run if it came out wrong rather than sending something "
-    f"misshapen.\n"
-    f"- `{ATTACH_BIN}/make-morph <spec.json> <name>` -- a short MP4 warping "
-    f"one picture into another: someone then and now. Usually the whole "
-    f'spec is three keys: {{"from": "a.jpg", "to": "b.jpg", "auto": true}} '
-    f"-- the image paths come from chat media or the attachment directory, "
-    f"and `auto` measures both faces itself and fills in where they sit and "
-    f"what shape they are. Do not type landmark coordinates out of a "
-    f"picture unless auto has refused: it places 68 points per face in "
-    f"sixty milliseconds and pairs them correctly, which eyeballing does "
-    f"not. Optional: frames, size, loops. If a picture has several faces "
-    f'auto stops and lists them, so re-run with "auto": {{"face": '
-    f'{{"from": 0, "to": 1}}}}; if it finds none it stops too, and then you '
-    f"fall back to Reading both images and writing align (the two eye "
-    f'positions: {{"from": {{"right_eye": [x, y], "left_eye": [x, y]}}, '
-    f'"to": {{...}}}}) and points (15-30 matching landmarks {{"from": '
-    f'[x, y], "to": [x, y]}} for brows, nose, mouth corners, jawline, chin, '
-    f"hairline, in each image's own pixel coordinates, y down from the top, "
-    f"entry i on the left being the same feature as entry i on the right). "
-    f"Anything you write yourself wins over auto; align alone, with no "
-    f"points, dissolves one face into the other without warping it.\n"
-    f"- `{ATTACH_BIN}/make-photo <spec.json> <name>` -- a picture that "
-    f"already exists, changed rather than drawn: a photo somebody sent, "
-    f"a screenshot, a chart this directory made a minute ago. The spec is "
-    f"`source` and `ops`, a list applied in order: crop, rotate, scale, "
-    f"auto, brightness, contrast, color, sharpen, denoise, grayscale, "
-    f"flip, pad to retouch; box, circle, ellipse, arrow, line, text, "
-    f"caption to annotate; blur, pixelate, redact and faces to hide "
-    f"something. Coordinates are pixels from the top-left, or a string "
-    f"like \"25%\". `{ATTACH_BIN}/make-photo --info <image>` prints the "
-    f"pixel size, and `--help` the whole spec, which is worth one call "
-    f"before writing anything past a crop. Circling the thing being "
-    f"talked about says more than a paragraph about where it is; "
-    f"`redact` is the one that actually hides a number or an address, "
-    f"since a light blur can be read back, and `faces` finds every face "
-    f"and hides all of them. Draw, then Read the result and look at it.\n"
-    f"- `{ATTACH_BIN}/find-eyes <image>` -- the same measuring, printed as "
-    f"JSON instead of used: a box, a score, and five landmarks per face "
-    f"including right_eye and left_eye (the subject's own left and right), "
-    f"plus the full 68-point outline with `--points`. make-morph's auto "
-    f"does this for you, so run it by hand only to look at what is being "
-    f"found. `--face N` picks between several faces and `--check <name>` "
-    f"writes a copy with the landmarks drawn on, which you can Read to see "
-    f"whether it found the right face.\n"
-    f"If one of them prints an error, read it and fix the spec rather than "
-    f"trying to work around the tooling."
-)
+def authoring_instructions(work_dir=None):
+    """The mechanics, written against the directory this bot actually
+    writes to -- its own workspace when it has one."""
+    work_dir = work_dir or ATTACH_DIR
+    return (f"Write a spec file under {work_dir} -- the one directory these tools "
+        f"read a spec from and write a result to -- then run one of them. Each "
+        f"puts the finished file in that same directory and prints its path, so "
+        f"point the ATTACH: line at what it printed.\n"
+        f"- `{ATTACH_BIN}/make-chart <spec.json> <name>` -- a chart PNG. Spec "
+        f"keys: type (bar, barh, line, scatter or pie), title, xlabel, ylabel, "
+        f'labels (the category names), series (a list of {{"name": ..., '
+        f'"values": [...]}}).\n'
+        f"- `{ATTACH_BIN}/make-diagram <spec.json> <name>` -- a boxes-and-arrows "
+        f'PNG. Spec keys: title, nodes (["a"] or [{{"id": "a", "label": "..."}}], '
+        f'newlines allowed in a label), edges ([["a", "b"]] or [["a", "b", "edge '
+        f'label"]]), layout (layered, spring or circular), directed.\n'
+        f"- `{ATTACH_BIN}/make-pdf <source.md> <name>` -- a PDF from a Markdown "
+        f"file you wrote. Handles headings, paragraphs, bullet and numbered "
+        f"lists, quotes, fenced code, `| a | b |` tables, `---` rules, and "
+        f"`![alt](path)` images taken from the attachment directory or from chat "
+        f"media already downloaded. Cyrillic renders fine.\n"
+        f"- `{ATTACH_BIN}/make-drawing <spec.json> <name>` -- a picture drawn "
+        f"shape by shape, when nothing else fits: a cartoon, a sketch of the "
+        f"back yard, a birthday card. Spec keys: size, background, title, shapes "
+        f'(a list). Each shape is {{"type": ...}} plus its own keys -- circle '
+        f"(xy, r), ellipse (xy, w, h, angle), rect (xy, w, h, angle, radius), "
+        f"polygon / path (points, smooth, closed), line (points, cap, dash), arc "
+        f"(xy, w, h, start, end), wedge (xy, r, start, end, inner), text (xy, "
+        f"text, size, color, weight, align). Any shape also takes fill, stroke, "
+        f"width, alpha and z for drawing order. Coordinates are pixels with y "
+        f"down from the top-left, so arc and wedge angles sweep clockwise on "
+        f"screen. `smooth` curves a polygon or path through its points, which is "
+        f"what makes a jaw or a lock of hair look drawn rather than folded. You "
+        f"are drawing blind, so after it renders, Read the PNG and look at it -- "
+        f"fix and re-run if it came out wrong rather than sending something "
+        f"misshapen.\n"
+        f"- `{ATTACH_BIN}/make-morph <spec.json> <name>` -- a short MP4 warping "
+        f"one picture into another: someone then and now. Usually the whole "
+        f'spec is three keys: {{"from": "a.jpg", "to": "b.jpg", "auto": true}} '
+        f"-- the image paths come from chat media or the attachment directory, "
+        f"and `auto` measures both faces itself and fills in where they sit and "
+        f"what shape they are. Do not type landmark coordinates out of a "
+        f"picture unless auto has refused: it places 68 points per face in "
+        f"sixty milliseconds and pairs them correctly, which eyeballing does "
+        f"not. Optional: frames, size, loops. If a picture has several faces "
+        f'auto stops and lists them, so re-run with "auto": {{"face": '
+        f'{{"from": 0, "to": 1}}}}; if it finds none it stops too, and then you '
+        f"fall back to Reading both images and writing align (the two eye "
+        f'positions: {{"from": {{"right_eye": [x, y], "left_eye": [x, y]}}, '
+        f'"to": {{...}}}}) and points (15-30 matching landmarks {{"from": '
+        f'[x, y], "to": [x, y]}} for brows, nose, mouth corners, jawline, chin, '
+        f"hairline, in each image's own pixel coordinates, y down from the top, "
+        f"entry i on the left being the same feature as entry i on the right). "
+        f"Anything you write yourself wins over auto; align alone, with no "
+        f"points, dissolves one face into the other without warping it.\n"
+        f"- `{ATTACH_BIN}/make-photo <spec.json> <name>` -- a picture that "
+        f"already exists, changed rather than drawn: a photo somebody sent, "
+        f"a screenshot, a chart this directory made a minute ago. The spec is "
+        f"`source` and `ops`, a list applied in order: crop, rotate, scale, "
+        f"auto, brightness, contrast, color, sharpen, denoise, grayscale, "
+        f"flip, pad to retouch; box, circle, ellipse, arrow, line, text, "
+        f"caption to annotate; blur, pixelate, redact and faces to hide "
+        f"something. Coordinates are pixels from the top-left, or a string "
+        f"like \"25%\". `{ATTACH_BIN}/make-photo --info <image>` prints the "
+        f"pixel size, and `--help` the whole spec, which is worth one call "
+        f"before writing anything past a crop. Circling the thing being "
+        f"talked about says more than a paragraph about where it is; "
+        f"`redact` is the one that actually hides a number or an address, "
+        f"since a light blur can be read back, and `faces` finds every face "
+        f"and hides all of them. Draw, then Read the result and look at it.\n"
+        f"- `{ATTACH_BIN}/find-eyes <image>` -- the same measuring, printed as "
+        f"JSON instead of used: a box, a score, and five landmarks per face "
+        f"including right_eye and left_eye (the subject's own left and right), "
+        f"plus the full 68-point outline with `--points`. make-morph's auto "
+        f"does this for you, so run it by hand only to look at what is being "
+        f"found. `--face N` picks between several faces and `--check <name>` "
+        f"writes a copy with the landmarks drawn on, which you can Read to see "
+        f"whether it found the right face.\n"
+        f"If one of them prints an error, read it and fix the spec rather than "
+        f"trying to work around the tooling."
+    )
+
+
+AUTHORING_INSTRUCTIONS = authoring_instructions()
 
 # Reading the machine owner's mail archive (~/mail), so a chat can be told
 # whether some correspondence actually happened -- did the school write
@@ -954,7 +1046,7 @@ def tool_reporter(on_progress):
     return report
 
 
-def run_streaming_turn(cmd, prompt, timeout, on_tool=None):
+def run_streaming_turn(cmd, prompt, timeout, on_tool=None, env=None):
     """One `claude -p` turn, narrated while it runs instead of after it.
 
     Same contract as the `--output-format json` call this replaces: returns
@@ -968,11 +1060,13 @@ def run_streaming_turn(cmd, prompt, timeout, on_tool=None):
 
     `cmd` is the argument list without the output flags, which are added
     here. `on_tool` is called with each tool_use block (see tool_reporter).
-    Raises subprocess.TimeoutExpired, like subprocess.run would.
+    `env` replaces the child's environment -- how a caller narrows the
+    attachment sandbox to one conversation (see attach_env). Raises
+    subprocess.TimeoutExpired, like subprocess.run would.
     """
     args = list(cmd) + ["--output-format", "stream-json", "--verbose"]
     proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, bufsize=0)
+                            stderr=subprocess.PIPE, bufsize=0, env=env)
     try:
         proc.stdin.write(prompt.encode())
     except OSError:

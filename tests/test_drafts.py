@@ -190,7 +190,7 @@ class WatcherDecisionTests(unittest.TestCase):
         # Sonnet rather than on whatever `claude -p` would pick by default.
         seen = {}
 
-        def done(cmd, prompt, timeout, on_tool=None):
+        def done(cmd, prompt, timeout, on_tool=None, env=None):
             seen["cmd"] = cmd
             return 0, {"result": "SKIP"}, "", "claude-sonnet-5"
 

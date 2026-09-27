@@ -121,6 +121,34 @@ def parse(text):
     return found
 
 
+def inside(path, roots):
+    """Is this path one the offering agent was allowed to produce?
+
+    The watcher answers several people from one machine, and a FILE: line is
+    the agent's own words: a chat member who can talk to it can ask it to
+    name any path it can see, including a file made for somebody else. So an
+    offer is checked against the directories that turn was given -- its own
+    workspace, and the media of the chats that are this same person -- and
+    one from anywhere else is refused rather than written down. Symlinks are
+    resolved first, since a link inside the workspace is otherwise a way
+    round the whole check.
+    """
+    real = os.path.realpath(os.path.expanduser(str(path or "")))
+    for root in roots or ():
+        root = os.path.realpath(os.path.expanduser(str(root)))
+        if real == root or real.startswith(root + os.sep):
+            return True
+    return False
+
+
+def split(pairs, roots):
+    """(kept, refused) out of parse()'s pairs, by the rule above."""
+    kept, refused = [], []
+    for path, note in pairs:
+        (kept if inside(path, roots) else refused).append((path, note))
+    return kept, refused
+
+
 def strip(text):
     """The answer without its FILE: lines -- what a person should read.
 
@@ -239,8 +267,17 @@ def mark_sent(offer_id, where="", offers_file=None):
     return None
 
 
-def record_offers(text, byline, origin, origin_label="", offers_file=None):
-    """Take the offers out of an answer: returns (clean_text, records)."""
+def record_offers(text, byline, origin, origin_label="", offers_file=None,
+                  roots=None):
+    """Take the offers out of an answer: (clean_text, records, refused).
+
+    `roots` narrows what counts -- see inside(). A refused path is returned
+    for the watcher to log and tell the owner about, and its FILE: line comes
+    out of the reply either way: a path on somebody's phone is noise whether
+    or not this machine was willing to stand behind it.
+    """
+    pairs = parse(text)
+    kept, refused = split(pairs, roots) if roots is not None else (pairs, [])
     records = [offer(path, byline, origin, origin_label, note, offers_file)
-               for path, note in parse(text)]
-    return (strip(text) if records else (text or "").strip(), records)
+               for path, note in kept]
+    return (strip(text) if pairs else (text or "").strip(), records, refused)

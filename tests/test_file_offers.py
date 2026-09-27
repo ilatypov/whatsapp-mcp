@@ -98,14 +98,16 @@ class StoreCase(unittest.TestCase):
 
     def test_recording_an_answer_writes_the_offer_and_cleans_the_text(self):
         text = f"Here you go.\nFILE: {self.file}  (a chart of the case)"
-        clean, records = file_offers.record_offers(text, "chat:Anna", "a@lid", "Anna")
+        clean, records, refused = file_offers.record_offers(
+            text, "chat:Anna", "a@lid", "Anna")
+        self.assertEqual(refused, [])
         self.assertEqual(clean, "Here you go.")
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["note"], "a chart of the case")
         self.assertEqual(file_offers.load()[0]["id"], records[0]["id"])
 
     def test_an_answer_with_no_offer_is_untouched(self):
-        clean, records = file_offers.record_offers("just words", "x", "a@lid")
+        clean, records, _ = file_offers.record_offers("just words", "x", "a@lid")
         self.assertEqual(clean, "just words")
         self.assertEqual(records, [])
 
