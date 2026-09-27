@@ -40,11 +40,17 @@ chat are not the person who owns the machine.
     make-pdf     <source.md> <output-name>    # PDF, DejaVu-set so Cyrillic works
     make-morph   <spec.json> <output-name>    # one face warped into another, MP4
     make-drawing <spec.json> <output-name>    # a picture drawn shape by shape
+    make-photo   <spec.json> <output-name>    # a picture that already exists,
+                                              # retouched, annotated or redacted
     find-eyes    <image> [--points] [--check <name>]   # where the faces are
     mail-attach  <sha256|cid> [output-name]   # a file out of the mail archive
 
-Each maker prints the path of the finished file; `find-eyes` prints JSON. The
-spec format for each is in that script's docstring.
+Each maker prints the path of the finished file; `find-eyes` prints JSON, and
+`make-photo --info <image>` prints a size. The spec format for each is in that
+script's docstring, which every one of them prints for `--help` -- that is the
+text `bin/skill-help` copies into `skills/photo-edit` and `skills/local-transit`,
+so a flag renamed here is renamed there by re-running it rather than by
+remembering to.
 
 ## Install
 
@@ -55,7 +61,7 @@ keep the venv somewhere else.
 
     python3 -m venv ~/.venvs/pdf
     ~/.venvs/pdf/bin/python -m pip install -r attachment_tools/requirements.txt
-    for s in make-chart make-diagram make-pdf make-morph make-drawing find-eyes mail-attach; do
+    for s in make-chart make-diagram make-pdf make-morph make-drawing make-photo find-eyes mail-attach; do
         ln -sf "$PWD/attachment_tools/$s" ~/.venvs/pdf/bin/$s
     done
 

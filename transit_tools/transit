@@ -61,12 +61,10 @@ def cmd_routes(args, db):
 
 def cmd_next(args, db):
     query = " ".join(args.stop)
-    exact = db.execute(
-        "SELECT feed, stop_id, stop_name FROM stops WHERE stop_id=? OR stop_code=?",
-        (query, query)).fetchall()
-    rows = exact or G.find_stops(db, query, feed=args.feed, limit=50)
+    rows = _by_id(db, query, args.feed) or G.find_stops(db, query, feed=args.feed, limit=50)
     if not rows:
         sys.exit(f"no stop matching {query!r} -- try: transit stops {query}")
+    rows = _served(db, rows)
 
     names = {r["stop_name"] for r in rows}
     if len(names) > 1 and not args.all:
@@ -79,7 +77,8 @@ def cmd_next(args, db):
     when = (datetime.strptime(args.at, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
             if args.at else datetime.now(timezone.utc))
     deps = G.departures(db, [r["stop_id"] for r in rows], when=when,
-                        feed=args.feed, route=args.route, limit=args.limit)
+                        feed=args.feed or {r["feed"] for r in rows},
+                        route=args.route, limit=args.limit)
     if not deps:
         gaps = G.out_of_window(db, {r["feed"] for r in rows}, when.astimezone(tz))
         if gaps:
@@ -114,15 +113,37 @@ def cmd_next(args, db):
               f"{(d['headsign'] or d['route_long'] or '')[:34]}{note}")
 
 
+def _served(db, rows):
+    """Drop stops nothing ever departs from.
+
+    Some feeds publish a terminal as a stop of its own alongside its
+    platforms -- YRT's RICHMOND HILL CENTRE has no times, its eight
+    platforms have them all -- and the bare name is the shortest, so it
+    would otherwise win the match and answer "nothing scheduled".
+    """
+    kept = [r for r in rows if db.execute(
+        "SELECT 1 FROM stop_times WHERE feed=? AND stop_id=? LIMIT 1",
+        (r["feed"], r["stop_id"])).fetchone()]
+    return kept or rows
+
+
+def _by_id(db, query, feed):
+    """Stops whose id or code is exactly `query`, in `feed` if one was named."""
+    sql = "SELECT feed, stop_id, stop_name FROM stops WHERE (stop_id=? OR stop_code=?)"
+    args = [query, query]
+    if feed:
+        sql += " AND feed=?"; args.append(feed)
+    return db.execute(sql, args).fetchall()
+
+
 def _resolve(db, query, feed):
     """A stop id, a stop code, or enough of a stop name -- one group of stops."""
-    rows = db.execute(
-        "SELECT feed, stop_id, stop_name FROM stops WHERE stop_id=? OR stop_code=?",
-        (query, query)).fetchall()
+    rows = _by_id(db, query, feed)
     if not rows:
         rows = G.find_stops(db, query, feed=feed, limit=50)
     if not rows:
         sys.exit(f"no stop matching {query!r} -- try: transit stops {query}")
+    rows = _served(db, rows)
     first = rows[0]["stop_name"]
     return [r for r in rows if r["stop_name"] == first], first
 
@@ -142,10 +163,15 @@ def cmd_trip(args, db):
     when = (datetime.strptime(args.at, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
             if args.at else datetime.now(timezone.utc))
 
+    # Only a feed carrying both ends can run a through service, and a stop id
+    # means nothing outside its own feed, so search the overlap and no wider.
+    shared = {r["feed"] for r in a_rows} & {r["feed"] for r in b_rows}
+    if args.feed:
+        shared &= {args.feed}
     rides = G.trips_between(db, [r["stop_id"] for r in a_rows],
                             [r["stop_id"] for r in b_rows],
-                            when=when, feed=args.feed, route=args.route,
-                            limit=args.limit)
+                            when=when, feed=shared, route=args.route,
+                            limit=args.limit) if shared else []
     if not rides:
         sys.exit(f"no through service {a_name} -> {b_name} in the next 8 h "
                  "(a transfer may be needed)")
@@ -182,7 +208,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--db", default=G.DB_PATH)
-    p.add_argument("--feed", help="restrict to one feed: go, grt, ion")
+    p.add_argument("--feed", help="restrict to one feed: "
+                   + ", ".join(G.FEEDS))
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("update"); s.add_argument("which", nargs="*"); s.set_defaults(fn=cmd_update)

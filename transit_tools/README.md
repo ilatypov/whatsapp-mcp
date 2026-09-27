@@ -1,8 +1,9 @@
 # transit_tools
 
-Answers "when is the next one" for **GO Transit**, **Grand River Transit**
-and **ION light rail** from a local sqlite copy of their GTFS feeds, with
-live delays layered on from each agency's GTFS-realtime endpoint.
+Answers "when is the next one" for **GO Transit**, **Grand River Transit**,
+**ION light rail**, the **TTC** and **York Region Transit** from a local
+sqlite copy of their GTFS feeds, with live delays layered on from each
+agency's GTFS-realtime endpoint.
 
 A query costs one local sqlite read (~0.1 s) plus, optionally, one small
 protobuf fetch. Nothing is scraped and no browser is involved.
@@ -10,7 +11,7 @@ protobuf fetch. Nothing is scraped and no browser is involved.
 ## Quick start
 
 ```
-transit_tools/transit update          # ~30 s, downloads all three feeds
+transit_tools/transit update          # downloads every feed
 transit_tools/transit next "Bridgeport Rd. / Albert"
 transit_tools/transit trip "Oakville GO" to "Union Station"
 ```
@@ -18,7 +19,7 @@ transit_tools/transit trip "Oakville GO" to "Union Station"
 ## Commands
 
 ```
-transit update [go|grt|ion ...]   download feeds into sqlite
+transit update [go|grt|ttc ...]   download feeds into sqlite
 transit feeds                     what is loaded, and how fresh
 transit stops <text>              find a stop id by name
 transit routes [text]             list routes
@@ -27,11 +28,16 @@ transit trip <a> to <b>           through services from a to b
 transit alerts                    current service alerts
 ```
 
-Useful flags: `--feed go|grt|ion` to restrict an agency, `-r/--route` to
+Useful flags: `--feed go|grt|ion|ttc|yrt` to restrict an agency, `-r/--route` to
 pin a route, `-n` for how many, `--at "YYYY-MM-DD HH:MM"` to ask about
 another moment (interpreted in the agency's own timezone), `--no-rt` to
 skip the realtime fetch, `--all` on `next` to include every stop whose
 name matched rather than just the best one.
+
+A stop id is unique only inside its own feed -- GRT's 4023 is Columbia /
+Sundew and YRT has a 4023 of its own -- so `next` and `trip` answer with the
+buses of the matched stop's own feed, and `--feed` settles which one when a
+bare number is ambiguous.
 
 A stop can be given as a name fragment, a stop id, or a stop code. Name
 matching prefers an exact name, then a prefix, then the shortest match,

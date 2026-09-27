@@ -86,7 +86,9 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from attachkit import die, input_path, load_spec, output_path, report  # noqa: E402
+from attachkit import (  # noqa: E402
+    die, help_wanted, input_path, load_spec, output_path, report,
+)
 
 import math  # noqa: E402
 
@@ -394,6 +396,7 @@ def write_mp4(frames, path, size, fps, loops):
 
 
 def main():
+    help_wanted()
     if len(sys.argv) != 3:
         die("usage: make-morph <spec.json> <output-name>")
     spec = load_spec(sys.argv[1])

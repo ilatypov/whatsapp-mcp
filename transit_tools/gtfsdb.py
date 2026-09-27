@@ -51,6 +51,20 @@ FEEDS = {
             "alerts": "https://bustime.ttc.ca/gtfsrt/alerts",
         },
     },
+    # York Region Transit, the buses and Viva rapid routes north of Toronto
+    # -- Vaughan, Markham, Richmond Hill, Newmarket. Both halves are keyless:
+    # the schedules are the /google/ zip the agency publishes for Google Maps,
+    # realtime is their own rtu.york.ca. North York itself is Toronto and so
+    # belongs to the ttc feed, not this one.
+    "yrt": {
+        "name": "York Region Transit",
+        "static": "https://www.yrt.ca/google/google_transit.zip",
+        "rt": {
+            "tripupdates": "https://rtu.york.ca/gtfsrealtime/TripUpdates",
+            "vehicles": "https://rtu.york.ca/gtfsrealtime/VehiclePositions",
+            "alerts": "https://rtu.york.ca/gtfsrealtime/ServiceAlerts",
+        },
+    },
     "ion": {
         "name": "ION light rail",
         "static": "https://webapps.regionofwaterloo.ca/api/grt-routes/api/staticfeeds/2",
@@ -249,6 +263,18 @@ def feed_tz(db, feed):
     return ZoneInfo(row["t"] if row else "America/Toronto")
 
 
+def feed_list(db, feed):
+    """One feed name, several, or every loaded feed when nothing is named.
+
+    Stop ids are only unique within a feed -- GRT 4023 is Columbia / Sundew
+    and YRT has a 4023 of its own -- so a caller that has already worked out
+    which feeds a stop belongs to must be able to say so.
+    """
+    if not feed:
+        return [r["feed"] for r in db.execute("SELECT feed FROM feeds")]
+    return [feed] if isinstance(feed, str) else list(feed)
+
+
 def departures(db, stop_ids, when=None, feed=None, route=None, limit=10, window_h=6):
     """Scheduled departures at or after `when` (an aware datetime, default now).
 
@@ -256,7 +282,7 @@ def departures(db, stop_ids, when=None, feed=None, route=None, limit=10, window_
     belongs to yesterday's service day but departs after midnight today.
     """
     when = when or datetime.now(timezone.utc)
-    feeds = [feed] if feed else [r["feed"] for r in db.execute("SELECT feed FROM feeds")]
+    feeds = feed_list(db, feed)
     out = []
     for f in feeds:
         tz = feed_tz(db, f)
@@ -303,7 +329,7 @@ def trips_between(db, from_ids, to_ids, when=None, feed=None, route=None,
                   limit=8, window_h=8):
     """Departures from one stop group that later reach another on the same trip."""
     when = when or datetime.now(timezone.utc)
-    feeds = [feed] if feed else [r["feed"] for r in db.execute("SELECT feed FROM feeds")]
+    feeds = feed_list(db, feed)
     out = []
     for f in feeds:
         tz = feed_tz(db, f)

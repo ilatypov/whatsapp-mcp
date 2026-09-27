@@ -132,8 +132,14 @@ question back to the user.
 
 A file another program will read stays in the working tree it belongs to. A file
 meant for a person goes in `~/whatsapp-mcp/attachments/` -- that is the one
-directory the chart, diagram, PDF and morph makers are allowed to write to, and
-the one an `ATTACH:` line is expected to point at.
+directory the chart, diagram, PDF, morph and photo makers are allowed to write
+to, and the one an `ATTACH:` line is expected to point at.
+
+A picture that already exists is changed rather than re-sent: crop it, circle
+the thing being asked about, or black out the number in the corner with
+`make-photo`. See [[photo-edit]] for the spec, and prefer it to sending a
+screenshot on untouched -- the part that matters is usually a tenth of what is
+in the frame, and something else in there is usually somebody's address.
 
 ## There is no ledger of received files, deliberately
 

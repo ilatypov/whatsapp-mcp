@@ -1,0 +1,223 @@
+"""The language hint whisper is given, and what it reports back about it.
+
+Whisper decides a language from the opening seconds and then transcribes the
+whole recording as that language, so an opening it mishears costs every word
+after it. The chat's own language is known before the file is opened, which
+is what the hint carries -- and because a chat's language is not always a
+particular note's, the helper still detects, and a confident detection wins.
+
+Nobody reading a transcript can hear the file to judge it, so what the helper
+was sure of goes to the log: which language it settled on, the detection
+probability, and the model's own average log-probability over the words.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+import wave
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("WHATSAPP_DIRECT_CHAT_JID", "self@s.whatsapp.net")
+
+import wa_watcher_common as common  # noqa: E402
+import friends  # noqa: E402
+import friend_ai_watcher as w  # noqa: E402
+
+DIAG = json.dumps({"language": "ru", "hint": "ru", "hint_taken": True,
+                   "detect_prob": 0.95, "avg_logprob": -0.31})
+
+
+class Ran:
+    """Stands in for the whisper subprocess, remembering its argv."""
+
+    def __init__(self, out="привет", err=DIAG, code=0):
+        self.argv = None
+        self.out, self.err, self.code = out, err, code
+
+    def __call__(self, argv, **kw):
+        self.argv = argv
+        return subprocess.CompletedProcess(argv, self.code, self.out, self.err)
+
+
+class HintTests(unittest.TestCase):
+    def setUp(self):
+        self.logged = []
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.log = os.path.join(d.name, "w.log")
+        p = unittest.mock.patch.object(
+            common, "log", lambda path, msg: self.logged.append(msg))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_with(self, ran, **kw):
+        with unittest.mock.patch.object(common.subprocess, "run", ran):
+            return common.transcribe_audio("/tmp/a.ogg", self.log, **kw)
+
+    def test_the_chat_s_language_reaches_whisper(self):
+        ran = Ran()
+        self.assertEqual(self.run_with(ran, language="ru"), "привет")
+        self.assertEqual(ran.argv[-2:], ["--lang", "ru"])
+
+    def test_no_language_means_no_flag(self):
+        # Whisper detects on its own, which is what it did before the hint.
+        ran = Ran()
+        self.run_with(ran)
+        self.assertNotIn("--lang", ran.argv)
+
+    def test_an_empty_language_is_not_passed_as_one(self):
+        for blank in ("", None):
+            ran = Ran()
+            self.run_with(ran, language=blank)
+            self.assertNotIn("--lang", ran.argv)
+
+    def test_what_whisper_was_sure_of_is_logged(self):
+        self.run_with(Ran(), language="ru")
+        self.assertTrue(any("avg_logprob" in m and "0.95" in m
+                            for m in self.logged),
+                        f"diagnostics missing from {self.logged}")
+
+    def test_the_diagnostics_are_not_mistaken_for_the_words(self):
+        # They go to stderr, and stderr on a good run is not the transcript.
+        self.assertEqual(self.run_with(Ran(), language="ru"), "привет")
+
+    def test_a_failed_run_still_reports_the_failure(self):
+        self.assertIsNone(self.run_with(Ran(out="", err="boom", code=1)))
+        self.assertTrue(any("failed" in m for m in self.logged))
+
+    def test_a_run_with_nothing_to_say_is_no_transcript(self):
+        self.assertIsNone(self.run_with(Ran(out="   ")))
+
+
+class DescribeMediaTests(unittest.TestCase):
+    """The hint travels with the file through the shared description path."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self._cache = common.MEDIA_CACHE_PATH
+        common.MEDIA_CACHE_PATH = os.path.join(d.name, "desc.json")
+        self.addCleanup(setattr, common, "MEDIA_CACHE_PATH", self._cache)
+        self.log = os.path.join(d.name, "w.log")
+
+    def test_audio_is_transcribed_in_the_language_it_was_given(self):
+        seen = {}
+
+        def fake(path, log_path, timeout=120, language=None):
+            seen["language"] = language
+            return "привет"
+
+        with unittest.mock.patch.object(common, "transcribe_audio", fake):
+            desc = common.describe_media("M1", "/tmp/a.ogg", "audio", self.log,
+                                         language="ru")
+        self.assertIn("привет", desc)
+        self.assertEqual(seen["language"], "ru")
+
+    def test_a_caller_that_names_no_language_still_works(self):
+        with unittest.mock.patch.object(common, "transcribe_audio",
+                                        lambda *a, **k: "привет"):
+            self.assertIn("привет",
+                          common.describe_media("M2", "/tmp/a.ogg", "audio",
+                                                self.log))
+
+
+class EchoHintTests(unittest.TestCase):
+    """The friend watcher hints with the language it would reply in."""
+
+    def setUp(self):
+        self.seen = {}
+
+        def describe(msg_id, path, media_type, log_path, **kw):
+            self.seen = kw
+            return 'transcript: "привет"'
+
+        for name, fn in {
+            "log": lambda msg: None,
+            "_send_reply": lambda *a, **k: {"message_id": "M"},
+            "language_samples": lambda chat, extra=(): ["привет, как дела"],
+            "download_media": lambda mid, jid: {"success": True,
+                                                "path": "/tmp/a.ogg"},
+            "describe_media": describe,
+        }.items():
+            p = unittest.mock.patch.object(w, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def row(self):
+        return ("V1", "", "2026-09-26 22:13:00+00:00", 0, "audio", "n.ogg", None)
+
+    def test_a_pinned_language_is_the_hint(self):
+        chat = friends.FriendChat("a@lid", label="Anna", lang="ru")
+        w.echo_transcript(None, chat, self.row())
+        self.assertEqual(self.seen.get("language"), "ru")
+
+    def test_an_auto_chat_hints_with_what_it_reads_off_the_chat(self):
+        # Same guess the reply's own tag is chosen from -- so a chat the
+        # watcher would answer in Russian is heard as Russian too.
+        chat = friends.FriendChat("b@lid", label="Bob", lang="auto")
+        w.echo_transcript(None, chat, self.row())
+        self.assertEqual(self.seen.get("language"),
+                         chat.language(["привет, как дела"]))
+
+    def test_the_turn_that_answers_hints_the_same_way(self):
+        # Normally a cache hit, but not when the echo is off or the note is
+        # an older one being referred to.
+        chat = friends.FriendChat("c@lid", label="Cid", lang="ru")
+        w.build_media_note(chat.jid, "V1", "audio",
+                           language=chat.language(["привет"]))
+        self.assertEqual(self.seen.get("language"), "ru")
+
+    def test_a_picture_is_not_given_a_language(self):
+        chat = friends.FriendChat("d@lid", label="Dan", lang="ru")
+        w.build_media_note(chat.jid, "P1", "image")
+        self.assertIsNone(self.seen.get("language"))
+
+
+VENV = ROOT / ".whisper-venv" / "bin" / "python"
+
+
+@unittest.skipUnless(VENV.exists(), "the whisper venv is not installed here")
+class HelperTests(unittest.TestCase):
+    """The helper itself, on a second of silence."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.dir.name, "quiet.wav")
+        with wave.open(cls.path, "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(16000)
+            f.writeframes(b"\0\0" * 16000)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def run_helper(self, *args):
+        r = subprocess.run([str(VENV), str(ROOT / "whisper_transcribe.py"),
+                            self.path] + list(args),
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        return json.loads(r.stderr.strip().splitlines()[-1])
+
+    def test_it_reports_what_it_settled_on(self):
+        diag = self.run_helper()
+        self.assertIn("language", diag)
+        self.assertIn("duration", diag)
+
+    def test_a_language_that_does_not_exist_is_dropped_not_fatal(self):
+        # The roster could hold anything; a bad code must not cost the
+        # transcript. Whisper's own detection takes over.
+        self.assertIsNone(self.run_helper("--lang", "zzz")["hint"])
+
+
+if __name__ == "__main__":
+    unittest.main()

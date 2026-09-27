@@ -202,6 +202,25 @@ VOICE_RULES = (
     "them freely, your replies should not. "
 )
 
+# Handed to every prompt whose whole output is one message in somebody's
+# chat. Without it a capable model treats a bad input as a bug to fix: a
+# garbled transcript sent one drafting turn hunting for the .ogg, grepping
+# the repo for whisper, and writing a re-transcribe script, before it
+# answered SKIP. Every call outside the small allowlist was denied, so the
+# turn bought nothing but the tokens it spent.
+SCOPE_RULES = (
+    "SCOPE. Your whole job this turn is one message in this conversation. "
+    "You are not maintaining this machine and you are not fixing the "
+    "software that handed you this turn. The notes you were given -- a "
+    "transcript of a voice note, a description of a picture, the history -- "
+    "are what there is: work from them as they stand. If one is garbled, "
+    "cut off or plainly wrong, do not go looking for the file it came from, "
+    "do not try another tool on it and do not write or run anything to redo "
+    "it. Say in the reply that you could not make it out, or answer SKIP. "
+    "Beyond the tools named for you here, nothing on this machine is yours "
+    "to read, write or run. "
+)
+
 ATTACH_INSTRUCTIONS = (
     "To send a file (image/video/document) along with your reply, put a "
     "line by itself anywhere in it: 'ATTACH: /absolute/path/to/file' -- "
@@ -256,7 +275,8 @@ ATTACH_DIR_RULE = (
 # scripts with a real shell. It is here rather than in one watcher because it
 # describes the scripts in attachment_tools/, which any watcher may use.
 ATTACH_BIN = tool_dir("WHATSAPP_ATTACH_BIN", "~/.venvs/pdf/bin")
-ATTACH_MAKERS = ("make-chart", "make-diagram", "make-pdf", "make-morph", "make-drawing")
+ATTACH_MAKERS = ("make-chart", "make-diagram", "make-pdf", "make-morph",
+                 "make-drawing", "make-photo")
 # find-eyes makes nothing -- it reads a picture already inside those same two
 # directories and prints where the faces are and what shape they are, which
 # is what make-morph's own `auto` measures for itself; running it by hand is
@@ -329,6 +349,21 @@ AUTHORING_INSTRUCTIONS = (
     f"entry i on the left being the same feature as entry i on the right). "
     f"Anything you write yourself wins over auto; align alone, with no "
     f"points, dissolves one face into the other without warping it.\n"
+    f"- `{ATTACH_BIN}/make-photo <spec.json> <name>` -- a picture that "
+    f"already exists, changed rather than drawn: a photo somebody sent, "
+    f"a screenshot, a chart this directory made a minute ago. The spec is "
+    f"`source` and `ops`, a list applied in order: crop, rotate, scale, "
+    f"auto, brightness, contrast, color, sharpen, denoise, grayscale, "
+    f"flip, pad to retouch; box, circle, ellipse, arrow, line, text, "
+    f"caption to annotate; blur, pixelate, redact and faces to hide "
+    f"something. Coordinates are pixels from the top-left, or a string "
+    f"like \"25%\". `{ATTACH_BIN}/make-photo --info <image>` prints the "
+    f"pixel size, and `--help` the whole spec, which is worth one call "
+    f"before writing anything past a crop. Circling the thing being "
+    f"talked about says more than a paragraph about where it is; "
+    f"`redact` is the one that actually hides a number or an address, "
+    f"since a light blur can be read back, and `faces` finds every face "
+    f"and hides all of them. Draw, then Read the result and look at it.\n"
     f"- `{ATTACH_BIN}/find-eyes <image>` -- the same measuring, printed as "
     f"JSON instead of used: a box, a score, and five landmarks per face "
     f"including right_eye and left_eye (the subject's own left and right), "
@@ -494,7 +529,7 @@ TRANSIT_INSTRUCTIONS = (
     f"between two stops; `{TRANSIT_BIN}/transit stops <text>` finds a "
     f"stop id by name and `{TRANSIT_BIN}/transit alerts` lists current "
     f"service alerts. A stop can be a name fragment, a stop id or a stop "
-    f"code. Useful flags: `--feed go|grt|ion` to pin one agency, "
+    f"code. Useful flags: `--feed go|grt|ion|ttc|yrt` to pin one agency, "
     f"`-r/--route` one route, `-n` how many, and `--at \"YYYY-MM-DD "
     f"HH:MM\"` to ask about another moment (read in the agency\'s own "
     f"timezone) -- without it, now. Always call it by that full path: a "
@@ -1107,20 +1142,35 @@ def _save_media_cache(cache):
         json.dump(cache, f)
 
 
-def transcribe_audio(path, log_path, timeout=120):
+def transcribe_audio(path, log_path, timeout=120, language=None):
     """Transcribe an audio file locally with faster-whisper, running in the
     dedicated .whisper-venv (the system python doesn't have it installed).
     No LLM tokens spent and no network round-trip beyond the one-time model
     download -- a `claude -p` Read call can't listen to audio at all, so
-    this is the only way describe_media can handle voice messages."""
+    this is the only way describe_media can handle voice messages.
+
+    `language` is the language the conversation is held in, passed as a hint:
+    whisper otherwise decides from the opening seconds alone and applies that
+    one guess to the whole recording, which is how a Russian note comes back
+    as mangled English. A confident detection that disagrees still wins, so
+    a note in another language is not forced into the chat's (see
+    whisper_transcribe.py).
+
+    The helper's diagnostics -- which language it settled on, how sure it
+    was, how well the words scored -- go to the log, since nobody reading the
+    transcript can hear the file to judge it."""
     try:
         result = subprocess.run(
-            [WHISPER_VENV_PYTHON, WHISPER_SCRIPT, path],
+            [WHISPER_VENV_PYTHON, WHISPER_SCRIPT, path]
+            + (["--lang", language] if language else []),
             capture_output=True, text=True, timeout=timeout,
         )
         if result.returncode != 0:
             log(log_path, f"Whisper transcription failed for {path}: {result.stderr.strip()[:300]}")
             return None
+        note = result.stderr.strip().splitlines()
+        if note:
+            log(log_path, f"Whisper on {os.path.basename(path)}: {note[-1][:300]}")
         return result.stdout.strip() or None
     except Exception as e:
         log(log_path, f"Whisper transcription error for {path}: {e}")
@@ -1128,7 +1178,8 @@ def transcribe_audio(path, log_path, timeout=120):
 
 
 def describe_media(message_id, path, media_type, log_path, timeout=120,
-                   model=None, budget_key=None, essential=False):
+                   model=None, budget_key=None, essential=False,
+                   language=None):
     """Turn a downloaded media file into a text description -- audio is
     transcribed locally (see transcribe_audio); everything else goes
     through a throwaway (one-shot, non-persistent) `claude -p` call with
@@ -1157,13 +1208,19 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
 
     Audio is never gated whatever the budget says. Whisper runs locally and
     spends no account tokens, so a transcript costs nothing this module
-    counts."""
+    counts.
+
+    `language` is the hint given to Whisper for audio -- the language the
+    chat is conducted in (see transcribe_audio). Ignored for everything
+    else, and the cache is keyed by message id alone, so a file already
+    transcribed keeps the text it got the first time."""
     cache = _load_media_cache()
     if message_id in cache:
         return cache[message_id]
 
     if media_type == "audio":
-        transcript = transcribe_audio(path, log_path, timeout=timeout)
+        transcript = transcribe_audio(path, log_path, timeout=timeout,
+                                      language=language)
         desc = f'transcript: "{transcript}"' if transcript else None
     else:
         allowed, why = usage_budget.may_spend(budget_key, essential=essential)

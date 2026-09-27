@@ -29,7 +29,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from attachkit import die, input_path, output_path, report  # noqa: E402
+from attachkit import die, help_wanted, input_path, output_path, report  # noqa: E402
 
 from reportlab.lib import colors  # noqa: E402
 from reportlab.lib.enums import TA_LEFT  # noqa: E402
@@ -266,6 +266,7 @@ def table_flowable(rows, styles, avail_width):
 
 
 def main():
+    help_wanted()
     if len(sys.argv) != 3:
         die("usage: make-pdf <source.md> <output-name>")
     source = input_path(sys.argv[1], "markdown file")

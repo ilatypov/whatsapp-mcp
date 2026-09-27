@@ -309,13 +309,15 @@ RAW_TOOLS = {
                   "one message by cid"),
     "gdrive": (os.path.expanduser("~/spells/bin/gdrive_sync.py"), 600,
                "search download sync"),
+    "photo": (os.path.join(PROJECT_DIR, "attachment_tools", "make-photo"), 300,
+              "crop blur annotate"),
 }
 # Short because the phone keyboard charges by the letter, and every line of
 # the help page has to fit WhatsApp's narrow monospace column.
 RAW_ALIASES = {
     "t": "transit", "v": "via", "r": "ride", "w": "wadraft", "ref": "waref",
     "m": "mail-search", "mail": "mail-search", "show": "mail-show",
-    "drive": "gdrive",
+    "drive": "gdrive", "p": "photo",
 }
 # Long enough that the phone is told to wait rather than left watching
 # nothing, in the same spirit as the wadraft lane's slow commands.

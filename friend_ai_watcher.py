@@ -53,6 +53,7 @@ from wa_watcher_common import (
     RIDE_TOOLS,
     TRANSIT_INSTRUCTIONS,
     TRANSIT_TOOLS,
+    SCOPE_RULES,
     VOICE_RULES,
     describe_media,
     download_media,
@@ -207,6 +208,8 @@ Ground everything you say about an attachment in what is actually in the file, n
 {markup_note}
 
 {voice_note}
+
+{scope_note}
 
 If a reply is worth writing, output ONLY that reply: what would actually be sent, WhatsApp-length (a sentence or three unless the question genuinely needs more), in the language of the conversation.
 
@@ -389,7 +392,7 @@ def language_samples(chat, extra=()):
     return list(extra) + mine + theirs
 
 
-def build_media_note(chat_jid, msg_id, media_type):
+def build_media_note(chat_jid, msg_id, media_type, language=None):
     if not media_type:
         return ""
     try:
@@ -397,8 +400,11 @@ def build_media_note(chat_jid, msg_id, media_type):
         if dl.get("success"):
             # Essential: this is the file the message being answered is
             # about, so it is read even when the chat is over its share.
+            # `language` only matters for audio the echo did not already
+            # transcribe -- with the echo on, this is a cache hit.
             desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
-                                  budget_key=chat_jid, essential=True)
+                                  budget_key=chat_jid, essential=True,
+                                  language=language)
             if desc:
                 return f"(This message has an attached {media_type} file -- {desc})\n"
             return (f"(This message has an attached {media_type} file, "
@@ -734,7 +740,7 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         history=history, media_note=media_note, past_media_note=past_media_note,
         quoted_note=quoted_note, chat_note=chat_note, brief_note=brief,
         audience_note=audience_note, tools_note=tools_note,
-        markup_note=WHATSAPP_MARKUP, voice_note=VOICE_RULES,
+        markup_note=WHATSAPP_MARKUP, voice_note=VOICE_RULES, scope_note=SCOPE_RULES,
     )
     # A resumed session already holds the briefing, the notes, the tool
     # instructions and the history, so the follow-up says only what is new.
@@ -839,6 +845,8 @@ Render it as the message to send:
 
 {voice_note}
 
+{scope_note}
+
 Output ONLY the message, nothing else.
 
 If the note is not something to send at all -- a question aimed at you, an instruction you cannot carry out -- output exactly: SKIP"""
@@ -878,7 +886,7 @@ def compose_owner_message(roster, chat, text, language=""):
         brief_note=chat_brief.brief_note(brief_key(chat)),
         history=format_history(roster, chat, pairs),
         language_note=language_note, markup_note=WHATSAPP_MARKUP,
-        voice_note=VOICE_RULES,
+        voice_note=VOICE_RULES, scope_note=SCOPE_RULES,
     )
     try:
         result = subprocess.run(
@@ -933,6 +941,8 @@ What {owner} says about it:
 
 {voice_note}
 
+{scope_note}
+
 Output ONLY the rewritten message, nothing else -- the whole message, not a diff and not the changed part alone.
 
 If the remark is a question to you rather than a change to make, or the draft already does what it asks, output KEEP followed by one short line answering it. Do not output a rewrite you believe is identical to the draft: say KEEP instead."""
@@ -971,7 +981,7 @@ def amend_draft(roster, chat, draft, comment):
         chat_note=f"About this conversation: {chat.notes}" if chat.notes else "",
         brief_note=chat_brief.brief_note(brief_key(chat)),
         history=format_history(roster, chat, pairs),
-        markup_note=WHATSAPP_MARKUP, voice_note=VOICE_RULES,
+        markup_note=WHATSAPP_MARKUP, voice_note=VOICE_RULES, scope_note=SCOPE_RULES,
     )
     try:
         result = subprocess.run(
@@ -1119,7 +1129,9 @@ def handle_message(roster, chat, row, cursor, spoken=""):
     resume_id = resumable(cursor, key, chat)
 
     quoted_note = resolve_quoted_message(roster, chat, quoted_message_id)
-    media_note = build_media_note(chat.jid, msg_id, media_type)
+    media_note = build_media_note(
+        chat.jid, msg_id, media_type,
+        language=chat.language(language_samples(chat)) if media_type == "audio" else None)
     history_pairs = fetch_linked_history(roster, chat, ts, HISTORY_LIMIT)
     # The history is what a resumed session already has, so it is only
     # formatted into a prompt when there is no session to resume. The rows
@@ -1262,8 +1274,11 @@ def echo_transcript(roster, chat, row):
             log(f"Could not fetch the voice note [{msg_id}] in {chat.label}: "
                 f"{dl.get('message')}")
             return ""
+        # The chat's own language, as a hint: whisper otherwise reads it off
+        # the opening seconds and applies that guess to the whole note.
         desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
-                              budget_key=chat.jid, essential=True)
+                              budget_key=chat.jid, essential=True,
+                              language=chat.language(language_samples(chat)))
     except Exception as e:
         log(f"Could not transcribe [{msg_id}] in {chat.label}: {e}")
         return ""

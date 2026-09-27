@@ -26,7 +26,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from attachkit import die, load_spec, output_path, report  # noqa: E402
+from attachkit import die, help_wanted, load_spec, output_path, report  # noqa: E402
 
 import matplotlib
 matplotlib.use("Agg")
@@ -80,6 +80,7 @@ def layered_positions(g):
 
 
 def main():
+    help_wanted()
     if len(sys.argv) != 3:
         die("usage: make-diagram <spec.json> <output-name>")
     spec = load_spec(sys.argv[1])

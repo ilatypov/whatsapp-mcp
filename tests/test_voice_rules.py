@@ -19,7 +19,7 @@ import lanes                      # noqa: E402
 import direct_session_watcher     # noqa: E402
 import family_ai_watcher          # noqa: E402
 import friend_ai_watcher          # noqa: E402
-from wa_watcher_common import VOICE_RULES  # noqa: E402
+from wa_watcher_common import SCOPE_RULES, VOICE_RULES  # noqa: E402
 
 
 class VoiceRuleText(unittest.TestCase):
@@ -58,6 +58,35 @@ class WatcherPrompts(unittest.TestCase):
         for name, tmpl in self.prompts().items():
             with self.subTest(name):
                 self.assertIn("voice_note", re.findall(r"\{(\w+)\}", tmpl))
+
+
+class ScopeRuleText(unittest.TestCase):
+    """A reply-writing turn is one message, not a repair job.
+
+    A garbled whisper transcript once sent a drafting turn looking for the
+    .ogg, grepping the repo and writing a script, all of it denied, before
+    it answered SKIP. The rule is what tells it to answer from what it was
+    handed.
+    """
+
+    def test_says_what_it_forbids(self):
+        for phrase in ("SCOPE.", "one message", "garbled",
+                       "do not write or run anything"):
+            self.assertIn(phrase, SCOPE_RULES)
+
+    def test_no_long_dashes_either(self):
+        self.assertNotIn("\u2014", SCOPE_RULES)
+
+    def test_every_chat_prompt_has_a_scope_slot(self):
+        prompts = {
+            "family reply": family_ai_watcher.CLASSIFY_PROMPT,
+            "friend reply": friend_ai_watcher.CLASSIFY_PROMPT,
+            "friend compose": friend_ai_watcher.COMPOSE_PROMPT,
+            "friend amend": friend_ai_watcher.AMEND_PROMPT,
+        }
+        for name, tmpl in prompts.items():
+            with self.subTest(name):
+                self.assertIn("scope_note", re.findall(r"\{(\w+)\}", tmpl))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,672 @@
+#!/bin/sh
+''''exec "${WHATSAPP_ATTACH_PYTHON:-$HOME/.venvs/pdf/bin/python}" "$0" "$@" # '''
+# Those two lines are read twice: the shell runs the second one and execs
+# the virtualenv that has Pillow, OpenCV and the rest onto this same file;
+# Python sees only a string literal and ignores it. That is what keeps one
+# machine's home directory out of a tracked shebang. Point
+# WHATSAPP_ATTACH_PYTHON at the interpreter if the venv lives elsewhere.
+"""make-photo <spec.json> <output-name>
+
+Retouch and annotate a picture that already exists: a photo somebody posted,
+a screenshot, a chart this directory made a minute ago. Every other maker
+here starts from nothing and draws; this one starts from an image and
+changes it.
+
+Two jobs, one list of operations applied in the order written:
+
+  retouch   straighten, crop, scale, brighten, sharpen, warm up, grey out
+  annotate  circle the thing being talked about, point an arrow at it, put
+            a word next to it, hide a face or an address
+
+The annotating half is the one that earns its keep in a chat: "the dent is
+here" is a sentence and an arrow, not a paragraph. The hiding half matters
+for the same reason in reverse -- a screenshot of a conversation usually has
+someone's number in it, and `redact` or `faces` takes it out before the
+picture goes anywhere.
+
+Run `make-photo --info <image>` first when the coordinates matter: it prints
+the pixel size, which is what every number below is measured in. Nothing is
+guessed from an image you have not looked at.
+
+Spec (JSON object):
+  source    the picture to change: a path under the attachment directory or
+            under the bridge's media store (a file somebody sent)
+  ops       the list of operations, applied in order (may be empty: then
+            this is just a resize and a re-encode)
+  format    png or jpg                    (default: jpg for a jpg source)
+  max       longest side in pixels, applied last  (default 2400)
+  quality   jpg quality 1-100                     (default 88)
+
+Coordinates are pixels with y measured DOWN from the top-left, the same
+convention as an image viewer, as make-drawing and as find-eyes. Anywhere a
+number is wanted a string ending in `%` also works, measured against the
+width for x and the height for y -- `"box": ["10%", "10%", "30%", "20%"]`
+is a rectangle in the top-left corner whatever the picture's size.
+
+A `box` is always [x, y, width, height].
+
+Retouch operations:
+  {"op": "auto"}                    stretch the histogram; `cutoff` (default
+                                    1) is the percent ignored at each end
+  {"op": "brightness", "amount": 1.2}   1.0 changes nothing, below 1 darkens
+  {"op": "contrast", "amount": 1.3}
+  {"op": "color", "amount": 0.6}    saturation; 0 is grey
+  {"op": "sharpen", "amount": 1.6}
+  {"op": "denoise", "amount": 1.0}  slow on a big picture; scale first
+  {"op": "grayscale"}
+  {"op": "rotate", "angle": 90}     positive turns clockwise; `expand`
+                                    (default true) grows the canvas rather
+                                    than cropping the corners off, and
+                                    `background` fills what opens up. A
+                                    small angle straightens a crooked scan.
+  {"op": "flip", "axis": "h"}       h mirrors left to right, v top to bottom
+  {"op": "crop", "box": [x, y, w, h]}
+  {"op": "scale", "width": 1280}    or "height", or "scale": 0.5 -- aspect
+                                    ratio is always kept
+  {"op": "pad", "size": 40}         a border; `color` sets it, or `top`,
+                                    `right`, `bottom`, `left` individually
+
+Annotating operations, all taking `color` (default "#e02d2d") and, where a
+line is drawn, `width` in pixels (default scales with the picture):
+  {"op": "box", "box": [x, y, w, h]}        `fill` and `alpha` shade it in
+  {"op": "circle", "xy": [x, y], "r": 60}   `fill`, `alpha`
+  {"op": "ellipse", "box": [x, y, w, h]}
+  {"op": "arrow", "from": [x, y], "to": [x, y]}    head is at `to`
+  {"op": "line", "points": [[x, y], [x, y], ...]}  `dash` [on, off]
+  {"op": "text", "xy": [x, y], "text": "..."}
+                                    `size` (default scales with the
+                                    picture), `weight` (normal|bold),
+                                    `align` (left|center|right), `valign`
+                                    (top|center|bottom), `background` draws
+                                    a plate behind it so the words stay
+                                    readable over a busy photo
+  {"op": "caption", "text": "..."}  a bar across the bottom with the text in
+                                    it, added below the picture rather than
+                                    over it; `position`: bottom or top
+  {"op": "blur", "box": [...], "radius": 12}    blur one region
+  {"op": "pixelate", "box": [...], "size": 12}  coarse blocks instead
+  {"op": "redact", "box": [...]}    a solid bar; nothing shows through, which
+                                    is the difference from a light blur
+  {"op": "faces", "do": "blur"}     find every face and blur it; `do` may be
+                                    blur, pixelate or box, `pad` widens the
+                                    region (default 0.15 of the face), and
+                                    it says how many it found. Unlike
+                                    make-morph this takes every face rather
+                                    than refusing when there are several --
+                                    hiding all of them is the safe default.
+
+Cyrillic renders fine: the text is set in DejaVu.
+
+Both halves compose, and order matters: crop first and the coordinates of an
+arrow are measured in the cropped picture. Draw, then Read the result and
+look at it -- an arrow pointing at the wrong thing is worse than no arrow.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from attachkit import (  # noqa: E402
+    die, help_wanted, input_path, load_spec, output_path, report,
+)
+
+from PIL import (  # noqa: E402
+    Image, ImageColor, ImageDraw, ImageEnhance, ImageFilter, ImageFont,
+    ImageOps,
+)
+
+MAX_OPS = 60
+MAX_PIXELS = 50_000_000     # a 50 MP source is a mistake, not a photo
+MAX_SIDE = 8000
+MAX_TEXT = 400
+FONT_DIR = "/usr/share/fonts/truetype/dejavu"
+FONTS = {"normal": "DejaVuSans.ttf", "bold": "DejaVuSans-Bold.ttf"}
+INK = "#e02d2d"
+ALIGN = ("left", "center", "right")
+VALIGN = ("top", "center", "bottom")
+
+
+def fail(op, i, msg):
+    die(f"op {i} ({op}): {msg}")
+
+
+def font(weight, size):
+    path = os.path.join(FONT_DIR, FONTS.get(weight, FONTS["normal"]))
+    if not os.path.isfile(path):
+        die(f"missing font {path}; the DejaVu fonts are required")
+    return ImageFont.truetype(path, int(max(6, size)))
+
+
+class Photo:
+    """The picture being worked on, plus the measurements every op reads.
+
+    `img` is replaced by the retouching ops (a crop is a new image) and drawn
+    into by the annotating ones, so `span` is read fresh each time: a
+    percentage after a crop means a percentage of the crop.
+    """
+
+    def __init__(self, img):
+        self.img = img
+
+    @property
+    def size(self):
+        return self.img.size
+
+    def span(self, axis):
+        return self.img.size[0 if axis == "x" else 1]
+
+    def scaled(self, fraction, floor=1):
+        """A default measured against the picture rather than fixed in pixels,
+        so a stroke that reads well on a phone screenshot also reads on a
+        4000-pixel photo."""
+        return max(floor, round(min(self.img.size) * fraction))
+
+    # --- reading numbers out of a spec -----------------------------------
+
+    def num(self, op, i, key, default=None, axis="x", src=None):
+        src = op if src is None else src
+        raw = src.get(key, default)
+        if raw is None:
+            fail(op.get("op"), i, f"needs `{key}`")
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text.endswith("%"):
+                fail(op.get("op"), i,
+                     f"`{key}` must be a number or a percentage like \"25%\"")
+            try:
+                pct = float(text[:-1])
+            except ValueError:
+                fail(op.get("op"), i, f"`{key}` is not a percentage: {raw}")
+            return pct / 100.0 * self.span(axis)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            fail(op.get("op"), i, f"`{key}` must be a number, not {raw!r}")
+        return float(raw)
+
+    def point(self, op, i, key, default=None):
+        pair = op.get(key, default)
+        if not (isinstance(pair, (list, tuple)) and len(pair) == 2):
+            fail(op.get("op"), i, f"`{key}` must be [x, y]")
+        holder = {"x": pair[0], "y": pair[1]}
+        return (self.num(op, i, "x", axis="x", src=holder),
+                self.num(op, i, "y", axis="y", src=holder))
+
+    def box(self, op, i, key="box"):
+        vals = op.get(key)
+        if not (isinstance(vals, (list, tuple)) and len(vals) == 4):
+            w, h = self.size
+            fail(op.get("op"), i,
+                 f"`{key}` must be [x, y, width, height]; this picture is "
+                 f"{w}x{h} pixels")
+        holder = {"x": vals[0], "y": vals[1], "w": vals[2], "h": vals[3]}
+        x = self.num(op, i, "x", axis="x", src=holder)
+        y = self.num(op, i, "y", axis="y", src=holder)
+        w = self.num(op, i, "w", axis="x", src=holder)
+        h = self.num(op, i, "h", axis="y", src=holder)
+        if w <= 0 or h <= 0:
+            fail(op.get("op"), i, "width and height must be positive")
+        return self.clamp((x, y, x + w, y + h))
+
+    def clamp(self, rect):
+        """A region trimmed to the picture. A box that hangs off the edge is
+        what a percentage or a rounded guess produces; cropping it is kinder
+        than refusing, and an empty intersection is the only real error."""
+        W, H = self.size
+        x0, y0, x1, y1 = (round(v) for v in rect)
+        x0, x1 = max(0, min(x0, W)), max(0, min(x1, W))
+        y0, y1 = max(0, min(y0, H)), max(0, min(y1, H))
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            die(f"that region falls outside the picture, which is {W}x{H}")
+        return (x0, y0, x1, y1)
+
+    # --- drawing ---------------------------------------------------------
+
+    def stroke(self, op, i):
+        return max(1, round(self.num(op, i, "width",
+                                     self.scaled(0.006, 2), axis="x")))
+
+    def overlay(self, draw_fn):
+        """Draw through an RGBA layer so `alpha` means something. Composited
+        immediately, so the next op sees the result."""
+        layer = Image.new("RGBA", self.img.size, (0, 0, 0, 0))
+        draw_fn(ImageDraw.Draw(layer))
+        self.img = Image.alpha_composite(self.img.convert("RGBA"),
+                                         layer).convert("RGB")
+
+    def rgba(self, op, i, key, default, alpha_default=1.0):
+        colour = op.get(key, default)
+        if colour in (None, "none", False):
+            return None
+        alpha = self.num(op, i, "alpha", alpha_default, axis="x")
+        if not 0 <= alpha <= 1:
+            fail(op.get("op"), i, "`alpha` must be between 0 and 1")
+        try:
+            r, g, b = ImageColor.getrgb(colour)[:3]
+        except (ValueError, TypeError):
+            fail(op.get("op"), i, f"not a colour: {colour}")
+        return (r, g, b, round(255 * alpha))
+
+
+# --- retouching --------------------------------------------------------
+
+ENHANCERS = {"brightness": ImageEnhance.Brightness,
+             "contrast": ImageEnhance.Contrast,
+             "color": ImageEnhance.Color,
+             "sharpen": ImageEnhance.Sharpness}
+
+
+def op_enhance(photo, op, i):
+    amount = photo.num(op, i, "amount", 1.2, axis="x")
+    if not 0 <= amount <= 8:
+        fail(op["op"], i, "`amount` must be between 0 and 8")
+    photo.img = ENHANCERS[op["op"]](photo.img).enhance(amount)
+
+
+def op_auto(photo, op, i):
+    cutoff = photo.num(op, i, "cutoff", 1, axis="x")
+    if not 0 <= cutoff < 40:
+        fail("auto", i, "`cutoff` must be between 0 and 40 (percent)")
+    photo.img = ImageOps.autocontrast(photo.img, cutoff=cutoff)
+
+
+def op_grayscale(photo, op, i):
+    photo.img = ImageOps.grayscale(photo.img).convert("RGB")
+
+
+def op_denoise(photo, op, i):
+    import cv2
+    import numpy as np
+    amount = photo.num(op, i, "amount", 1.0, axis="x")
+    if not 0 < amount <= 4:
+        fail("denoise", i, "`amount` must be between 0 and 4")
+    arr = np.array(photo.img)[:, :, ::-1]
+    out = cv2.fastNlMeansDenoisingColored(
+        arr, None, 4 * amount, 4 * amount, 7, 21)
+    photo.img = Image.fromarray(out[:, :, ::-1])
+
+
+def op_rotate(photo, op, i):
+    angle = photo.num(op, i, "angle", None, axis="x")
+    expand = op.get("expand", True)
+    photo.img = photo.img.rotate(
+        -angle, resample=Image.BICUBIC, expand=bool(expand),
+        fillcolor=op.get("background", "white"))
+
+
+def op_flip(photo, op, i):
+    axis = str(op.get("axis", "h")).lower()
+    if axis in ("h", "horizontal"):
+        photo.img = ImageOps.mirror(photo.img)
+    elif axis in ("v", "vertical"):
+        photo.img = ImageOps.flip(photo.img)
+    else:
+        fail("flip", i, "`axis` must be h or v")
+
+
+def op_crop(photo, op, i):
+    photo.img = photo.img.crop(photo.box(op, i))
+
+
+def op_scale(photo, op, i):
+    W, H = photo.size
+    if "scale" in op:
+        factor = photo.num(op, i, "scale", axis="x")
+        if not 0 < factor <= 8:
+            fail("scale", i, "`scale` must be between 0 and 8")
+        w, h = W * factor, H * factor
+    elif "width" in op:
+        w = photo.num(op, i, "width", axis="x")
+        h = H * (w / W)
+    elif "height" in op:
+        h = photo.num(op, i, "height", axis="y")
+        w = W * (h / H)
+    else:
+        fail("scale", i, "needs `width`, `height` or `scale`")
+    photo.img = resized(photo.img, max(1, round(w)), max(1, round(h)), i)
+
+
+def resized(img, w, h, i=0):
+    if max(w, h) > MAX_SIDE:
+        fail("scale", i, f"that would be {w}x{h}; the limit is {MAX_SIDE}")
+    return img.resize((w, h), Image.LANCZOS)
+
+
+def op_pad(photo, op, i):
+    each = op.get("size", 20)
+    sides = [photo.num(op, i, side, each, axis=ax)
+             for side, ax in (("left", "x"), ("top", "y"),
+                              ("right", "x"), ("bottom", "y"))]
+    if any(s < 0 or s > 2000 for s in sides):
+        fail("pad", i, "a border must be between 0 and 2000 pixels")
+    photo.img = ImageOps.expand(photo.img, tuple(round(s) for s in sides),
+                               fill=op.get("color", "white"))
+
+
+# --- annotating --------------------------------------------------------
+
+def op_box(photo, op, i):
+    rect = photo.box(op, i)
+    edge = photo.rgba(op, i, "color", INK)
+    fill = photo.rgba(op, i, "fill", None, alpha_default=0.25)
+    width = photo.stroke(op, i)
+    photo.overlay(lambda d: d.rectangle(rect, outline=edge, fill=fill,
+                                        width=width))
+
+
+def op_circle(photo, op, i):
+    x, y = photo.point(op, i, "xy")
+    r = photo.num(op, i, "r", axis="x")
+    op = dict(op, box=[x - r, y - r, 2 * r, 2 * r])
+    op_ellipse(photo, op, i)
+
+
+def op_ellipse(photo, op, i):
+    rect = photo.box(op, i)
+    edge = photo.rgba(op, i, "color", INK)
+    fill = photo.rgba(op, i, "fill", None, alpha_default=0.25)
+    width = photo.stroke(op, i)
+    photo.overlay(lambda d: d.ellipse(rect, outline=edge, fill=fill,
+                                      width=width))
+
+
+def op_arrow(photo, op, i):
+    tail = photo.point(op, i, "from")
+    head = photo.point(op, i, "to")
+    colour = photo.rgba(op, i, "color", INK)
+    width = photo.stroke(op, i)
+    size = max(width * 3.5, photo.scaled(0.025, 8))
+    dx, dy = head[0] - tail[0], head[1] - tail[1]
+    length = (dx * dx + dy * dy) ** 0.5
+    if length < 1:
+        fail("arrow", i, "`from` and `to` are the same point")
+    ux, uy = dx / length, dy / length
+    base = (head[0] - ux * size, head[1] - uy * size)
+    wing = (-uy * size * 0.45, ux * size * 0.45)
+
+    def draw(d):
+        d.line([tail, base], fill=colour, width=width, joint="curve")
+        d.polygon([head,
+                   (base[0] + wing[0], base[1] + wing[1]),
+                   (base[0] - wing[0], base[1] - wing[1])], fill=colour)
+
+    photo.overlay(draw)
+
+
+def op_line(photo, op, i):
+    pts = op.get("points")
+    if not (isinstance(pts, (list, tuple)) and len(pts) >= 2):
+        fail("line", i, "`points` must hold at least two [x, y] pairs")
+    points = [photo.point({"op": "line", "p": p}, i, "p") for p in pts]
+    colour = photo.rgba(op, i, "color", INK)
+    width = photo.stroke(op, i)
+    dash = op.get("dash")
+    if dash:
+        photo.overlay(lambda d: dashed(d, points, colour, width, dash, i))
+    else:
+        photo.overlay(lambda d: d.line(points, fill=colour, width=width,
+                                       joint="curve"))
+
+
+def dashed(draw, points, colour, width, dash, i):
+    try:
+        on, off = (float(dash[0]), float(dash[1]))
+    except (TypeError, ValueError, IndexError):
+        fail("line", i, "`dash` must be [on, off] in pixels")
+    if on <= 0 or off <= 0:
+        fail("line", i, "`dash` lengths must be positive")
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        span = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+        at = 0.0
+        while at < span:
+            end = min(at + on, span)
+            t0, t1 = at / span, end / span
+            draw.line([(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0),
+                       (x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1)],
+                      fill=colour, width=width)
+            at = end + off
+
+
+def text_of(op, i):
+    text = op.get("text")
+    if not isinstance(text, str) or not text.strip():
+        fail(op.get("op"), i, "needs `text`")
+    if len(text) > MAX_TEXT:
+        fail(op.get("op"), i, f"`text` is longer than {MAX_TEXT} characters")
+    return text
+
+
+def op_text(photo, op, i):
+    text = text_of(op, i)
+    x, y = photo.point(op, i, "xy")
+    size = photo.num(op, i, "size", photo.scaled(0.045, 12), axis="y")
+    weight = "bold" if str(op.get("weight", "normal")) == "bold" else "normal"
+    face = font(weight, size)
+    align = str(op.get("align", "left"))
+    valign = str(op.get("valign", "top"))
+    if align not in ALIGN:
+        fail("text", i, f"`align` must be one of {', '.join(ALIGN)}")
+    if valign not in VALIGN:
+        fail("text", i, f"`valign` must be one of {', '.join(VALIGN)}")
+    colour = photo.rgba(op, i, "color", INK)
+    plate = photo.rgba(op, i, "background", None, alpha_default=0.65)
+    anchor = {"left": "l", "center": "m", "right": "r"}[align] + \
+             {"top": "a", "center": "m", "bottom": "d"}[valign]
+
+    def draw(d):
+        if plate:
+            pad = max(2, size * 0.25)
+            box = d.textbbox((x, y), text, font=face, anchor=anchor)
+            d.rounded_rectangle(
+                (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad),
+                radius=pad, fill=plate)
+        d.text((x, y), text, font=face, fill=colour, anchor=anchor)
+
+    photo.overlay(draw)
+
+
+def op_caption(photo, op, i):
+    """Words in their own bar rather than over the picture -- what a
+    screenshot usually wants, since anywhere on the image itself is covering
+    something up."""
+    text = text_of(op, i)
+    position = str(op.get("position", "bottom"))
+    if position not in ("bottom", "top"):
+        fail("caption", i, "`position` must be bottom or top")
+    W, H = photo.size
+    size = photo.num(op, i, "size", photo.scaled(0.04, 13), axis="y")
+    face = font("bold" if op.get("weight") == "bold" else "normal", size)
+    pad = max(6, round(size * 0.6))
+    scratch = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    lines, line = [], ""
+    for word in text.split():
+        trial = f"{line} {word}".strip()
+        if scratch.textlength(trial, font=face) > W - 2 * pad and line:
+            lines.append(line)
+            line = word
+        else:
+            line = trial
+    lines.append(line)
+    step = round(size * 1.35)
+    bar = step * len(lines) + 2 * pad
+    out = Image.new("RGB", (W, H + bar), op.get("background", "#111111"))
+    out.paste(photo.img, (0, bar if position == "top" else 0))
+    d = ImageDraw.Draw(out)
+    top = pad if position == "top" else H + pad
+    for n, one in enumerate(lines):
+        d.text((W / 2, top + n * step), one, font=face, anchor="ma",
+               fill=op.get("color", "white"))
+    photo.img = out
+
+
+def region_blur(photo, rect, radius):
+    patch = photo.img.crop(rect).filter(ImageFilter.GaussianBlur(radius))
+    photo.img.paste(patch, rect[:2])
+
+
+def region_pixelate(photo, rect, size):
+    w, h = rect[2] - rect[0], rect[3] - rect[1]
+    cells = (max(1, round(w / size)), max(1, round(h / size)))
+    patch = photo.img.crop(rect).resize(cells, Image.BOX).resize(
+        (w, h), Image.NEAREST)
+    photo.img.paste(patch, rect[:2])
+
+
+def op_blur(photo, op, i):
+    radius = photo.num(op, i, "radius", photo.scaled(0.02, 4), axis="x")
+    if radius <= 0:
+        fail("blur", i, "`radius` must be positive")
+    if "box" in op:
+        region_blur(photo, photo.box(op, i), radius)
+    else:
+        photo.img = photo.img.filter(ImageFilter.GaussianBlur(radius))
+
+
+def op_pixelate(photo, op, i):
+    size = photo.num(op, i, "size", photo.scaled(0.02, 4), axis="x")
+    if size < 2:
+        fail("pixelate", i, "`size` must be at least 2 pixels")
+    rect = photo.box(op, i) if "box" in op else (0, 0, *photo.size)
+    region_pixelate(photo, rect, size)
+
+
+def op_redact(photo, op, i):
+    rect = photo.box(op, i)
+    colour = photo.rgba(op, i, "color", "#000000")
+    photo.overlay(lambda d: d.rectangle(rect, fill=colour))
+
+
+def op_faces(photo, op, i):
+    """Every face, not one. make-morph refuses when a picture holds several
+    because morphing the wrong person is the failure there; here the whole
+    point is that nobody is left showing."""
+    import facepoints
+    do = str(op.get("do", "blur"))
+    if do not in ("blur", "pixelate", "box"):
+        fail("faces", i, "`do` must be blur, pixelate or box")
+    grow = photo.num(op, i, "pad", 0.15, axis="x")
+    scratch = os.path.join(os.path.dirname(photo.scratch), "faces-scan.png")
+    photo.img.save(scratch)
+    try:
+        faces = facepoints.Picture(
+            scratch, photo.num(op, i, "min_score", 0.6, axis="x")).faces
+    except facepoints.FaceError as e:
+        die(str(e))
+    finally:
+        os.unlink(scratch)
+    if not faces:
+        die("no face found, so nothing was hidden -- say so rather than "
+            "sending the picture as though it had been")
+    for face in faces:
+        x, y, w, h = face["box"]
+        rect = photo.clamp((x - w * grow, y - h * grow,
+                            x + w * (1 + grow), y + h * (1 + grow)))
+        if do == "blur":
+            region_blur(photo, rect, max(4, (rect[2] - rect[0]) * 0.25))
+        elif do == "pixelate":
+            region_pixelate(photo, rect, max(4, (rect[2] - rect[0]) / 8))
+        else:
+            op_box(photo, dict(op, box=list(rect[:2]) +
+                               [rect[2] - rect[0], rect[3] - rect[1]]), i)
+    done = {"blur": "blurred", "pixelate": "pixelated", "box": "boxed"}[do]
+    print(f"{len(faces)} face{'s' if len(faces) != 1 else ''} {done}",
+          file=sys.stderr)
+
+
+OPS = {
+    "auto": op_auto, "brightness": op_enhance, "contrast": op_enhance,
+    "color": op_enhance, "sharpen": op_enhance, "denoise": op_denoise,
+    "grayscale": op_grayscale, "greyscale": op_grayscale,
+    "rotate": op_rotate, "flip": op_flip, "crop": op_crop,
+    "scale": op_scale, "pad": op_pad,
+    "box": op_box, "circle": op_circle, "ellipse": op_ellipse,
+    "arrow": op_arrow, "line": op_line, "text": op_text,
+    "caption": op_caption, "blur": op_blur, "pixelate": op_pixelate,
+    "redact": op_redact, "faces": op_faces,
+}
+
+
+def open_source(path):
+    img = Image.open(path)
+    w, h = img.size
+    if w * h > MAX_PIXELS:
+        die(f"that picture is {w}x{h}, larger than this handles; crop it or "
+            f"ask for a smaller copy")
+    # EXIF says which way up a phone photo is; without this the annotation
+    # lands on a sideways picture.
+    img = ImageOps.exif_transpose(img)
+    return img.convert("RGB"), img.size
+
+
+def run_ops(photo, ops):
+    if not isinstance(ops, list):
+        die("`ops` must be a list of operations")
+    if len(ops) > MAX_OPS:
+        die(f"that is {len(ops)} operations; the limit is {MAX_OPS}")
+    for i, op in enumerate(ops, 1):
+        if not isinstance(op, dict):
+            die(f"op {i} must be a JSON object with an `op` key")
+        name = op.get("op")
+        if name not in OPS:
+            die(f"op {i}: no such operation {name!r}; the ones there are: "
+                + ", ".join(sorted(set(OPS) - {"greyscale"})))
+        OPS[name](photo, op, i)
+
+
+def info(path):
+    """What the coordinates are measured in, printed on its own so a spec can
+    be written without opening the picture twice."""
+    img, _ = open_source(input_path(path, "image"))
+    w, h = img.size
+    print(f"{w}x{h}")
+    print(f"({os.path.getsize(input_path(path, 'image'))} bytes, "
+          f"{w}x{h} pixels after EXIF rotation)", file=sys.stderr)
+
+
+def main():
+    help_wanted()
+    if len(sys.argv) == 3 and sys.argv[1] == "--info":
+        return info(sys.argv[2])
+    if len(sys.argv) != 3:
+        die("usage: make-photo <spec.json> <output-name>\n"
+            "       make-photo --info <image>")
+    spec = load_spec(sys.argv[1])
+    source = spec.get("source") or spec.get("image")
+    if not source:
+        die("spec needs `source`: the picture to change")
+    img, original = open_source(input_path(source, "source picture"))
+
+    fmt = str(spec.get("format") or
+              ("jpg" if os.path.splitext(source)[1].lower()
+               in (".jpg", ".jpeg") else "png")).lower().lstrip(".")
+    if fmt not in ("png", "jpg", "jpeg"):
+        die("`format` must be png or jpg")
+    fmt = "jpg" if fmt == "jpeg" else fmt
+    path = output_path(sys.argv[2], fmt)
+
+    photo = Photo(img)
+    photo.scratch = path
+    run_ops(photo, spec.get("ops", []))
+
+    cap = spec.get("max", 2400)
+    if not isinstance(cap, (int, float)) or not 0 < cap <= MAX_SIDE:
+        die(f"`max` must be a size between 1 and {MAX_SIDE} pixels")
+    w, h = photo.size
+    if max(w, h) > cap:
+        factor = cap / max(w, h)
+        photo.img = resized(photo.img, max(1, round(w * factor)),
+                            max(1, round(h * factor)))
+
+    if fmt == "jpg":
+        quality = spec.get("quality", 88)
+        if not isinstance(quality, int) or not 1 <= quality <= 100:
+            die("`quality` must be a whole number between 1 and 100")
+        photo.img.save(path, "JPEG", quality=quality, optimize=True,
+                       progressive=True)
+    else:
+        photo.img.save(path, "PNG", optimize=True)
+    print(f"{original[0]}x{original[1]} -> {photo.size[0]}x{photo.size[1]}",
+          file=sys.stderr)
+    report(path)
+
+
+if __name__ == "__main__":
+    main()

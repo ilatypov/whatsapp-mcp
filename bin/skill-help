@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""skill-help [--check] [skill ...]
+
+Fill the generated blocks of the SKILL.md files from the tools' own --help.
+
+A skill that describes a local script has to say what the script's arguments
+are, and that text already exists in the script. Two copies of it drift: the
+skill keeps teaching a flag that was renamed, and whoever reads it spends a
+turn discovering that by running the thing. So the skill file marks a block
+and this fills it:
+
+    <!-- help: transit_tools/transit --help -->
+    ```
+    ...whatever the command printed...
+    ```
+    <!-- /help -->
+
+The command is run from the repository root with its own arguments, so a
+path here is the tracked one rather than one machine's absolute path. Both
+streams are captured, since several of these tools print their usage on
+stderr.
+
+`--check` prints what is stale and exits non-zero instead of writing, which
+is what the test does -- the generated text is committed rather than built
+at load time, so a watcher reading a skill on a machine with no checkout of
+the tools still gets the words.
+"""
+
+import os
+import re
+import subprocess
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SKILLS = os.path.join(REPO, "skills")
+BLOCK = re.compile(
+    r"(?P<open><!-- help: (?P<cmd>[^>]+?) -->\n)"
+    r"(?P<body>.*?)"
+    r"(?P<close><!-- /help -->)",
+    re.S,
+)
+# A help page longer than this is a manual, not a summary: the whole point is
+# that a reader does not have to run the thing, and a reader who is a language
+# model pays for every line of it on every turn.
+MAX_LINES = 120
+
+
+def run_help(command):
+    argv = command.split()
+    argv[0] = os.path.join(REPO, argv[0])
+    if not os.path.exists(argv[0]):
+        return None, f"no such tool: {argv[0]}"
+    done = subprocess.run(argv, cwd=REPO, capture_output=True, text=True,
+                          timeout=60)
+    text = (done.stdout + done.stderr).strip()
+    if not text:
+        return None, f"{command} printed nothing"
+    lines = text.splitlines()
+    if len(lines) > MAX_LINES:
+        return None, (f"{command} printed {len(lines)} lines, more than the "
+                      f"{MAX_LINES} a skill should carry")
+    return text, None
+
+
+def fill(path, check):
+    with open(path, encoding="utf-8") as f:
+        before = f.read()
+    problems = []
+
+    def replace(m):
+        text, why = run_help(m.group("cmd"))
+        if why:
+            problems.append(f"{os.path.relpath(path, REPO)}: {why}")
+            return m.group(0)
+        return f"{m.group('open')}```\n{text}\n```\n{m.group('close')}"
+
+    after = BLOCK.sub(replace, before)
+    if problems:
+        return problems
+    if after == before:
+        return []
+    if check:
+        return [f"{os.path.relpath(path, REPO)}: stale, run bin/skill-help"]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(after)
+    print(f"wrote {os.path.relpath(path, REPO)}")
+    return []
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a not in ("--check", "-h", "--help")]
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__.strip())
+        return 0
+    check = "--check" in sys.argv[1:]
+    names = args or sorted(os.listdir(SKILLS))
+    problems = []
+    for name in names:
+        path = os.path.join(SKILLS, name, "SKILL.md")
+        if not os.path.isfile(path):
+            problems.append(f"no such skill: {name}")
+            continue
+        problems += fill(path, check)
+    for one in problems:
+        print(one, file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

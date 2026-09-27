@@ -17,6 +17,7 @@ script:
     /etc/shadow or a private key by naming it.
 """
 
+import ast
 import json
 import os
 import re
@@ -40,6 +41,41 @@ SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 def die(msg):
     print(f"error: {msg}", file=sys.stderr)
     sys.exit(2)
+
+
+def script_help(path):
+    """The help text written at the top of one of these scripts.
+
+    Not `__doc__`: the two-line shell polyglot each of them starts with is
+    itself a string literal, so Python takes *that* as the module docstring
+    and the real help is the statement after it. Parsed rather than sliced,
+    so it keeps working if a script ever loses the polyglot.
+    """
+    with open(path, encoding="utf-8") as f:
+        body = ast.parse(f.read()).body
+    leading = []
+    for node in body:
+        if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)):
+            leading.append(node.value.value)
+        else:
+            break
+    return (leading[-1] if leading else "").strip()
+
+
+def help_wanted():
+    """Print the calling script's own help when asked for it, and exit.
+
+    One convention across every tool here, so a caller that has forgotten a
+    spec key reads the answer off the script instead of guessing -- and so
+    the skill files can be generated from this same text rather than keeping
+    a second copy of it that drifts out of date.
+    """
+    if not any(a in ("-h", "--help", "help") for a in sys.argv[1:]):
+        return
+    path = sys._getframe(1).f_globals.get("__file__") or sys.argv[0]
+    print(script_help(os.path.realpath(path)) or "no help written for this one")
+    sys.exit(0)
 
 
 def output_path(name, ext):

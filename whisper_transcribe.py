@@ -3,19 +3,92 @@
 subprocess (via the dedicated .whisper-venv interpreter) by
 wa_watcher_common.transcribe_audio, since the system python doesn't have
 faster-whisper or its dependencies installed. Prints the transcript to
-stdout and nothing else."""
+stdout, and one line of JSON diagnostics to stderr.
 
+    whisper_transcribe.py FILE [--lang ru]
+
+--lang is a hint, not an order. Whisper picks the language itself from the
+first half-minute of audio and then applies that one choice to the whole
+recording, so a note that opens with a cough or a name gets the rest of it
+transcribed in whatever language that opening sounded like -- the failure
+the hint exists to prevent. The hint is what the chat is actually conducted
+in, which is known before the audio is opened.
+
+It is still only a hint because the chat's language is not always the
+note's: somebody in a Russian conversation forwards thirty seconds of
+English. So the language is detected anyway, and a confident detection
+(>= OVERRIDE_PROB) that disagrees with the hint wins -- the audio is better
+evidence about itself than the roster is, once it is sure.
+
+The diagnostics say how sure any of this was, since neither the caller nor
+the owner can hear the file: which language was detected and with what
+probability, whether the hint was taken, and the model's own average
+log-probability over the words it emitted (roughly -0.2 confident, below
+about -0.8 poor). They are per recording and per segment, not per word --
+whisper has no fidelity score for an individual guess.
+"""
+
+import argparse
+import json
 import sys
 
-from faster_whisper import WhisperModel
+from faster_whisper import WhisperModel, decode_audio
+from faster_whisper.tokenizer import _LANGUAGE_CODES
+
+MODEL = "base"
+# A detected language this sure overrides the hint it disagrees with.
+OVERRIDE_PROB = 0.85
+# Whisper windows (30s each) the language is detected from.
+DETECT_SEGMENTS = 2
 
 
 def main():
-    path = sys.argv[1]
-    model = WhisperModel("base", device="cpu", compute_type="int8")
-    segments, _info = model.transcribe(path)
-    text = " ".join(seg.text.strip() for seg in segments)
-    print(text.strip())
+    ap = argparse.ArgumentParser()
+    ap.add_argument("path")
+    ap.add_argument("--lang", default="",
+                    help="language the chat is held in, as a hint")
+    args = ap.parse_args()
+
+    hint = args.lang.strip().lower() or None
+    if hint and hint not in _LANGUAGE_CODES:
+        hint = None
+    model = WhisperModel(MODEL, device="cpu", compute_type="int8")
+
+    language, detected, probability = hint, None, None
+    if hint:
+        try:
+            detected, probability, _all = model.detect_language(
+                audio=decode_audio(args.path),
+                language_detection_segments=DETECT_SEGMENTS,
+            )
+            if detected != hint and probability >= OVERRIDE_PROB:
+                language = detected
+        except Exception as e:
+            print(json.dumps({"detect_failed": str(e)[:200]}), file=sys.stderr)
+
+    segments, info = model.transcribe(args.path, language=language)
+    segments = list(segments)
+    text = " ".join(seg.text.strip() for seg in segments).strip()
+    print(text)
+
+    spoken = sum(seg.end - seg.start for seg in segments) or 1.0
+    diag = {
+        "language": info.language,
+        "hint": hint,
+        "hint_taken": bool(hint) and info.language == hint,
+        "detected": detected,
+        "detect_prob": round(probability, 3) if probability is not None else
+                       (round(info.language_probability, 3)
+                        if info.language_probability else None),
+        "segments": len(segments),
+        "duration": round(info.duration, 1),
+    }
+    if segments:
+        diag["avg_logprob"] = round(
+            sum(seg.avg_logprob * (seg.end - seg.start) for seg in segments) / spoken, 3)
+        diag["worst_logprob"] = round(min(seg.avg_logprob for seg in segments), 3)
+        diag["max_no_speech"] = round(max(seg.no_speech_prob for seg in segments), 3)
+    print(json.dumps(diag), file=sys.stderr)
 
 
 if __name__ == "__main__":
