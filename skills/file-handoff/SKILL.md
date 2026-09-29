@@ -143,6 +143,15 @@ last week" is a file it can crop or offer again rather than redraw. A path from
 anywhere else is not its to name: an offer pointing outside is refused by the
 watcher and the owner is told. See `attachment_tools/README.md`.
 
+That workspace is also the only directory such a turn can write at all. The
+projects on this machine -- every lane's directory, every lane's transcript,
+and the whatsapp-mcp checkout itself -- are bound read-only in the mount
+namespace the turn runs in, and named in its permission deny list as well, so
+a write there fails on the mount rather than on anyone's reading of a
+permission rule. Reading is untouched. The only route a file made in a chat
+has into a project is the offer the owner releases by hand, which is not a
+write. `WHATSAPP_TURN_SANDBOX=0` falls back to the deny list alone.
+
 A picture that already exists is changed rather than re-sent: crop it, circle
 the thing being asked about, or black out the number in the corner with
 `make-photo`. See [[photo-edit]] for the spec, and prefer it to sending a

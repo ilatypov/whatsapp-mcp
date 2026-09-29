@@ -220,7 +220,11 @@ SCOPE_RULES = (
     "do not try another tool on it and do not write or run anything to redo "
     "it. Say in the reply that you could not make it out, or answer SKIP. "
     "Beyond the tools named for you here, nothing on this machine is yours "
-    "to read, write or run. "
+    "to read, write or run. The one directory you may write is the workspace "
+    "named for you below; everything else, including this machine's project "
+    "directories, is read-only to you and a write there fails rather than "
+    "asks. So do not try one, and if a file is what the conversation needs, "
+    "make it in your workspace and offer it. "
 )
 
 ATTACH_INSTRUCTIONS = (
@@ -375,6 +379,125 @@ def authoring_tools(work_dir=None):
 
 
 AUTHORING_TOOLS = authoring_tools()
+
+# ---------------------------------------------------------------------------
+# Keeping a chat's turn out of the projects.
+#
+# A chat bot's write scope is its own attachment workspace, and until now that
+# was only as true as the permission rules handed to the CLI: Edit narrowed to
+# the workspace, Bash narrowed to the maker scripts. One layer, and the layer
+# a prompt argues with -- a rule form that turns out not to mean what the docs
+# suggested, a maker script with a path bug, or somebody in a chat talking the
+# turn into either, and the bot is writing wherever it liked.
+#
+# What is on the other side of that is the project lanes: real directories
+# this machine works in, each with its own git history, its own locks under
+# var/, and a lane session that may be mid-turn in one right now. Nothing said
+# in a friend's chat has any business writing there. The one route a file made
+# in a chat has into a project is the offer -- the turn names it on a FILE:
+# line, the owner releases it by hand -- and an offer is not a write.
+#
+# So the turn is fenced by the kernel as well: the child runs in a mount
+# namespace where every project directory, and this checkout with it, is
+# read-only, and the writable exception is that chat's own workspace. Reads
+# are left alone; this is about writing. A lane's own turns are never wrapped,
+# since writing its project is the whole job.
+# ---------------------------------------------------------------------------
+
+SANDBOX = os.environ.get("WHATSAPP_TURN_SANDBOX", "1").strip() != "0"
+
+# Anything else on this machine that a chat turn must not write into, as a
+# colon-separated list. The lanes and this checkout are found rather than
+# configured; this is for a directory that is neither.
+GUARDED_DIRS_ENV = "WHATSAPP_GUARDED_DIRS"
+
+
+def project_dirs():
+    """Directories a chat turn may read and must not write.
+
+    This checkout, every lane's project directory, and each lane's transcript
+    directory under ~/.claude/projects -- a transcript is the conversation
+    itself, so overwriting one loses a lane's memory as surely as editing its
+    files. A lane map that will not load is not worth failing a reply over:
+    the guard then covers what it could find.
+    """
+    dirs = [PROJECT_DIR]
+    try:
+        import lanes
+        for lane in lanes.load_lanes().values():
+            dirs.append(lane.dir)
+            dirs.append(str(lane.transcript.parent))
+    except Exception:
+        pass
+    dirs += [d for d in os.environ.get(GUARDED_DIRS_ENV, "").split(os.pathsep) if d]
+    seen, out = set(), []
+    for d in dirs:
+        path = os.path.realpath(os.path.expanduser(d))
+        if path in seen or not os.path.isdir(path):
+            continue
+        seen.add(path)
+        out.append(path)
+    return out
+
+
+def guard_rules(dirs=None):
+    """The same fence as a permission deny list, for a host with no bwrap.
+
+    Deny rules beat allow rules, which is what makes this worth having and
+    also what it cannot express: a rule denying this checkout would deny the
+    attachment workspace inside it, and no rule form takes that exception
+    back. So a directory holding the workspace is left to the mount namespace,
+    which can nest a writable directory inside a read-only one, and what is
+    listed here is the projects -- the thing that was asked for. Tilde-relative
+    for the same reason the workspace grant is (see attach_dir_rule).
+    """
+    dirs = dirs if dirs is not None else project_dirs()
+    return [f"Edit({attach_dir_rule(d)}/**)" for d in dirs
+            if not (ATTACH_DIR + os.sep).startswith(
+                os.path.realpath(d) + os.sep)]
+
+
+_bwrap_state = {}
+
+
+def bwrap_ok():
+    """Whether this host can actually put a child in a mount namespace.
+
+    Probed once: user namespaces can be off, and a wrapper that fails to exec
+    would take every reply down with it. Logged when missing, because the
+    fallback is quieter than the guard and the difference matters.
+    """
+    if "ok" not in _bwrap_state:
+        try:
+            rc = subprocess.run(["bwrap", "--dev-bind", "/", "/", "/bin/true"],
+                                capture_output=True, timeout=20).returncode
+            _bwrap_state["ok"] = rc == 0
+        except (OSError, subprocess.SubprocessError):
+            _bwrap_state["ok"] = False
+        if not _bwrap_state["ok"]:
+            log("bwrap unavailable -- a chat turn is fenced out of the "
+                "projects by permission rules alone")
+    return _bwrap_state["ok"]
+
+
+def sandbox_cmd(cmd, write_dirs=()):
+    """`cmd`, wrapped so the projects are read-only and `write_dirs` are not.
+
+    Returns the command unchanged when the guard is off or the host cannot
+    manage a namespace, so a caller can wrap unconditionally. The read-only
+    binds come first and the writable ones after: bwrap applies them in order,
+    which is what lets the workspace stay writable inside a read-only parent.
+    """
+    if not (SANDBOX and bwrap_ok()):
+        return list(cmd)
+    args = ["bwrap", "--dev-bind", "/", "/", "--die-with-parent"]
+    for d in project_dirs():
+        args += ["--ro-bind", d, d]
+    for d in write_dirs:
+        if d and os.path.isdir(d):
+            args += ["--bind", d, d]
+    return args + list(cmd)
+
 
 # The mechanics of those scripts, for a prompt to drop in: what each one
 # makes, what its spec holds, and how the finished file gets back into a
@@ -1236,7 +1359,45 @@ def _save_media_cache(cache):
         json.dump(cache, f)
 
 
-def transcribe_audio(path, log_path, timeout=120, language=None):
+WHISPER_VOCAB_FILE = os.path.join(PROJECT_DIR, "whisper-vocab.txt")
+WHISPER_VOCAB_BASENAME = ".whisper-vocab"
+_whisper_vocab_cache = {}
+
+
+def whisper_vocab(*dirs):
+    """The words whisper should expect, as one comma-separated string.
+
+    Two sources, in order: whisper-vocab.txt here, which holds what every
+    chat needs (the owner's own name, the tools he talks about), and a
+    .whisper-vocab in each directory passed -- a lane's working directory,
+    normally -- which holds that subject's proper nouns. A caseworker lane
+    knows words like CUAET and ODSP that would be noise anywhere else, and
+    it is the lane, not this module, that should be saying so.
+
+    Missing files are simply no words. Whisper keeps only the last 224
+    tokens of a prompt, so the per-chat list goes last, where it survives.
+    """
+    words = []
+    for path in [WHISPER_VOCAB_FILE] + [
+            os.path.join(d, WHISPER_VOCAB_BASENAME) for d in dirs if d]:
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            continue
+        cached = _whisper_vocab_cache.get(path)
+        if not cached or cached[0] != stamp:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    lines = [ln.split("#", 1)[0].strip() for ln in fh]
+            except OSError:
+                continue
+            cached = (stamp, [ln for ln in lines if ln])
+            _whisper_vocab_cache[path] = cached
+        words.extend(cached[1])
+    return ", ".join(words)
+
+
+def transcribe_audio(path, log_path, timeout=120, language=None, vocab=None):
     """Transcribe an audio file locally with faster-whisper, running in the
     dedicated .whisper-venv (the system python doesn't have it installed).
     No LLM tokens spent and no network round-trip beyond the one-time model
@@ -1250,13 +1411,21 @@ def transcribe_audio(path, log_path, timeout=120, language=None):
     a note in another language is not forced into the chat's (see
     whisper_transcribe.py).
 
+    `vocab` is a comma-separated list of names and jargon the recording is
+    likely to contain, handed to whisper as the text preceding the audio.
+    The model is "base" -- the only size this machine's memory holds -- and a
+    small model writes an unfamiliar acronym as the nearest word it knows:
+    CUAET comes back as "quiet", ODSP as "the organ". Naming the words in
+    advance fixes that and costs nothing (see whisper_vocab).
+
     The helper's diagnostics -- which language it settled on, how sure it
     was, how well the words scored -- go to the log, since nobody reading the
     transcript can hear the file to judge it."""
     try:
         result = subprocess.run(
             [WHISPER_VENV_PYTHON, WHISPER_SCRIPT, path]
-            + (["--lang", language] if language else []),
+            + (["--lang", language] if language else [])
+            + (["--prompt", vocab] if vocab else []),
             capture_output=True, text=True, timeout=timeout,
         )
         if result.returncode != 0:
@@ -1271,9 +1440,31 @@ def transcribe_audio(path, log_path, timeout=120, language=None):
         return None
 
 
+# The mark a transcript wears when it is put in a chat for a person to read,
+# rather than in a prompt for a model: one glyph, so the words start as close
+# to the left edge as the recording's own bubble does.
+VOICE_MARK = "\U0001f3a4"
+
+
+def transcript_text(desc):
+    """The words out of an audio describe_media result, or None.
+
+    describe_media hands back a voice note as 'transcript: "..."' -- right in
+    a prompt, where it tells the model what it is reading, and wrong every
+    place the owner reads it, so it is unwrapped here rather than at each
+    call site. A result in some other shape is taken as the words.
+    """
+    text = (desc or "").strip()
+    if text.lower().startswith("transcript:"):
+        text = text.split(":", 1)[1].strip()
+    if len(text) > 1 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1].strip()
+    return text or None
+
+
 def describe_media(message_id, path, media_type, log_path, timeout=120,
                    model=None, budget_key=None, essential=False,
-                   language=None):
+                   language=None, vocab=None):
     """Turn a downloaded media file into a text description -- audio is
     transcribed locally (see transcribe_audio); everything else goes
     through a throwaway (one-shot, non-persistent) `claude -p` call with
@@ -1305,16 +1496,18 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
     counts.
 
     `language` is the hint given to Whisper for audio -- the language the
-    chat is conducted in (see transcribe_audio). Ignored for everything
-    else, and the cache is keyed by message id alone, so a file already
-    transcribed keeps the text it got the first time."""
+    chat is conducted in (see transcribe_audio). `vocab` is the other hint:
+    the words this chat's recordings tend to use (see whisper_vocab). Both
+    are ignored for everything else, and the cache is keyed by message id
+    alone, so a file already transcribed keeps the text it got the first
+    time -- a new vocabulary file only changes notes arriving after it."""
     cache = _load_media_cache()
     if message_id in cache:
         return cache[message_id]
 
     if media_type == "audio":
         transcript = transcribe_audio(path, log_path, timeout=timeout,
-                                      language=language)
+                                      language=language, vocab=vocab)
         desc = f'transcript: "{transcript}"' if transcript else None
     else:
         allowed, why = usage_budget.may_spend(budget_key, essential=essential)
@@ -1326,9 +1519,12 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
         prompt = DESCRIBE_MEDIA_PROMPT.format(media_type=media_type, path=path)
         try:
             result = subprocess.run(
-                ["claude", "-p", "--allowedTools", "Read",
-                 "--output-format", "json"]
-                + (["--model", model] if model else []),
+                # Read and nothing else, and no writable directory at all:
+                # looking at a picture is the whole job here (see sandbox_cmd).
+                sandbox_cmd(
+                    ["claude", "-p", "--allowedTools", "Read",
+                     "--output-format", "json"]
+                    + (["--model", model] if model else [])),
                 # On stdin, not in argv: a prompt naming a chat's files has
                 # no business sitting in `ps` output.
                 input=prompt, capture_output=True, text=True, timeout=timeout,
@@ -1524,6 +1720,31 @@ def fetch_deleted_messages(chat_jid, since_deleted_ts):
     finally:
         con.close()
     return rows
+
+
+def fetch_ai_replies_for_question(chat_jid, question_id):
+    """Every message of ours on record as answering question_id, newest first.
+
+    Usually one, but not always: a voice note gets its transcript echoed
+    under it and then an answer quoting the same recording (see the direct
+    watcher's echo_transcript), so "the reply" is two messages and deleting
+    the question has to take both.
+    """
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    try:
+        cur.execute(
+            "select reply_id from ai_reply_links "
+            "where question_id=? and chat_jid=? "
+            "order by created_at desc",
+            (question_id, chat_jid),
+        )
+        rows = cur.fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    return [row[0] for row in rows if row and row[0]]
 
 
 def fetch_ai_reply_for_question(chat_jid, question_id):

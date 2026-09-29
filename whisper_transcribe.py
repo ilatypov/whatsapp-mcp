@@ -7,6 +7,16 @@ stdout, and one line of JSON diagnostics to stderr.
 
     whisper_transcribe.py FILE [--lang ru]
 
+--prompt is a comma-separated list of words the recording is likely to
+contain -- names, acronyms, the jargon of whatever the chat is about. It
+is fed to whisper as the text supposedly preceding the audio, which biases
+decoding toward those spellings. The model here is "base", the only size
+this machine's memory will hold, and a small model mishears an unfamiliar
+acronym as the nearest common word it knows: CUAET becomes "quiet", ODSP
+becomes "the organ". The vocabulary is the fix that costs nothing, where a
+bigger model is not available. Whisper caps the prompt at 224 tokens and
+keeps the tail, so these files are short on purpose.
+
 --lang is a hint, not an order. Whisper picks the language itself from the
 first half-minute of audio and then applies that one choice to the whole
 recording, so a note that opens with a cough or a name gets the rest of it
@@ -47,6 +57,8 @@ def main():
     ap.add_argument("path")
     ap.add_argument("--lang", default="",
                     help="language the chat is held in, as a hint")
+    ap.add_argument("--prompt", default="",
+                    help="names and jargon the recording is likely to use")
     args = ap.parse_args()
 
     hint = args.lang.strip().lower() or None
@@ -66,7 +78,8 @@ def main():
         except Exception as e:
             print(json.dumps({"detect_failed": str(e)[:200]}), file=sys.stderr)
 
-    segments, info = model.transcribe(args.path, language=language)
+    segments, info = model.transcribe(args.path, language=language,
+                                      initial_prompt=args.prompt.strip() or None)
     segments = list(segments)
     text = " ".join(seg.text.strip() for seg in segments).strip()
     print(text)
@@ -80,6 +93,7 @@ def main():
         "detect_prob": round(probability, 3) if probability is not None else
                        (round(info.language_probability, 3)
                         if info.language_probability else None),
+        "prompt_words": len(args.prompt.split(",")) if args.prompt.strip() else 0,
         "segments": len(segments),
         "duration": round(info.duration, 1),
     }

@@ -78,15 +78,18 @@ from wa_watcher_common import (
     DB_PATH,
     TRANSIT_INSTRUCTIONS,
     RAIL_INSTRUCTIONS,
+    VOICE_MARK,
     VOICE_RULES,
     home_env,
     ride_home_note,
     ride_instructions,
     transit_home_note,
     describe_media,
+    transcript_text,
+    whisper_vocab,
     download_media,
     extract_attachment,
-    fetch_ai_reply_for_question,
+    fetch_ai_replies_for_question,
     fetch_deleted_messages,
     fetch_latest_timestamp,
     fetch_message_by_id,
@@ -122,6 +125,13 @@ MODEL_ARGS = ["--model", DIRECT_MODEL] if DIRECT_MODEL else []
 # pipe, so it is capped well under the 120 s a first-turn attachment gets:
 # better a bare path than a turn that goes quiet for two minutes.
 INTERJECT_MEDIA_TIMEOUT = 45
+# Whether a voice note's words are put back in the chat as they are read,
+# under the tag of the lane the note was routed to. Off with
+# WHATSAPP_DIRECT_TRANSCRIPTS=0.
+TRANSCRIPTS = os.environ.get("WHATSAPP_DIRECT_TRANSCRIPTS", "1").strip() not in ("0", "no", "off")
+# Long enough for anything dictated at a lane, short of pasting a lecture
+# back into the chat.
+TRANSCRIPT_LIMIT = 900
 # How often a running turn looks for a message that arrived after it started,
 # and how long its read waits before looking again. The whole value of an
 # interjection is landing before the thing it wants changed, so both are
@@ -796,12 +806,12 @@ def load_state():
 def process_deleted_messages(state):
     """Poll for messages that were deleted (WhatsApp "delete for everyone")
     since the last time we checked, and if we ever answered one, revoke our
-    own reply too -- see fetch_ai_reply_for_question/revoke_message in
-    wa_watcher_common.py."""
+    own reply too -- see fetch_ai_replies_for_question/revoke_message in
+    wa_watcher_common.py. Plural, because a deleted voice note has two of
+    ours hanging off it: the echoed transcript and the answer."""
     deleted_rows = fetch_deleted_messages(CHAT_JID, state["last_deleted_ts"])
     for msg_id, content, ts, is_from_me, chat_jid, deleted_at in deleted_rows:
-        reply_id = fetch_ai_reply_for_question(CHAT_JID, msg_id)
-        if reply_id:
+        for reply_id in fetch_ai_replies_for_question(CHAT_JID, msg_id):
             try:
                 result = revoke_message(CHAT_JID, reply_id)
                 log(f"Deleted message [{msg_id}] had our reply [{reply_id}] -- revoked it -> {result}")
@@ -1253,7 +1263,7 @@ def which_lane_note(state, lane_table, ts):
             f"{lanes.prefix_menu(lane_table)}.")
 
 
-def media_note(msg_id, media_type, filename, timeout=120):
+def media_note(msg_id, media_type, filename, timeout=120, lane=None):
     """The bracketed stand-in that puts an attached file into a prompt.
 
     Downloads the file and describes it, so what reaches Claude is a
@@ -1261,6 +1271,13 @@ def media_note(msg_id, media_type, filename, timeout=120):
     the interjection path: describing a photo spawns a whole `claude -p`,
     and that call runs between two reads of a resident's pipe, so a slow
     one delays the progress notes of the turn it is trying to steer.
+
+    `lane` is whose message this is, and for a voice note it decides the
+    vocabulary whisper is told to expect: a lane's own .whisper-vocab plus
+    the shared list (see wa_watcher_common.whisper_vocab). Every note here
+    is dictated by the owner to a project he has a directory for, so the
+    words are knowable in advance -- without them the small model writes
+    each unfamiliar acronym as the nearest word it does know.
     """
     try:
         dl = download_media(msg_id, CHAT_JID)
@@ -1268,7 +1285,8 @@ def media_note(msg_id, media_type, filename, timeout=120):
             return (f"[User attached a {media_type} file but download "
                     f"failed: {dl.get('message')}]")
         desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
-                              timeout=timeout)
+                              timeout=timeout,
+                              vocab=whisper_vocab(lane.dir if lane else None))
         if desc:
             return (f"[User attached a {media_type} file "
                     f"({filename or 'unnamed'}): {desc} -- saved locally at "
@@ -1277,6 +1295,58 @@ def media_note(msg_id, media_type, filename, timeout=120):
                 f"({filename or 'unnamed'}), saved locally at: {dl['path']}]")
     except Exception as e:
         return f"[User attached a {media_type} file but download failed: {e}]"
+
+
+def echo_transcript(msg_id, media_type, filename, tag,
+                    lane=None, timeout=120):
+    """Put a voice note's words in the chat, under the lane they went to.
+
+    A voice message reaches the database with empty `content`, so Whisper's
+    text is the only written record of it anywhere -- and until now that
+    record existed only inside the prompt the lane was handed, which the
+    owner never sees. So the words are echoed as the note is read, tagged
+    like any other message from that lane ("[o] " for a project, nothing for
+    the direct one): dictating at a project and reading back what the project
+    heard belong in the same thread, and a misheard word is then visible next
+    to the answer it produced rather than only in the log.
+
+    Deliberately ahead of the turn rather than inside it. Whisper runs
+    locally and spends no account tokens, its result is cached by message id,
+    and the echo is wanted even where no answer follows -- a lane that is
+    held, a turn that dies, a note whose transcript is mush. The turn that
+    does run reads the same text back out of the cache for nothing (see
+    media_note).
+
+    Returns the words, or "" when there are none to be had.
+    """
+    if not TRANSCRIPTS or media_type != "audio":
+        return ""
+    try:
+        dl = download_media(msg_id, CHAT_JID)
+        if not dl.get("success"):
+            log(f"Could not fetch the voice note [{msg_id}]: {dl.get('message')}")
+            return ""
+        desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
+                              timeout=timeout,
+                              vocab=whisper_vocab(lane.dir if lane else None))
+    except Exception as e:
+        log(f"Could not transcribe the voice note [{msg_id}]: {e}")
+        return ""
+    text = transcript_text(desc)
+    if not text:
+        return ""
+    body = " ".join(text.split())
+    if len(body) > TRANSCRIPT_LIMIT:
+        body = body[:TRANSCRIPT_LIMIT - 1] + "\u2026"
+    log(f"Transcript [{msg_id}] ({filename or 'unnamed'}) -> "
+        f"{tag.strip() or lanes.DIRECT_PREFIX}: {body[:200]}")
+    try:
+        # Quoting the recording, so the words sit under the audio they came
+        # from however many lanes have spoken since.
+        send_reply(f'{tag}{VOICE_MARK} "{body}"', reply_to_message_id=msg_id)
+    except Exception as e:
+        log(f"Could not echo the transcript of [{msg_id}]: {e}")
+    return text
 
 
 def collect_interjections(key, state, lane_table, answered):
@@ -1311,8 +1381,13 @@ def collect_interjections(key, state, lane_table, answered):
         # its own text, for the same reason route() leaves it verbatim.
         body = body if lane_key == key else text
         if media_type:
+            echo_transcript(msg_id, media_type, filename,
+                            lane_tag(key, lane_table.get(key)),
+                            lane=lane_table.get(key),
+                            timeout=INTERJECT_MEDIA_TIMEOUT)
             note = media_note(msg_id, media_type, filename,
-                              timeout=INTERJECT_MEDIA_TIMEOUT)
+                              timeout=INTERJECT_MEDIA_TIMEOUT,
+                              lane=lane_table.get(key))
             body = f"{note}\n{body}".strip()
         answered.add(msg_id)
         extra.append(body)
@@ -1392,7 +1467,8 @@ def resolve_quoted_message(quoted_message_id):
         try:
             dl = download_media(_id, CHAT_JID)
             if dl.get("success"):
-                desc = describe_media(_id, dl["path"], media_type, LOG_PATH)
+                desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
+                                      vocab=whisper_vocab())
                 if desc:
                     note += f" (attached {media_type} file: {desc})"
                 else:
@@ -1490,6 +1566,13 @@ def main():
                         key, lane = lanes.DIRECT_PREFIX, None
                         state["last_lane"] = key
                     tag = lane_tag(key, lane)
+                    if has_media:
+                        # Before the lane sees anything: every lane gets the
+                        # echo, including the ones that describe nothing,
+                        # because a transcript costs no tokens and dictating
+                        # at "x:" still deserves a record of what was heard.
+                        echo_transcript(msg_id, media_type, filename, tag,
+                                        lane=lane)
 
                     if key == lanes.WADRAFT_PREFIX:
                         # Nothing here reads a description, so nothing pays
@@ -1516,7 +1599,8 @@ def main():
                         if quoted_note:
                             prompt = f"{quoted_note}{prompt}".strip()
                         if has_media:
-                            note = media_note(msg_id, media_type, filename)
+                            note = media_note(msg_id, media_type, filename,
+                                              lane=lane)
                             prompt = f"{note}\n{prompt}".strip()
 
                     log(f"New message [{msg_id}] -> {key}"

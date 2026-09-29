@@ -39,3 +39,7 @@ usage_budget.json.lock
 
 # The compiled bridge binary (go build -o whatsapp-bridge).
 whatsapp-bridge/whatsapp-bridge
+
+# Global whisper vocabulary: it names the people and tools this
+# machine hears about (whisper-vocab.example.txt is the template).
+whisper-vocab.txt

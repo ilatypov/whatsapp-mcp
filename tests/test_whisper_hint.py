@@ -110,7 +110,7 @@ class DescribeMediaTests(unittest.TestCase):
     def test_audio_is_transcribed_in_the_language_it_was_given(self):
         seen = {}
 
-        def fake(path, log_path, timeout=120, language=None):
+        def fake(path, log_path, timeout=120, language=None, vocab=None):
             seen["language"] = language
             return "привет"
 

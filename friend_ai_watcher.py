@@ -55,27 +55,32 @@ from wa_watcher_common import (
     TRANSIT_INSTRUCTIONS,
     TRANSIT_TOOLS,
     SCOPE_RULES,
+    VOICE_MARK,
     VOICE_RULES,
     attach_env,
     authoring_instructions,
     authoring_tools,
     chat_attach_dir,
     describe_media,
+    whisper_vocab,
     download_media,
     extract_attachment,
     fetch_history as _fetch_history,
     fetch_message_by_id,
     fetch_new_messages,
+    guard_rules,
     home_env,
     log as _log,
     model_label,
     ride_home_note,
     ride_instructions,
     run_streaming_turn,
+    sandbox_cmd,
     save_state as _save_state,
     send_reply as _send_reply,
     start_wake_listener,
     tool_reporter,
+    transcript_text,
     transit_home_note,
 )
 
@@ -141,9 +146,6 @@ NOTIFY_PREFIX = "[claude] [draft] "
 # a question the owner typed. Every other chat gets its own language's tag
 # (friends.prefix_for) -- see report_transcript.
 TRANSCRIPT_PREFIX = "[claude] [voice] "
-# What marks an echoed transcript as spoken rather than written, in any
-# language, so the line needs no wording of its own.
-VOICE_MARK = "\U0001f3a4"
 NOTIFY = os.environ.get("WHATSAPP_FRIENDS_NOTIFY", "1").strip() not in ("0", "no", "off")
 
 # Read a newly watched chat's recent past once and carry the briefing in every
@@ -178,7 +180,16 @@ HEDGE_RE = re.compile(
 )
 CLASSIFY_FAILED = object()
 
-DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
+# Denied outright, whatever the allow list says. The sudo family, and every
+# project directory on this machine: a chat's turn writes its own workspace
+# and nothing else, and a lane's files are not its business even when somebody
+# in the chat makes a good case for them. The mount namespace the turn runs in
+# says the same thing (wa_watcher_common.sandbox_cmd); this is the half that
+# still holds on a host with no bwrap.
+DISALLOWED_TOOLS = " ".join(
+    ["Bash(sudo *)", "Bash(su *)", "Bash(pkexec *)", "Bash(doas *)"]
+    + guard_rules()
+)
 
 
 def allowed_tools(work_dir=None):
@@ -416,7 +427,8 @@ def build_media_note(chat_jid, msg_id, media_type, language=None):
             # transcribe -- with the echo on, this is a cache hit.
             desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
                                   budget_key=chat_jid, essential=True,
-                                  language=language)
+                                  language=language,
+                                  vocab=whisper_vocab())
             if desc:
                 return f"(This message has an attached {media_type} file -- {desc})\n"
             return (f"(This message has an attached {media_type} file, "
@@ -442,7 +454,8 @@ def resolve_quoted_message(roster, chat, quoted_message_id):
             dl = download_media(_id, chat.jid)
             if dl.get("success"):
                 desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
-                                      budget_key=chat.jid)
+                                      budget_key=chat.jid,
+                                      vocab=whisper_vocab())
                 note += (f" [attached {media_type}: {desc}]" if desc
                          else f" [attached {media_type}, saved at: {dl['path']}]")
         except Exception as e:
@@ -466,7 +479,8 @@ def maybe_fetch_referenced_media(chat, content, history_pairs, limit=2):
                 # message refers to, and it is often wrong -- first work to
                 # drop when the chat is over its share of the windows.
                 desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
-                                      budget_key=chat.jid)
+                                      budget_key=chat.jid,
+                                      vocab=whisper_vocab())
                 notes.append(f"({ts}, {media_type} '{filename or 'unnamed'}': "
                              f"{desc or dl['path']})")
         except Exception as e:
@@ -697,23 +711,6 @@ WATCH = os.environ.get("WHATSAPP_FRIENDS_WATCH", "1").strip() not in ("0", "no",
 TRANSCRIPTS = os.environ.get("WHATSAPP_FRIENDS_TRANSCRIPTS", "1").strip() not in ("0", "no", "off")
 
 
-def transcript_text(desc):
-    """The words out of an audio describe_media result, or None.
-
-    describe_media hands back a voice note as 'transcript: "..."' (see
-    wa_watcher_common.describe_media). That shape is right in a prompt, where
-    it tells the model what it is reading, and wrong everywhere the owner
-    reads it -- so it is unwrapped here rather than at each call site. A
-    result that arrives in some other shape is taken as the words.
-    """
-    text = (desc or "").strip()
-    if text.lower().startswith("transcript:"):
-        text = text.split(":", 1)[1].strip()
-    if len(text) > 1 and text[0] == '"' and text[-1] == '"':
-        text = text[1:-1].strip()
-    return text or None
-
-
 def report_transcript(chat, text, msg_id=None):
     """Echo a voice note's words back into the chat it came from.
 
@@ -841,9 +838,11 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     on_tool = watcher_progress(chat.label, watched=not autopilot)
 
     def run(resume):
-        cmd = ["claude", "-p", "--model", CLAUDE_MODEL,
-               "--allowedTools", allowed_tools(space.dir if space else None),
-               "--disallowedTools", DISALLOWED_TOOLS]
+        cmd = sandbox_cmd(
+            ["claude", "-p", "--model", CLAUDE_MODEL,
+             "--allowedTools", allowed_tools(space.dir if space else None),
+             "--disallowedTools", DISALLOWED_TOOLS],
+            write_dirs=[space.dir if space else ATTACH_DIR])
         if resume:
             cmd += ["--resume", resume]
         try:
@@ -977,11 +976,12 @@ def compose_owner_message(roster, chat, text, language=""):
     )
     try:
         result = subprocess.run(
-            ["claude", "-p", "--model", CLAUDE_MODEL,
-             # No tools it could answer *with*: this turn rewrites a note, and
-             # a lookup here would be a fact the owner did not type.
-             "--allowedTools", "", "--disallowedTools", DISALLOWED_TOOLS,
-             "--output-format", "json"],
+            sandbox_cmd(
+                ["claude", "-p", "--model", CLAUDE_MODEL,
+                 # No tools it could answer *with*: this turn rewrites a note,
+                 # and a lookup here would be a fact the owner did not type.
+                 "--allowedTools", "", "--disallowedTools", DISALLOWED_TOOLS,
+                 "--output-format", "json"]),
             input=prompt, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
@@ -1072,12 +1072,13 @@ def amend_draft(roster, chat, draft, comment):
     )
     try:
         result = subprocess.run(
-            ["claude", "-p", "--model", CLAUDE_MODEL,
-             # Same reasoning as composing: this turn rewrites words that are
-             # already written, and a lookup here would be a fact nobody
-             # asked for in a message the owner is about to approve.
-             "--allowedTools", "", "--disallowedTools", DISALLOWED_TOOLS,
-             "--output-format", "json"],
+            sandbox_cmd(
+                ["claude", "-p", "--model", CLAUDE_MODEL,
+                 # Same reasoning as composing: this turn rewrites words that
+                 # are already written, and a lookup here would be a fact
+                 # nobody asked for in a message the owner is about to approve.
+                 "--allowedTools", "", "--disallowedTools", DISALLOWED_TOOLS,
+                 "--output-format", "json"]),
             input=prompt, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
@@ -1399,7 +1400,8 @@ def echo_transcript(roster, chat, row):
         # the opening seconds and applies that guess to the whole note.
         desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
                               budget_key=chat.jid, essential=True,
-                              language=chat.language(language_samples(chat)))
+                              language=chat.language(language_samples(chat)),
+                              vocab=whisper_vocab())
     except Exception as e:
         log(f"Could not transcribe [{msg_id}] in {chat.label}: {e}")
         return ""

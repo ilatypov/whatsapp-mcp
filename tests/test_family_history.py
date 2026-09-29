@@ -180,7 +180,9 @@ class ModelPinTest(unittest.TestCase):
     def test_the_reply_turn_and_the_media_reader_are_pinned_too(self):
         source = Path(watcher.__file__).read_text()
         self.assertIn("+ MODEL_ARGS", source)
-        self.assertEqual(source.count("model=CLAUDE_MODEL or None"), 3)
+        # Four describe_media call sites now: the new message, the edited
+        # one, a past file someone refers back to, and the transcript echo.
+        self.assertEqual(source.count("model=CLAUDE_MODEL or None"), 4)
 
 
 if __name__ == "__main__":

@@ -22,43 +22,51 @@ message actually asks about it."""
 import json
 import os
 import re
+import sqlite3
 import subprocess
 from datetime import datetime, timezone
 
 import auth_alert
 import chat_brief
+from friends import detect_language
 from wa_watcher_common import (
-    PROJECT_DIR,
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
-    SCOPE_RULES,
-    VOICE_RULES,
     AUTHORING_INSTRUCTIONS,
     AUTHORING_TOOLS,
     MAIL_INSTRUCTIONS,
     MAIL_TOOLS,
-    TRANSIT_INSTRUCTIONS,
-    TRANSIT_TOOLS,
+    PROJECT_DIR,
     RAIL_INSTRUCTIONS,
     RAIL_TOOLS,
     RIDE_TOOLS,
+    SCOPE_RULES,
+    TRANSIT_INSTRUCTIONS,
+    TRANSIT_TOOLS,
+    VOICE_RULES,
+    DB_PATH,
     describe_media,
+    transcript_text,
     download_media,
     edit_message,
     extract_attachment,
-    fetch_ai_reply_for_question,
+    fetch_ai_replies_for_question,
     fetch_deleted_messages,
     fetch_edited_messages,
     fetch_history as _fetch_history,
     fetch_message_by_id,
     fetch_new_messages,
+    guard_rules,
+    home_env,
     load_state as _load_state,
     log as _log,
-    home_env,
     require_chat_jid,
+    revoke_message,
+    whisper_vocab,
+    VOICE_MARK,
     ride_home_note,
     ride_instructions,
-    revoke_message,
+    sandbox_cmd,
     save_state as _save_state,
     send_reply as _send_reply,
     start_wake_listener,
@@ -241,7 +249,13 @@ RIDE_HOME_NOTE = ride_home_note(HOME_ADDRESS)
 # Hard block on privilege escalation, independent of the allowlist above --
 # same technical guard direct_session_watcher uses, for the same reason:
 # prompt-level restrictions proved unreliable.
-DISALLOWED_TOOLS = "Bash(sudo *) Bash(su *) Bash(pkexec *) Bash(doas *)"
+# The sudo family, and every project directory -- this chat's turn writes the
+# attachment directory and nothing else. Same fence as the friend watcher's,
+# and the mount namespace below says it again (wa_watcher_common.sandbox_cmd).
+DISALLOWED_TOOLS = " ".join(
+    ["Bash(sudo *)", "Bash(su *)", "Bash(pkexec *)", "Bash(doas *)"]
+    + guard_rules()
+)
 # Searching this chat's whole log further back than the history window. Named
 # here rather than written into the prompt so that both the grant below and
 # the sentence the bot reads point at the same file wherever the repo lives.
@@ -408,7 +422,9 @@ def maybe_fetch_referenced_media(content, history_rows):
             dl = download_media(_id, CHAT_JID)
             if dl.get("success"):
                 desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
-                                      model=CLAUDE_MODEL or None)
+                                      model=CLAUDE_MODEL or None,
+                                      language=chat_language() if media_type == "audio" else None,
+                                      vocab=whisper_vocab())
                 if desc:
                     notes.append(f"({ts}, {media_type} '{filename or 'unnamed'}': {desc})")
                 else:
@@ -421,6 +437,33 @@ def maybe_fetch_referenced_media(content, history_rows):
         "Past attachments that might be what the new message refers to "
         "(downloaded since it looks like a reference):\n" + "\n".join(notes) + "\n"
     )
+
+
+LANG_SAMPLE_LIMIT = 40
+
+
+def chat_language():
+    """The language this family chat is held in, as a hint for whisper.
+
+    Read off the last few messages anyone typed, our own replies excluded.
+    Whisper otherwise decides from the opening seconds of a recording and
+    applies that guess to all of it, which is how a Russian voice note comes
+    back as mangled English. A confident detection that disagrees still
+    wins, so a note in another language is not forced into the chat's.
+    """
+    try:
+        con = sqlite3.connect(DB_PATH)
+        rows = con.execute(
+            "select content from messages where chat_jid=? and content!='' "
+            "order by timestamp desc limit ?",
+            (CHAT_JID, LANG_SAMPLE_LIMIT),
+        ).fetchall()
+        con.close()
+    except Exception as e:
+        log(f"Could not read the chat's language: {e}")
+        return None
+    return detect_language([c for (c,) in rows
+                            if not (c or "").startswith(REPLY_PREFIX)])
 
 
 def resolve_quoted_message(quoted_message_id):
@@ -441,7 +484,9 @@ def resolve_quoted_message(quoted_message_id):
             dl = download_media(_id, CHAT_JID)
             if dl.get("success"):
                 desc = describe_media(_id, dl["path"], media_type, LOG_PATH,
-                                      model=CLAUDE_MODEL or None)
+                                      model=CLAUDE_MODEL or None,
+                                      language=chat_language() if media_type == "audio" else None,
+                                      vocab=whisper_vocab())
                 if desc:
                     note += f" [attached {media_type} file: {desc}]"
                 else:
@@ -451,6 +496,79 @@ def resolve_quoted_message(quoted_message_id):
         except Exception as e:
             note += f" [attached {media_type} file, but download failed: {e}]"
     return note + "\n"
+
+
+# Whether a voice note spoken in this group has its words put back in the
+# group as they are read. Off with WHATSAPP_FAMILY_TRANSCRIPTS=0.
+TRANSCRIPTS = os.environ.get("WHATSAPP_FAMILY_TRANSCRIPTS", "1").strip() not in ("0", "no", "off")
+# Long enough for anything said to a family group in one breath.
+TRANSCRIPT_LIMIT = 900
+# Notes already echoed in this run, so an edit to a message carrying one does
+# not put its words in the group a second time.
+_echoed = set()
+# The echoes' own message ids. An echo quotes the recording, which is how the
+# bridge records it as answering that message -- true enough for a deletion,
+# where the transcript has to go with the note, and wrong for an edit, which
+# would rewrite the transcript in place with the reply. So prior_reply()
+# skips them. Kept in memory: it only matters between a note and an edit to
+# it, minutes apart.
+_echo_ids = set()
+
+
+def prior_reply(msg_id):
+    """The answer we already posted to msg_id, or None -- never an echo.
+
+    A transcript is on record as answering the note it quotes (see
+    _echo_ids), and an edit must not rewrite it.
+    """
+    for reply_id in fetch_ai_replies_for_question(CHAT_JID, msg_id):
+        if reply_id not in _echo_ids:
+            return reply_id
+    return None
+
+
+def echo_transcript(msg_id, media_type):
+    """Put a voice note's words back in the group, quoting the recording.
+
+    A voice message reaches the database with empty content, so Whisper's
+    text is the only written record of what was said -- and a group is where
+    that matters most, since otherwise every member plays the recording to
+    learn the same sentence. Made as the message is read, ahead of the turn
+    that classifies it, so a note the watcher decides not to answer is still
+    readable; the turn then takes the same text out of the cache for nothing.
+
+    Whisper runs locally and spends no account tokens, so this costs the
+    group's budget nothing. Best-effort: a failed echo must not stop the
+    reply it belongs to.
+    """
+    if not TRANSCRIPTS or media_type != "audio" or msg_id in _echoed:
+        return ""
+    _echoed.add(msg_id)
+    try:
+        dl = download_media(msg_id, CHAT_JID)
+        if not dl.get("success"):
+            log(f"Could not fetch the voice note [{msg_id}]: {dl.get('message')}")
+            return ""
+        desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
+                              model=CLAUDE_MODEL or None,
+                              language=chat_language(), vocab=whisper_vocab())
+    except Exception as e:
+        log(f"Could not transcribe the voice note [{msg_id}]: {e}")
+        return ""
+    text = transcript_text(desc)
+    if not text:
+        return ""
+    body = " ".join(text.split())
+    if len(body) > TRANSCRIPT_LIMIT:
+        body = body[:TRANSCRIPT_LIMIT - 1] + "\u2026"
+    log(f"Transcript [{msg_id}]: {body[:200]}")
+    try:
+        sent = send_reply(f'{VOICE_MARK} "{body}"', reply_to_message_id=msg_id)
+        if isinstance(sent, dict) and sent.get("message_id"):
+            _echo_ids.add(sent["message_id"])
+    except Exception as e:
+        log(f"Could not echo the transcript of [{msg_id}]: {e}")
+    return text
 
 
 def build_media_note(msg_id, media_type):
@@ -463,7 +581,9 @@ def build_media_note(msg_id, media_type):
         dl = download_media(msg_id, CHAT_JID)
         if dl.get("success"):
             desc = describe_media(msg_id, dl["path"], media_type, LOG_PATH,
-                                  model=CLAUDE_MODEL or None)
+                                  model=CLAUDE_MODEL or None,
+                                  language=chat_language() if media_type == "audio" else None,
+                                  vocab=whisper_vocab())
             if desc:
                 return f"(This message has an attached {media_type} file -- {desc})\n"
             return (
@@ -593,9 +713,11 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         voice_note=VOICE_RULES, scope_note=SCOPE_RULES,
     )
     result = subprocess.run(
-        ["claude", "-p", "--allowedTools", ALLOWED_TOOLS,
-         "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"]
-        + MODEL_ARGS,
+        sandbox_cmd(
+            ["claude", "-p", "--allowedTools", ALLOWED_TOOLS,
+             "--disallowedTools", DISALLOWED_TOOLS, "--output-format", "json"]
+            + MODEL_ARGS,
+            write_dirs=[ATTACH_DIR]),
         # Stdin, not argv: the family chat's history is in here.
         input=prompt,
         capture_output=True,
@@ -701,7 +823,7 @@ def process_edited_messages(state):
         # inform the prompt (prior_reply_note below) -- and reused after
         # classify_and_answer returns to decide edit-vs-send, rather than
         # querying twice.
-        prior_reply_id = fetch_ai_reply_for_question(CHAT_JID, msg_id)
+        prior_reply_id = prior_reply(msg_id)
         prior_reply_note = (
             "This question already received a real reply before (you're now "
             "looking at an edit of it) -- that already establishes it's worth "
@@ -767,13 +889,14 @@ def process_edited_messages(state):
 def process_deleted_messages(state):
     """Poll for messages that were deleted (WhatsApp "delete for everyone")
     since the last time we checked, and if we ever answered one, revoke our
-    own reply too -- see fetch_ai_reply_for_question/revoke_message in
+    own reply too -- see fetch_ai_replies_for_question/revoke_message in
     wa_watcher_common.py. Mirrors process_edited_messages's polling style,
-    but keyed on the deleted_at cursor instead of edited_at."""
+    but keyed on the deleted_at cursor instead of edited_at. Plural, because
+    a deleted voice note has two of ours hanging off it: the echoed
+    transcript and the answer."""
     deleted_rows = fetch_deleted_messages(CHAT_JID, state["last_deleted_ts"])
     for msg_id, content, ts, is_from_me, chat_jid, deleted_at in deleted_rows:
-        reply_id = fetch_ai_reply_for_question(CHAT_JID, msg_id)
-        if reply_id:
+        for reply_id in fetch_ai_replies_for_question(CHAT_JID, msg_id):
             try:
                 result = revoke_message(CHAT_JID, reply_id)
                 log(f"Deleted question [{msg_id}] had our reply [{reply_id}] -- revoked it -> {result}")
@@ -825,6 +948,9 @@ def main():
                         continue
 
                     quoted_note = resolve_quoted_message(quoted_message_id)
+                    # Before the turn, and whatever the turn decides: the
+                    # words are the only record of the recording.
+                    echo_transcript(msg_id, media_type)
                     media_note = build_media_note(msg_id, media_type)
 
                     history_rows = _fetch_history(CHAT_JID, ts, HISTORY_LIMIT)

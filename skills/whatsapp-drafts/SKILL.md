@@ -33,6 +33,17 @@ the owner's own chat keeps the `[claude] [voice] ` tag instead, so the
 self-chat watcher skips it. `WHATSAPP_FRIENDS_TRANSCRIPTS=0` turns the echo
 off.
 
+The other two watchers do the same with the notes spoken at them. A note
+dictated at the self-chat is echoed under the tag of the lane it was routed
+to (`[o] 🎤 "…"`, nothing for the direct lane), so what a project heard sits
+in the same thread as what it answered and a misheard word is visible next to
+the answer it produced; `WHATSAPP_DIRECT_TRANSCRIPTS=0` turns that off. A note
+in the family group is echoed there the same way, which saves every member
+playing one recording to learn one sentence; `WHATSAPP_FAMILY_TRANSCRIPTS=0`
+turns that off. Both are made ahead of the turn, so a note whose turn dies,
+whose lane is held, or that is never answered at all still leaves its words
+in the chat.
+
 Everything is driven by one command. Always call it by the path below,
 leading `~` and all — the shell expands it, and a relative path is
 refused:

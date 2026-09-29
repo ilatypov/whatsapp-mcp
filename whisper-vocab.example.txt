@@ -1,0 +1,18 @@
+# Words every chat's voice notes may use, one per line, # for a comment.
+# Handed to whisper as the text supposedly preceding the recording, so it
+# spells these rather than the nearest common word it knows. Whisper keeps
+# only the last 224 tokens of a prompt and a lane's own .whisper-vocab is
+# appended after this file, so keep this list to what is genuinely global.
+Whisper
+Claude
+WhatsApp
+wadraft
+watcher
+lane
+transcript
+voice note
+Drive
+OCR
+PDF
+venv
+repo
