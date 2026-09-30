@@ -11,6 +11,15 @@ edits it from the self-chat through bin/wadraft (see skills/whatsapp-drafts).
     chats    jid -> label, kind (dm/group), mode, language, aliases, person
     people   name -> the phone numbers that are them, and their 1:1 chat
 
+A chat may also carry `grants`, `persona` and `group_auto` -- capability
+names, a persona file, and a flag for a group answering itself. All three
+are optional and validated at load time (see load_roster). They exist so a
+chat can be handed the family watcher's abilities one roster entry at a
+time, without this module changing shape again when that lands.
+`group_auto` is read by may_autopilot below; `grants` and `persona` are read
+by friend_ai_watcher.classify_and_answer, which widens a chat's tools and
+prompt to match.
+
 One person is often two chats. WhatsApp hands the same human a second
 identity (a "@lid" JID next to their number), and the two are separate
 conversations in the message store even though the person sees one thread:
@@ -31,6 +40,14 @@ the owner a glance; a wrong message auto-posted to a group is read by everyone
 in it before anybody can retract it, and the person it is about is in the room.
 A group can still be watched and drafted -- it just cannot answer itself.
 
+The one exception is a group carrying `group_auto: true`, which is how the
+owner's own family group answers unattended (it did that as its own watcher
+before the roster could express it). The flag is not a second way of saying
+`mode: auto`: both are required, and the flag can only be set by editing this
+file by hand. No bin/wadraft subcommand writes it and none ever should, so
+`wadraft mode <somegroup> auto` typed from a phone still refuses, and the
+rooms that may answer themselves stay a list somebody chose at a keyboard.
+
 The file names real people, their numbers and their chats, so it is not in
 this repo: it lives in a gitignored friends.json next to this module (override
 with WHATSAPP_FRIENDS_FILE), and friends.example.json is the tracked template.
@@ -41,9 +58,19 @@ and waits for the first `wadraft watch`.
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
+from wa_watcher_common import GRANT_TOOLS
+
 DEFAULT_ROSTER_PATH = Path(__file__).resolve().parent / "friends.json"
+
+# A `persona` name has to be safe to turn into personas/<name>.md with no
+# further checking at the point it is opened, so it is held to a bare slug
+# here rather than trusted as a path fragment -- no slash, no dot (so no
+# "..", and no sneaking in a different extension), nothing a shell or a
+# filesystem would treat specially.
+PERSONA_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 MODES = ("off", "draft", "auto")
 KINDS = ("dm", "group")
@@ -163,7 +190,8 @@ class FriendChat:
     """One watched conversation."""
 
     def __init__(self, jid, label="", kind="dm", mode="draft", lang="auto",
-                 aliases=(), notes="", person=""):
+                 aliases=(), notes="", person="", grants=(), persona="",
+                 group_auto=False):
         self.jid = jid
         self.label = label or jid
         self.kind = kind if kind in KINDS else "dm"
@@ -174,14 +202,38 @@ class FriendChat:
         # The human behind the chat, when more than one chat is them --
         # see the module docstring. Empty means "this chat stands alone".
         self.person = person or ""
+        # Capability names (wa_watcher_common.GRANT_TOOLS) this chat is
+        # given -- validated in load_roster, not here, since a value
+        # reaching this constructor directly (tests, `wadraft watch`) is
+        # code's, not a roster file's, to get right. Read by
+        # friend_ai_watcher.allowed_tools/classify_and_answer to widen this
+        # chat's turn's tools and prompt to match.
+        self.grants = list(grants or ())
+        # A persona file's bare name (personas/<persona>.md). Read by
+        # friend_ai_watcher.classify_and_answer (via wa_watcher_common.
+        # load_persona) to replace this chat's identity paragraph.
+        self.persona = persona or ""
+        # Whether a *group* chat may answer itself -- the single exception to
+        # the rule in the module docstring, and the only thing that lifts it.
+        # Settable ONLY by editing the roster file by hand: no bin/wadraft
+        # subcommand writes it, deliberately, so a mistyped message from the
+        # owner's phone can never turn a room full of people into an
+        # unattended one. `mode` still has to be "auto" on top of it, so the
+        # flag reads as "this group is ALLOWED to answer itself" and the mode
+        # as "it does" -- which keeps `wadraft mode <group> draft` working as
+        # the ordinary way to stop it.
+        self.group_auto = bool(group_auto)
 
     def __repr__(self):
         return f"<FriendChat {self.label} {self.kind}/{self.mode}>"
 
     @property
     def may_autopilot(self):
-        """Autopilot is a 1:1 privilege. See the module docstring."""
-        return self.mode == "auto" and self.kind == "dm"
+        """Autopilot is a 1:1 privilege, unless a group was hand-granted it.
+        See the module docstring and group_auto above."""
+        if self.mode != "auto":
+            return False
+        return self.kind == "dm" or self.group_auto
 
     def language(self, samples=()):
         """The chat's language: pinned in the roster, or read off the text."""
@@ -201,6 +253,9 @@ class FriendChat:
             "aliases": self.aliases,
             "notes": self.notes,
             "person": self.person,
+            "grants": self.grants,
+            "persona": self.persona,
+            "group_auto": self.group_auto,
         }
 
     def matches(self, term):
@@ -291,13 +346,62 @@ def roster_path():
     return Path(os.environ.get("WHATSAPP_FRIENDS_FILE") or DEFAULT_ROSTER_PATH)
 
 
+def _row_warn(jid, field, value, why):
+    """One log line for a roster row that failed validation -- printed
+    rather than raised, since the chat still has to load, just with the
+    safe default for that one field. Goes to stderr, same as this repo's
+    other load-time diagnostics (see whisper_transcribe.py), because
+    load_roster is called from several processes with no log file of its
+    own to write into."""
+    print(f"friends: {jid}: {field}={value!r} {why} -- using the default",
+          file=sys.stderr)
+
+
+def _valid_grants(jid, value):
+    """`value` as a list of GRANT_TOOLS names, or [] if it is not a list or
+    names a capability GRANT_TOOLS does not know."""
+    if value in ((), [], None):
+        return []
+    if not isinstance(value, list):
+        _row_warn(jid, "grants", value, "is not a list")
+        return []
+    unknown = [g for g in value if g not in GRANT_TOOLS]
+    if unknown:
+        _row_warn(jid, "grants", value, f"names unknown capability {unknown!r}")
+        return []
+    return list(value)
+
+
+def _valid_persona(jid, value):
+    """`value` as a bare persona slug, or "" if it is not a safe one."""
+    if not value:
+        return ""
+    if not isinstance(value, str) or not PERSONA_SLUG_RE.match(value):
+        _row_warn(jid, "persona", value, "is not a bare letters/digits/-/_ slug")
+        return ""
+    return value
+
+
+def _valid_group_auto(jid, value):
+    """`value` as a bool, or False if it is not one (json null included --
+    a roster row omitting the key hits the row.get default below instead,
+    so this only ever sees a value somebody actually wrote)."""
+    if isinstance(value, bool):
+        return value
+    _row_warn(jid, "group_auto", value, "is not true/false")
+    return False
+
+
 def load_roster(path=None):
     """The roster, or an empty one when the file is absent or malformed.
 
     Same reasoning as lanes.load_lanes: a config file that fails to parse
     must not take the watcher down with it -- an empty roster answers
     nothing, which is the safe failure for a bot that posts to other
-    people's chats.
+    people's chats. A single row surviving with a bad `grants`, `persona`
+    or `group_auto` follows the same rule one level down: that one field
+    falls back to its safe default (and prints why, see _row_warn) rather
+    than the whole roster failing to load over one typo.
     """
     target = Path(path) if path else roster_path()
     try:
@@ -316,6 +420,9 @@ def load_roster(path=None):
             aliases=row.get("aliases", ()),
             notes=row.get("notes", ""),
             person=row.get("person", ""),
+            grants=_valid_grants(jid, row.get("grants", [])),
+            persona=_valid_persona(jid, row.get("persona", "")),
+            group_auto=_valid_group_auto(jid, row.get("group_auto", False)),
         )
     people = {}
     for name, row in (raw.get("people") or {}).items():

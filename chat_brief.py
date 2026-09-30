@@ -442,6 +442,124 @@ def build_brief(chat_jid, owner, audience, speaker_for, days=DEFAULT_DAYS,
 
 
 # ---------------------------------------------------------------------------
+# The cheap top-up between rebuilds.
+#
+# build_brief above is a rebuild: wide (up to MAX_DAYS/MAX_MESSAGES), and
+# media-aware (it opens up to MAX_MEDIA attachments through describe_media,
+# which is a vision or Whisper call each). That is worth its cost roughly
+# once a season (STALE_DAYS) -- fine for a fact that changes slowly, wrong
+# for a busy chat where three weeks of news would otherwise sit unread until
+# the next rebuild happens to fall due.
+#
+# So a second, much cheaper call runs far more often: every AMEND_EVERY
+# messages processed in a chat, it reads only the last AMEND_WINDOW messages
+# -- text only, describe=False, so it opens no attachment and spends no
+# vision or Whisper call -- and amends the memory the last rebuild (or the
+# last amend) left, through the same CARRY_RULES/WEIGHT_RULES a rebuild uses.
+# It must never widen into a rebuild: no day cutoff to grow, no attachment to
+# open, whatever the window turns up. And it must never reset the rebuild's
+# own clock -- see apply_amend below for why it writes a field of its own
+# rather than touching `built_at`.
+AMEND_EVERY = _env_int("WHATSAPP_BRIEF_AMEND_EVERY", 20)
+AMEND_WINDOW = _env_int("WHATSAPP_BRIEF_AMEND_WINDOW", 150)
+AMEND_TIMEOUT = 120
+
+AMEND_PROMPT = """Below is the recent log of a WhatsApp conversation between {owner} and {audience}, and the memory already kept of it.
+
+{carry}{weights}
+
+Amend the memory: keep what still matters long-term about {audience} and the threads running through this conversation. Do not invent anything the log or the memory do not show.
+
+At most {words} words in total. If that binds, drop the lowest weights first -- never a [3] line to make room for a [1].
+
+Output only the memory lines.
+
+RECENT LOG:
+{transcript}"""
+
+
+def fetch_recent(chat_jid, limit, db_path=None):
+    """The most recent `limit` messages in chat_jid, oldest first.
+
+    Sized by count rather than by day, like SUMMARY_WINDOW in
+    family_ai_watcher: a burst of messages amends promptly and a quiet week
+    does not force a call. Unlike fetch_window above, this never widens --
+    an amend stays a cheap top-up, never the wide read a rebuild already
+    owns.
+    """
+    con = sqlite3.connect(db_path or DB_PATH)
+    rows = con.execute(
+        "select id, sender, content, timestamp, is_from_me, media_type, filename "
+        "from messages where chat_jid=? order by timestamp desc limit ?",
+        (chat_jid, limit),
+    ).fetchall()
+    con.close()
+    return list(reversed(rows))
+
+
+def amend_brief(chat_jid, owner, audience, speaker_for, prior, window=None,
+                db_path=None, log_path=None, model=None, timeout=None):
+    """One cheap, text-only amendment of the memory already held for this
+    chat. Returns the amended text, or None -- nothing to read, or the call
+    failed -- in which case the caller keeps whatever it already has.
+
+    `chat_jid=None` is passed to format_transcript below deliberately, on
+    top of describe=False: even if a future edit of format_transcript ever
+    made describe=False leaky, no chat_jid means it has nothing to download
+    media from at all. Belt and suspenders on the one rule that must never
+    break here -- an amend opens no attachment.
+    """
+    rows = fetch_recent(chat_jid, window or AMEND_WINDOW, db_path=db_path)
+    if not rows:
+        return None
+    transcript = format_transcript(rows, speaker_for, chat_jid=None, describe=False)
+    if not transcript.strip():
+        return None
+    carry = CARRY_RULES.format(prior=(prior or "").strip()) + "\n" if (prior or "").strip() else ""
+    prompt = AMEND_PROMPT.format(owner=owner, audience=audience, carry=carry,
+                                 weights=WEIGHT_RULES.format(owner=owner),
+                                 words=BRIEF_WORDS, transcript=transcript)
+    try:
+        result = subprocess.run(
+            ["claude", "-p", "--model", model or CLAUDE_MODEL,
+             "--output-format", "json"],
+            input=prompt, capture_output=True, text=True,
+            timeout=timeout or AMEND_TIMEOUT,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    if result.returncode != 0 or payload.get("is_error"):
+        if log_path:
+            reason = payload.get("result") or payload.get("subtype") \
+                or result.stderr.strip()[:200] or "unknown error"
+            _log(log_path, f"brief amend failed: {reason[:200]}")
+        return None
+    text = (payload.get("result") or "").strip()
+    return prune(text, BRIEF_WORDS) if text else None
+
+
+def apply_amend(key, text, path=None, now=None):
+    """Store an amend_brief result against key's existing record.
+
+    Only `text` and `amended_at` change. `built_at` -- what is_stale checks
+    -- is left exactly as the last full rebuild set it: an amend is not a
+    rebuild, and resetting that clock every AMEND_EVERY messages would mean
+    the wide, media-aware rebuild this is meant to sit between never falls
+    due again on a busy chat.
+    """
+    record = dict(get_brief(key, path) or {})
+    record["text"] = text
+    record["amended_at"] = (now or datetime.now(timezone.utc)).isoformat()
+    record["amendments"] = record.get("amendments", 0) + 1
+    save_brief(key, record, path)
+    return record
+
+
+# ---------------------------------------------------------------------------
 # One memory per person, not per JID.
 #
 # WhatsApp is migrating people from number JIDs to LIDs, and during the switch

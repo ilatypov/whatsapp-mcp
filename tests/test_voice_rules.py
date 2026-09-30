@@ -9,9 +9,13 @@ notice, since a missing rule shows up only as tone.
 import os
 import re
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+os.environ.setdefault("WHATSAPP_FRIENDS_LOG",
+                       os.path.join(tempfile.gettempdir(), "friend_ai_watcher_test.log"))
 os.environ.setdefault("WHATSAPP_SELF_CHAT_JID", "test@s.whatsapp.net")
 os.environ.setdefault("WHATSAPP_FAMILY_CHAT_JID", "fam@g.us")
 

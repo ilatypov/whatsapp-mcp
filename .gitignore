@@ -43,3 +43,10 @@ whatsapp-bridge/whatsapp-bridge
 # Global whisper vocabulary: it names the people and tools this
 # machine hears about (whisper-vocab.example.txt is the template).
 whisper-vocab.txt
+
+# Persona files (wa_watcher_common.load_persona): the voice/identity text
+# read into a roster chat's `persona` field. A persona can name real people
+# -- personas/fam.md, the family bot's own, does -- so only the *.example.md
+# template next to each real one is tracked.
+personas/*.md
+!personas/*.example.md

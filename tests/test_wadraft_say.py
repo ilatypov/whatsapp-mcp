@@ -15,6 +15,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from contextlib import redirect_stdout
@@ -24,6 +25,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("WHATSAPP_FRIENDS_LOG",
+                       os.path.join(tempfile.gettempdir(), "friend_ai_watcher_test.log"))
 
 import friend_ai_watcher  # noqa: E402
 import friends  # noqa: E402
@@ -63,8 +67,13 @@ class SayTests(unittest.TestCase):
         fields.update(flags)
         args = unittest.mock.Mock(**fields)
         out = io.StringIO()
-        with redirect_stdout(out):
-            wadraft.cmd_say(args, self.roster)
+        try:
+            with redirect_stdout(out):
+                wadraft.cmd_say(args, self.roster)
+        finally:
+            # Kept off the return value so a command that exits -- a note the
+            # composer declined -- can still be read for what it printed.
+            self.printed = out.getvalue()
         return out.getvalue()
 
     def test_raw_sends_the_typed_words_untouched(self):
@@ -86,7 +95,7 @@ class SayTests(unittest.TestCase):
 
     def test_ironing_sends_the_composed_message_and_shows_both(self):
         with unittest.mock.patch.object(friend_ai_watcher, "compose_owner_message",
-                                        return_value=("Привіт! Буду о сьомій.", "")):
+                                        return_value=("Привіт! Буду о сьомій.", "", "")):
             out = self.say("tell him I'll be there at seven", iron=True)
         self.assertIn("Привіт! Буду о сьомій.", self.sent[0][0])
         self.assertIn("you typed: tell him I'll be there at seven", out)
@@ -98,9 +107,25 @@ class SayTests(unittest.TestCase):
         c.assert_not_called()
         self.assertIn("exactly these words", self.sent[0][0])
 
+    def test_a_declined_note_is_not_sent_at_all(self):
+        # The note carried a question to the agent as well as a message, so
+        # sending it as typed would have pushed the aside into their chat.
+        with unittest.mock.patch.object(
+                friend_ai_watcher, "compose_owner_message",
+                return_value=(None, "", "the third question is about residency.")):
+            with self.assertRaises(SystemExit) as caught:
+                self.say("ask him about it (agent: which paragraph?)", iron=True)
+        said = self.printed
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(self.sent, [])
+        wadraft.drafts.add.assert_not_called()
+        self.assertIn("Not sent", said)
+        self.assertIn("the third question is about residency.", said)
+        self.assertIn("--raw", said)
+
     def test_a_failed_composer_still_sends_the_note(self):
         with unittest.mock.patch.object(friend_ai_watcher, "compose_owner_message",
-                                        return_value=(None, "the composing call timed out")):
+                                        return_value=(None, "the composing call timed out", "")):
             out = self.say("say hello", iron=True)
         self.assertIn("say hello", self.sent[0][0])
         self.assertIn("Sent as you typed it", out)
@@ -108,20 +133,20 @@ class SayTests(unittest.TestCase):
 
     def test_the_pinned_language_is_named_to_the_composer(self):
         with unittest.mock.patch.object(friend_ai_watcher, "compose_owner_message",
-                                        return_value=("ok", "")) as c:
+                                        return_value=("ok", "", "")) as c:
             self.say("hello", iron=True)
         self.assertEqual(c.call_args.kwargs["language"], "Ukrainian")
 
     def test_an_auto_language_chat_leaves_it_to_the_conversation(self):
         self.chat.lang = "auto"
         with unittest.mock.patch.object(friend_ai_watcher, "compose_owner_message",
-                                        return_value=("ok", "")) as c:
+                                        return_value=("ok", "", "")) as c:
             self.say("hello", iron=True)
         self.assertEqual(c.call_args.kwargs["language"], "")
 
     def test_the_draft_record_keeps_what_was_typed(self):
         with unittest.mock.patch.object(friend_ai_watcher, "compose_owner_message",
-                                        return_value=("Привіт!", "")):
+                                        return_value=("Привіт!", "", "")):
             self.say("say hi to him", iron=True)
         trigger = wadraft.drafts.add.call_args.kwargs["trigger"]
         self.assertIn("say hi to him", trigger["excerpt"])
@@ -167,10 +192,10 @@ class ComposeTests(unittest.TestCase):
     def test_the_composed_message_comes_back_clean(self):
         with self.run_claude({"result": "Привіт! Буду о сьомій.",
                               "total_cost_usd": 0.01}) as run:
-            text, why = friend_ai_watcher.compose_owner_message(
+            text, why, aside = friend_ai_watcher.compose_owner_message(
                 self.roster, self.chat, "I'll be there at seven", language="Ukrainian")
         self.assertEqual(text, "Привіт! Буду о сьомій.")
-        self.assertEqual(why, "")
+        self.assertEqual((why, aside), ("", ""))
         prompt = run.call_args.kwargs["input"]
         self.assertIn("I'll be there at seven", prompt)
         self.assertIn("Write it in Ukrainian", prompt)
@@ -185,23 +210,45 @@ class ComposeTests(unittest.TestCase):
 
     def test_a_tag_the_model_signed_itself_with_is_dropped(self):
         with self.run_claude({"result": "[ші] Привіт"}):
-            text, _why = friend_ai_watcher.compose_owner_message(
+            text, _why, _aside = friend_ai_watcher.compose_owner_message(
                 self.roster, self.chat, "hi")
         self.assertEqual(text, "Привіт")
 
     def test_skip_is_not_a_message(self):
         with self.run_claude({"result": "SKIP"}):
-            text, why = friend_ai_watcher.compose_owner_message(
+            text, why, aside = friend_ai_watcher.compose_owner_message(
                 self.roster, self.chat, "what did he say yesterday?")
         self.assertIsNone(text)
-        self.assertIn("message", why)
+        # A decline is not a failure: the caller must tell them apart, since
+        # one falls back to sending and the other must not.
+        self.assertEqual(why, "")
+        self.assertIn("message", aside)
+
+    def test_the_line_after_skip_is_the_answer_to_the_aside(self):
+        with self.run_claude({"result": "SKIP -- the third question is about "
+                                        "the paragraph on residency."}):
+            text, why, aside = friend_ai_watcher.compose_owner_message(
+                self.roster, self.chat, "ask him -- (agent: which paragraph?)")
+        self.assertIsNone(text)
+        self.assertEqual(why, "")
+        self.assertEqual(aside, "the third question is about the paragraph "
+                                "on residency.")
+
+    def test_an_empty_answer_is_a_broken_call_not_a_decline(self):
+        with self.run_claude({"result": "   "}):
+            text, why, aside = friend_ai_watcher.compose_owner_message(
+                self.roster, self.chat, "hi")
+        self.assertIsNone(text)
+        self.assertEqual(aside, "")
+        self.assertIn("empty", why)
 
     def test_a_failed_call_says_so_rather_than_returning_nothing(self):
         with self.run_claude({"is_error": True, "result": "overloaded"}):
-            text, why = friend_ai_watcher.compose_owner_message(
+            text, why, aside = friend_ai_watcher.compose_owner_message(
                 self.roster, self.chat, "hi")
         self.assertIsNone(text)
         self.assertIn("overloaded", why)
+        self.assertEqual(aside, "")
 
     def test_the_charge_is_billed_to_the_chat(self):
         with self.run_claude({"result": "ok", "total_cost_usd": 0.02}):

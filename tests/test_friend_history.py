@@ -11,12 +11,16 @@ transcript built from a single chat shows questions with no antecedent.
 
 import os
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("WHATSAPP_FRIENDS_LOG",
+                       os.path.join(tempfile.gettempdir(), "friend_ai_watcher_test.log"))
 
 import friends  # noqa: E402
 import friend_ai_watcher as watcher  # noqa: E402

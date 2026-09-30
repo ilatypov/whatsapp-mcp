@@ -27,8 +27,10 @@ the transcript sits under the recording where both sides can read it, and the
 other party sees what they are about to be answered about. That happens in the
 poll loop, not in the turn that answers, so a message held behind a waiting
 draft and a message an autopilot chat answers unattended are both transcribed;
-and the draft notice quotes the words as `they said (voice): …` instead of
-leaving the trigger blank, which is what a voice note used to do. A note in
+the words are put under a note once and only once — a rewound cursor, a
+restart, or two watchers reading one chat find the echo already there and say
+nothing — and the draft notice quotes the words as `they said (voice): …`
+instead of leaving the trigger blank, which is what a voice note used to do. A note in
 the owner's own chat keeps the `[claude] [voice] ` tag instead, so the
 self-chat watcher skips it. `WHATSAPP_FRIENDS_TRANSCRIPTS=0` turns the echo
 off.
@@ -271,6 +273,21 @@ pending draft to retry rather than nothing at all.
 
 `--quote` quotes their last message in that chat, `--attach` sends a file
 with it (an offer handle or a path), `--draft` queues it for the user to approve instead of sending now.
+
+When *you* are the one who needs something asked -- a date only that person
+knows, a document only they have, a question the user wants put to them -- the
+invocation is fixed, and both flags are required:
+
+```
+wadraft say <name> --draft --raw [--attach <offer|path>] "text"
+```
+
+`--draft` because a message written by a turn nobody is watching does not go
+into somebody's chat under the user's name on its own: say in your reply that
+it is waiting and what it says, and let them run `send`. `--raw` because
+otherwise the composing pass rewrites the question you worded on purpose, and
+refuses it outright if any of it reads like an aside. Their answer comes back
+later as a draft, not in your turn, so end the turn on having asked.
 The language and the `[ai]` tag are chosen the same way a drafted reply's
 are -- do not write either into the text. The text is unquoted: everything
 after the name is the message, so a sentence with an apostrophe in it needs
@@ -282,8 +299,17 @@ briefing and history its drafts are written against, so a note typed in
 English reaches a Ukrainian chat in Ukrainian, in the register that chat is
 already using and under whatever the briefing says about writing to this
 person. It adds nothing the note does not say and looks nothing up. Both the
-typed words and the sent ones are printed, and a composing call that fails
-or declines sends the note as typed with the reason said out loud.
+typed words and the sent ones are printed, and a composing call that breaks
+-- a timeout, an overload -- sends the note as typed with the reason said
+out loud.
+
+A note it *declines* is different and nothing is sent or queued. That is a
+note that was not wholly a message to the other person: a question put to
+the agent, an instruction, an aside in brackets. Sending such a note as
+typed would push the aside into their chat, so instead the command exits
+having sent nothing, and prints the agent's one line back -- the answer, if
+the aside was a question. `--raw` sends it as typed if that is really what
+was wanted.
 
 That is the default because most notes reaching this desk are rough ones -- dictated in a hurry, in a language the chat is not held in. Pass `--raw` when the user gave you the exact sentence they want sent, or when you wrote it yourself in the chat's language: you are that agent already, and a second pass only risks wording that was already right. `WHATSAPP_SAY_IRON=0` turns the default off for good.
 
@@ -346,9 +372,19 @@ not answer in the group; that is the user's call to make.
 
 `wadraft mode <name> auto` puts a 1:1 on autopilot: every message worth
 answering is answered without review. Say plainly what that means when the
-user turns it on, and that a group cannot have it. `wadraft mode <name>
-draft` turns it back off; `off` keeps the chat watched for context but
-silent.
+user turns it on. `wadraft mode <name> draft` turns it back off; `off` keeps
+the chat watched for context but silent.
+
+A group is refused, with one exception. A wrong draft costs the user a
+glance; a wrong unreviewed message is read by everyone in the room, including
+whoever it is about. So `wadraft mode <group> auto` refuses unless that
+group's roster entry already carries `"group_auto": true`, and **no wadraft
+command sets that flag** — it is a hand edit of `friends.json`. If the user
+asks for a group on autopilot, say that, and do not reach for another way
+round it: the refusal is the feature. Both are needed, so `wadraft mode
+<group> draft` still stops a room that has the flag, and a room granted the
+flag but left on draft shows as `group auto allowed` in `wadraft chats`,
+against `group auto: on` for one that is using it.
 
 A chat on autopilot still records what it sent — `wadraft drafts --all
 --chat <name>` shows those with a ✓, which is how "what has it been telling
@@ -363,6 +399,18 @@ that person's number so `who` can find them later.
 
 New chats start on draft, and the watcher picks them up on its next poll —
 no restart.
+
+## Grants and persona — carried, not live
+
+A roster entry can also hold `grants` (capability names such as `calendar`,
+`ticketmaster`, `mail`, `history`, `attach` — see `wa_watcher_common.
+GRANT_TOOLS`) and `persona` (a name in `personas/`, without the `.md`). Both
+are optional and neither does anything yet: the friend watcher does not read
+them or grant extra tools from them. They exist so the roster file can carry
+the family watcher's abilities chat by chat once a later change wires them
+up — until then they are inert, and `wadraft chats` only prints a line for
+one that is set. The third field of that group, `group_auto`, is live: see
+Autopilot above.
 
 ## One person, two WhatsApp identities
 

@@ -5,7 +5,8 @@
     "",
     "mode:  off   watched for context, never answered",
     "       draft an answer is written and queued for review (default)",
-    "       auto  the answer is sent straight through -- 1:1 chats only",
+    "       auto  the answer is sent straight through -- 1:1 chats,",
+    "             or a group carrying group_auto (see below)",
     "lang:  auto  read off the conversation (ru / uk / en are detected)",
     "       ru    pin it -- the reply is tagged [ии], [ші], [ai], ...",
     "aliases: what you call the chat when you type at the self-chat.",
@@ -14,7 +15,18 @@
     "         read as one conversation (WhatsApp gives the same friend a",
     "         second @lid identity), and `wadraft mode` moves them together.",
     "people:  which numbers are whom, so `wadraft who <name>` can find",
-    "         their latest message across chats and their 1:1."
+    "         their latest message across chats and their 1:1.",
+    "",
+    "grants and persona are optional and still inert -- nothing reads",
+    "them yet (see wa_watcher_common.GRANT_TOOLS). group_auto is read.",
+    "grants:     capability names from GRANT_TOOLS this chat may someday",
+    "            be given, e.g. [\"calendar\", \"mail\", \"attach\"].",
+    "persona:    a file in personas/, named without its .md, e.g. \"fam\".",
+    "group_auto: lets a *group* answer itself, which is otherwise refused",
+    "            outright. Both this and mode:auto are needed, and nothing",
+    "            in bin/wadraft sets this one -- edit the file by hand, so",
+    "            a stray message from a phone cannot make a room reply",
+    "            unreviewed. See the \"Family\" entry below."
   ],
   "chats": {
     "0000000000000@s.whatsapp.net": {
@@ -25,6 +37,26 @@
       "aliases": ["аня"],
       "notes": "old university friend, writes in Ukrainian",
       "person": "Anna"
+    },
+    "000000000000001@g.us": {
+      "label": "Family",
+      "kind": "group",
+      "mode": "auto",
+      "lang": "en",
+      "aliases": ["fam"],
+      "notes": "the owner's own household -- answers unattended",
+      "grants": ["calendar", "ticketmaster", "mail", "history", "attach"],
+      "persona": "fam",
+      "group_auto": true
+    },
+    "000000000000002@g.us": {
+      "label": "Household",
+      "kind": "group",
+      "mode": "draft",
+      "lang": "en",
+      "aliases": [],
+      "notes": "granted the flag but left on draft -- it is a permission",
+      "group_auto": true
     },
     "00000000000000@lid": {
       "label": "Anna-lid",

@@ -53,7 +53,7 @@ exactly two routes:
 ATTACH: /abs/path/to/file        the direct watcher, to the owner only
 ATTACH-GIF: /abs/path/clip.mp4   short, silent -- plays as a GIF
 wadraft attach <draft> <offer>   then: wadraft send <draft>
-wadraft say <name> "..." --attach <offer|path>
+wadraft say <name> --draft --raw --attach <offer|path> "..."
 ```
 
 Anywhere else, name the file and stop -- see *Offering* below.
@@ -89,8 +89,12 @@ touching the other:
 ```
 ~/whatsapp-mcp/bin/wadraft offers vz --last  the newest file the vz lane made
 ~/whatsapp-mcp/bin/wadraft attach d7 lane:vz put it on a draft
-~/whatsapp-mcp/bin/wadraft say Anna "..." --attach lane:vz
+~/whatsapp-mcp/bin/wadraft say Anna --draft --raw --attach lane:vz "..."
 ```
+
+An agent writing that line itself keeps `--draft --raw`: the message waits in
+the queue for the owner, in the words it was written in, since a composing
+pass would otherwise rewrite them or refuse the note as an aside.
 
 `lane:<prefix>` is a standing reference rather than a handle: it means whatever
 that lane offered last, so it stays right when the lane offers a second file.

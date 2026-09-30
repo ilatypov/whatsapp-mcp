@@ -18,6 +18,9 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+
+os.environ.setdefault("WHATSAPP_FRIENDS_LOG",
+                       os.path.join(tempfile.gettempdir(), "friend_ai_watcher_test.log"))
 os.environ.setdefault("WHATSAPP_SELF_CHAT_JID", "test@s.whatsapp.net")
 
 TOOLS = os.path.join(ROOT, "attachment_tools")

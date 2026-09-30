@@ -99,6 +99,64 @@ class ChatsTests(unittest.TestCase):
         roster.people["Gone Away"] = friends.Person("Gone Away")
         self.assertIn("Gone Away: no watched chat", run(roster))
 
+    def test_plain_chat_shows_nothing_new(self):
+        # roster_with() carries no grants/persona/group_auto on any of its
+        # chats -- today's output must be exactly what it was before those
+        # fields existed.
+        lines = run(roster_with(note=""))
+        for word in ("grants:", "persona:", "group auto"):
+            self.assertFalse(any(word in l for l in lines), (word, lines))
+
+
+class GrantsDisplayTests(unittest.TestCase):
+    """`grants` and `persona` are inert -- see friends.py -- but `wadraft
+    chats` still has to show them when a chat carries one, and show nothing
+    extra when it does not. `group_auto` is read, so it prints as the
+    permission it is, and as "on" once the mode is using it."""
+
+    def roster_with_capability_fields(self):
+        roster = friends.Roster(path=None)
+        roster.chats = {
+            "1@lid": friends.FriendChat(
+                "1@lid", label="Fam", kind="group", mode="draft",
+                grants=["calendar", "mail"], persona="fam", group_auto=True),
+            "2@lid": friends.FriendChat("2@lid", label="Plain", kind="dm"),
+        }
+        return roster
+
+    def test_a_chat_with_all_three_shows_all_three(self):
+        lines = run(self.roster_with_capability_fields())
+        self.assertIn("  grants: calendar,mail", lines)
+        self.assertIn("  persona: fam", lines)
+        self.assertIn("  group auto allowed", lines)
+
+    def test_a_plain_chat_shows_none_of_them(self):
+        lines = run(self.roster_with_capability_fields())
+        # "Plain" is the second chat block -- everything from its label to
+        # the next chat's label (or the end).
+        start = lines.index("Plain")
+        block = lines[start:]
+        for word in ("grants:", "persona:", "group auto"):
+            self.assertFalse(any(word in l for l in block), (word, block))
+
+    def test_a_room_using_the_flag_says_so(self):
+        roster = self.roster_with_capability_fields()
+        roster.chats["1@lid"].mode = "auto"
+        lines = run(roster)
+        self.assertIn("  group auto: on", lines)
+        self.assertFalse(any("group auto allowed" in l for l in lines), lines)
+        # The mode column has to agree -- a room answering unattended must
+        # not read as "draft" two lines above "group auto: on".
+        self.assertTrue(any("AUTOPILOT" in l for l in lines), lines)
+
+    def test_lines_stay_within_the_phone_width(self):
+        roster = self.roster_with_capability_fields()
+        for line in run(roster):
+            self.assertLessEqual(len(line), 40, line)
+        roster.chats["1@lid"].mode = "auto"
+        for line in run(roster):
+            self.assertLessEqual(len(line), 40, line)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+os.environ.setdefault("WHATSAPP_FRIENDS_LOG",
+                       os.path.join(tempfile.gettempdir(), "friend_ai_watcher_test.log"))
+
 os.environ.setdefault("WHATSAPP_DIRECT_CHAT_JID", "self@s.whatsapp.net")
 
 import drafts  # noqa: E402
@@ -64,6 +67,7 @@ class EchoTests(unittest.TestCase):
             "language_samples": lambda chat, extra=(): list(extra),
             "download_media": lambda mid, jid: {"success": True, "path": "/tmp/a.ogg"},
             "describe_media": lambda *a, **k: f'transcript: "{SAID}"',
+            "transcript_already_echoed": lambda jid, mid: False,
         }.items():
             p = unittest.mock.patch.object(w, name, fn)
             p.start()
@@ -110,6 +114,15 @@ class EchoTests(unittest.TestCase):
                                   lang="en")
         self.assertEqual(w.echo_transcript(None, auto, voice_row()), SAID)
         self.assertEqual(self.sent[0][0], "b@lid")
+
+    def test_words_already_under_the_note_are_not_said_twice(self):
+        # A redraft rewinds the cursor and the same row is read again; while a
+        # chat is handed from one watcher to another, both read it at once.
+        with unittest.mock.patch.object(w, "transcript_already_echoed",
+                                        lambda jid, mid: True):
+            self.assertEqual(w.echo_transcript(None, self.chat, voice_row()),
+                             SAID)
+        self.assertEqual(self.sent, [])
 
     def test_a_download_that_fails_costs_nothing_and_says_nothing(self):
         with unittest.mock.patch.object(

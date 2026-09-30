@@ -10,10 +10,12 @@ in a temporary directory, so a test never depends on who this machine
 happens to be talking to.
 """
 
+import io
 import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -175,6 +177,141 @@ class RosterTests(unittest.TestCase):
         self.assertEqual([p.name for p in roster.find_people("аня")], ["Anna"])
         self.assertEqual([p.name for p in roster.find_people("380951525525")], ["Anna"])
         self.assertEqual(roster.find_people("bob"), [])
+
+
+class GrantsPersonaGroupAutoTests(unittest.TestCase):
+    """The three fields this landing adds to a roster chat -- grants,
+    persona, group_auto. None of them change what the watcher does; what is
+    pinned here is that an absent field reads back as today's value, a
+    present and valid one round-trips, and a bad one is refused at load
+    time in favour of that same safe default -- one field at a time, never
+    the whole roster."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_absent_fields_are_exactly_todays_defaults(self):
+        path = write_roster(self.tmp, {"chats": {"a@lid": {"label": "A"}}})
+        chat = friends.load_roster(path).chats["a@lid"]
+        self.assertEqual(chat.grants, [])
+        self.assertEqual(chat.persona, "")
+        self.assertIs(chat.group_auto, False)
+
+    def test_valid_values_round_trip(self):
+        path = write_roster(self.tmp, {"chats": {"a@lid": {
+            "label": "A", "grants": ["calendar", "attach"],
+            "persona": "fam", "group_auto": True}}})
+        chat = friends.load_roster(path).chats["a@lid"]
+        self.assertEqual(chat.grants, ["calendar", "attach"])
+        self.assertEqual(chat.persona, "fam")
+        self.assertIs(chat.group_auto, True)
+
+    def test_a_non_list_grants_falls_back_and_logs(self):
+        path = write_roster(self.tmp, {"chats": {
+            "a@lid": {"label": "A", "grants": "calendar"}}})
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            chat = friends.load_roster(path).chats["a@lid"]
+        self.assertEqual(chat.grants, [])
+        self.assertIn("a@lid", err.getvalue())
+        self.assertIn("grants", err.getvalue())
+
+    def test_an_unknown_grant_name_falls_back_and_logs(self):
+        path = write_roster(self.tmp, {"chats": {
+            "a@lid": {"label": "A", "grants": ["calendar", "nonsense"]}}})
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            chat = friends.load_roster(path).chats["a@lid"]
+        # The whole field falls back, not just the bad entry -- a chat
+        # never ends up with a grant list nobody actually wrote.
+        self.assertEqual(chat.grants, [])
+        self.assertIn("nonsense", err.getvalue())
+
+    def test_attach_alone_is_a_valid_grants_list(self):
+        # "attach" grants no tool, but it is a real capability -- it must
+        # not be treated as an unknown name and refused.
+        path = write_roster(self.tmp, {"chats": {
+            "a@lid": {"label": "A", "grants": ["attach"]}}})
+        chat = friends.load_roster(path).chats["a@lid"]
+        self.assertEqual(chat.grants, ["attach"])
+
+    def test_a_slash_in_persona_falls_back_and_logs(self):
+        path = write_roster(self.tmp, {"chats": {
+            "a@lid": {"label": "A", "persona": "../etc/passwd"}}})
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            chat = friends.load_roster(path).chats["a@lid"]
+        self.assertEqual(chat.persona, "")
+        self.assertIn("a@lid", err.getvalue())
+
+    def test_a_dot_in_persona_falls_back(self):
+        path = write_roster(self.tmp, {"chats": {
+            "a@lid": {"label": "A", "persona": "fam.md"}}})
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            chat = friends.load_roster(path).chats["a@lid"]
+        self.assertEqual(chat.persona, "")
+
+    def test_a_bare_slug_persona_is_kept(self):
+        path = write_roster(self.tmp, {"chats": {
+            "a@lid": {"label": "A", "persona": "family-chat_2"}}})
+        chat = friends.load_roster(path).chats["a@lid"]
+        self.assertEqual(chat.persona, "family-chat_2")
+
+    def test_a_non_bool_group_auto_falls_back_and_logs(self):
+        for bad in ("yes", 1, "true"):
+            path = write_roster(self.tmp, {"chats": {
+                "a@lid": {"label": "A", "group_auto": bad}}})
+            with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                chat = friends.load_roster(path).chats["a@lid"]
+            self.assertIs(chat.group_auto, False, bad)
+            self.assertIn("a@lid", err.getvalue())
+
+    def test_group_auto_plus_auto_mode_is_the_one_room_exception(self):
+        path = write_roster(self.tmp, {"chats": {
+            "g@g.us": {"label": "Fam", "kind": "group", "mode": "auto",
+                       "group_auto": True}}})
+        chat = friends.load_roster(path).chats["g@g.us"]
+        self.assertTrue(chat.group_auto)
+        self.assertTrue(chat.may_autopilot)
+
+    def test_group_auto_alone_answers_nothing(self):
+        # The flag is a standing permission, not a mode: a room granted it
+        # and left on draft still only ever queues.
+        for mode in ("draft", "off"):
+            chat = friends.FriendChat("g@g.us", kind="group", mode=mode,
+                                      group_auto=True)
+            self.assertFalse(chat.may_autopilot, mode)
+
+    def test_auto_mode_alone_still_refuses_a_room(self):
+        chat = friends.FriendChat("g@g.us", kind="group", mode="auto")
+        self.assertFalse(chat.may_autopilot)
+
+    def test_group_auto_does_not_reach_a_dm(self):
+        # Nothing about the flag should change a 1:1, in either direction.
+        for flag in (True, False):
+            self.assertTrue(friends.FriendChat(
+                "a@lid", kind="dm", mode="auto", group_auto=flag).may_autopilot)
+            self.assertFalse(friends.FriendChat(
+                "a@lid", kind="dm", mode="draft", group_auto=flag).may_autopilot)
+
+    def test_the_flag_survives_a_roster_rewrite(self):
+        # bin/wadraft rewrites the whole file on any edit, so a hand-granted
+        # flag has to come back out of to_json -- losing it silently would
+        # turn the family group off at the next `wadraft lang`.
+        path = write_roster(self.tmp, {"chats": {
+            "g@g.us": {"label": "Fam", "kind": "group", "mode": "auto",
+                       "group_auto": True}}})
+        roster = friends.load_roster(path)
+        roster.save()
+        again = friends.load_roster(path).chats["g@g.us"]
+        self.assertTrue(again.group_auto)
+        self.assertTrue(again.may_autopilot)
+
+    def test_one_bad_chat_does_not_take_down_the_roster(self):
+        path = write_roster(self.tmp, {"chats": {
+            "a@lid": {"label": "A", "grants": "oops"},
+            "b@lid": {"label": "B", "grants": ["mail"]}}})
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            roster = friends.load_roster(path)
+        self.assertEqual(roster.chats["a@lid"].grants, [])
+        self.assertEqual(roster.chats["b@lid"].grants, ["mail"])
 
 
 if __name__ == "__main__":

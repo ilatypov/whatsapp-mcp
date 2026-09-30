@@ -46,6 +46,7 @@ from wa_watcher_common import (
     VOICE_RULES,
     DB_PATH,
     describe_media,
+    transcript_already_echoed,
     transcript_text,
     download_media,
     edit_message,
@@ -562,6 +563,9 @@ def echo_transcript(msg_id, media_type):
     if len(body) > TRANSCRIPT_LIMIT:
         body = body[:TRANSCRIPT_LIMIT - 1] + "\u2026"
     log(f"Transcript [{msg_id}]: {body[:200]}")
+    if transcript_already_echoed(CHAT_JID, msg_id):
+        # Said once already -- see transcript_already_echoed.
+        return text
     try:
         sent = send_reply(f'{VOICE_MARK} "{body}"', reply_to_message_id=msg_id)
         if isinstance(sent, dict) and sent.get("message_id"):

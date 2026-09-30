@@ -85,6 +85,7 @@ from wa_watcher_common import (
     ride_instructions,
     transit_home_note,
     describe_media,
+    transcript_already_echoed,
     transcript_text,
     whisper_vocab,
     download_media,
@@ -707,10 +708,9 @@ DRAFTS_RULE = (
     "Reach for the database only for what wadraft has no subcommand for -- "
     "searching far back, a chat nobody watches -- and take the JID from "
     "`wadraft chats` or `wadraft who` when you do, rather than matching "
-    "names in SQL yourself. `wadraft say <name> \"text\"` is how you write "
-    "into one of those chats without a draft to answer -- it queues the "
-    "message and sends it in one step, so the queue still records what went "
-    "out. The user has the same command without you: a message they prefix "
+    "names in SQL yourself. Writing into one of those chats when there is "
+    "no draft to answer is `wadraft say`, which has exactly one form -- "
+    "the paragraph below. The user has the same command without you: a message they prefix "
     "\"" + lanes.WADRAFT_PREFIX + ":\" is run as a wadraft command line "
     "directly by the watcher, no model involved -- so if what they want is "
     "one command, it is fair to answer with the line to type rather than "
@@ -718,6 +718,36 @@ DRAFTS_RULE = (
     "help` is how the user reads the same page without you. "
 )
 
+
+# Asking somebody else a question on the user's behalf. Sometimes the answer
+# is in another person's head -- a date only they know, a file only they have
+# -- and their own chat is the only way to it. Two flags carry the whole
+# policy, and a turn that leaves either off does real damage. Without --draft
+# a message written by a turn nobody is watching goes straight into somebody's
+# chat over the user's name. Without --raw the note is put through that chat's
+# own composing agent first, which was built for a line the user dictated in a
+# hurry and is wrong for a question an agent worded on purpose: it rewrites
+# the words, and a note that reads partly as an aside it refuses outright,
+# printing the refusal where the asking turn never looks.
+ASK_A_FRIEND_RULE = (
+    "Asking one of those people a question is sometimes the only way to "
+    "answer the user -- a date only that person knows, a document only they "
+    "have, something the user wants put to them. You can do it, in their own "
+    "chat, and the command has one form: `" + WADRAFT_BIN + " say <name> --draft "
+    "--raw \"text\"`, with `--attach <offer|path>` before the text when a "
+    "file goes with it. Never leave either flag off. `--draft` queues the "
+    "message for the user instead of sending it, because a question going "
+    "into somebody's chat under their name is theirs to send: say in your "
+    "reply that it is waiting and what it says, and let them run `wadraft "
+    "send`. `--raw` keeps the words you chose -- without it the note is "
+    "rewritten by that chat's own composing agent, which also refuses "
+    "anything that reads like an aside to it, so an omitted `--raw` is how a "
+    "carefully worded question arrives in different words or never arrives "
+    "at all. Their answer will not reach you this turn: it comes back later "
+    "as a draft the user reads, so end the turn on having asked rather than "
+    "waiting for it. `" + WADRAFT_BIN + " who <name>` is how to check the name "
+    "names a watched chat before you write to it. "
+)
 
 # Every local command here is documented -- in a skill, in this prompt, or in
 # its own usage line -- and each refuses a bad invocation cheaply and says
@@ -747,7 +777,7 @@ def direct_system_prompt(with_mcp=False):
     replacements are."""
     return SYSTEM_PROMPT_BASE + "\n" + (
         DIRECT_WITH_MCP_RULE if with_mcp else DIRECT_NO_MCP_RULE) + DRAFTS_RULE \
-        + OPTIMISTIC_CLI_RULE
+        + ASK_A_FRIEND_RULE + OPTIMISTIC_CLI_RULE
 
 
 def lane_system_prompt(lane):
@@ -764,6 +794,7 @@ def lane_system_prompt(lane):
         + ATTACH_INSTRUCTIONS
         + " "
         + LANE_GENERATED_FILE_RULE
+        + ASK_A_FRIEND_RULE
         + OPTIMISTIC_CLI_RULE
     )
 
@@ -1340,6 +1371,9 @@ def echo_transcript(msg_id, media_type, filename, tag,
         body = body[:TRANSCRIPT_LIMIT - 1] + "\u2026"
     log(f"Transcript [{msg_id}] ({filename or 'unnamed'}) -> "
         f"{tag.strip() or lanes.DIRECT_PREFIX}: {body[:200]}")
+    if transcript_already_echoed(CHAT_JID, msg_id):
+        # Said once already -- see transcript_already_echoed.
+        return text
     try:
         # Quoting the recording, so the words sit under the audio they came
         # from however many lanes have spoken since.

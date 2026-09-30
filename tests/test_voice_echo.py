@@ -55,13 +55,15 @@ class Sent:
 
 def echo(tag="[o] ", desc='transcript: "call the office"', lane=None,
          media_type="audio", transcripts=True, download=None,
-         describe=None, sent=None):
+         describe=None, sent=None, already=False):
     """Run echo_transcript against fakes, returning (words, sent)."""
     sent = sent if sent is not None else Sent()
     download = download or (lambda msg_id, jid: {"success": True,
                                                  "path": "/tmp/note.ogg"})
     describe = describe or (lambda *a, **k: desc)
     with unittest.mock.patch.object(watcher, "TRANSCRIPTS", transcripts), \
+            unittest.mock.patch.object(watcher, "transcript_already_echoed",
+                                       lambda jid, mid: already), \
             unittest.mock.patch.object(watcher, "download_media", download), \
             unittest.mock.patch.object(watcher, "describe_media", describe), \
             unittest.mock.patch.object(watcher, "send_reply", sent), \
@@ -332,9 +334,11 @@ class FamilyEchoTest(unittest.TestCase):
         family._echo_ids.clear()
 
     def echo(self, desc='transcript: "we are on the 7:40"', msg_id="m1",
-             sent=None):
+             sent=None, already=False):
         sent = sent if sent is not None else Sent()
-        with unittest.mock.patch.object(family, "download_media",
+        with unittest.mock.patch.object(family, "transcript_already_echoed",
+                                        lambda jid, mid: already), \
+                unittest.mock.patch.object(family, "download_media",
                                         lambda *a: {"success": True,
                                                     "path": "/tmp/n.ogg"}), \
                 unittest.mock.patch.object(family, "describe_media",
@@ -389,12 +393,101 @@ class FamilyEchoTest(unittest.TestCase):
                 unittest.mock.patch.object(family, "download_media", boom):
             self.assertEqual(family.echo_transcript("m1", "audio"), "")
 
+    def test_the_words_already_under_the_note_are_not_said_again(self):
+        # Another watcher, or this one before a restart, has said them.
+        words, sent = self.echo(already=True)
+        self.assertEqual(sent.calls, [])
+        self.assertEqual(words, "we are on the 7:40")
+
     def test_a_photo_is_not_a_voice_note(self):
         def boom(*a, **k):
             raise AssertionError("downloaded a photo for the transcript echo")
         with unittest.mock.patch.object(family, "download_media", boom):
             self.assertEqual(family.echo_transcript("m1", "image"), "")
 
+
+class AlreadyEchoedTest(unittest.TestCase):
+    """transcript_already_echoed: the chat itself is the record of what has
+    been said, so the same words are never put under a note twice."""
+
+    def store(self, rows):
+        """A messages table holding `rows` -- see the columns below."""
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "messages.db")
+        con = sqlite3.connect(path)
+        con.execute("create table messages (id text, chat_jid text, "
+                    "content text, is_from_me integer, "
+                    "quoted_message_id text)")
+        con.executemany("insert into messages values (?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+        return path
+
+    def asked(self, rows, chat="c@g.us", note="note1"):
+        with unittest.mock.patch.object(wa_watcher_common, "DB_PATH",
+                                        self.store(rows)):
+            return wa_watcher_common.transcript_already_echoed(chat, note)
+
+    def test_our_own_transcript_under_the_note_is_the_record(self):
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertTrue(self.asked([
+            ("e1", "c@g.us", f'{mark} "call the office"', 1, "note1"),
+        ]))
+
+    def test_a_tagged_transcript_counts_the_same(self):
+        # The friend watcher signs an echo in the chat's own language.
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertTrue(self.asked([
+            ("e1", "c@g.us", f'[\u0418\u0418] {mark} "\u0434\u0430"', 1, "note1"),
+        ]))
+
+    def test_an_ordinary_answer_to_the_note_is_not_a_transcript(self):
+        self.assertFalse(self.asked([
+            ("a1", "c@g.us", "I called them, it is booked", 1, "note1"),
+        ]))
+
+    def test_somebody_elses_microphone_emoji_is_not_ours(self):
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertFalse(self.asked([
+            ("x1", "c@g.us", f"{mark}", 0, "note1"),
+        ]))
+
+    def test_a_transcript_of_another_note_does_not_count(self):
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertFalse(self.asked([
+            ("e1", "c@g.us", f'{mark} "something else"', 1, "note2"),
+        ]))
+
+    def test_a_transcript_in_another_chat_does_not_count(self):
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertFalse(self.asked([
+            ("e1", "other@g.us", f'{mark} "call the office"', 1, "note1"),
+        ]))
+
+    def test_no_message_id_is_nothing_to_look_up(self):
+        self.assertFalse(self.asked([], note=None))
+
+    def test_a_store_without_the_column_is_not_an_error(self):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "messages.db")
+        con = sqlite3.connect(path)
+        con.execute("create table messages (id text, chat_jid text)")
+        con.commit()
+        con.close()
+        with unittest.mock.patch.object(wa_watcher_common, "DB_PATH", path):
+            self.assertFalse(
+                wa_watcher_common.transcript_already_echoed("c@g.us", "note1"))
+
+
+class EchoOnceTest(unittest.TestCase):
+    """A note whose words are already in the chat is not echoed again --
+    a rewound cursor, a restart, or two watchers on one chat."""
+
+    def test_the_direct_lane_says_it_once(self):
+        words, sent = echo(already=True)
+        self.assertEqual(sent.calls, [])
+        # Still the words, so the turn that follows reads what was said.
+        self.assertEqual(words, "call the office")
 
 
 if __name__ == "__main__":

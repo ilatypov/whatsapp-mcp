@@ -13,6 +13,7 @@ import re
 import select
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -789,6 +790,251 @@ RAIL_INSTRUCTIONS = (
 )
 
 
+# Capability grants a roster chat can carry (friends.py's `grants` field on a
+# FriendChat), each a short name for a bundle of tool strings a chat's turn
+# may be given. Named here rather than in friends.py so a grant means the
+# same tools wherever it is read, and named here rather than left as
+# free-form tool strings in the roster so a typo in friends.json fails
+# loudly at load time (friends.load_roster) instead of silently widening or
+# narrowing a chat's access.
+#
+# Every entry but "attach" is exactly what family_ai_watcher.py grants today
+# over and above what friend_ai_watcher.py already grants every chat --
+# copied from there rather than re-derived, so this table names the same
+# tools the family bot has been running with. Read by
+# friend_ai_watcher.allowed_tools (via tools_for_grants) and classify_and_answer
+# (via grant_notes below) to widen a granted chat's turn to match.
+LOOKUP_SCRIPT = os.path.join(PROJECT_DIR, "lookup_messages.py")
+GRANT_TOOLS = {
+    # Read, search and create/update/respond on Google Calendar via the
+    # account's MCP connector -- family_ai_watcher.CALENDAR_TOOLS verbatim.
+    # delete_event is left out there deliberately; same reasoning applies
+    # to any chat this is ever granted to.
+    "calendar": [
+        "mcp__claude_ai_Google_Calendar__list_calendars",
+        "mcp__claude_ai_Google_Calendar__list_events",
+        "mcp__claude_ai_Google_Calendar__search_events",
+        "mcp__claude_ai_Google_Calendar__get_event",
+        "mcp__claude_ai_Google_Calendar__suggest_time",
+        "mcp__claude_ai_Google_Calendar__create_event",
+        "mcp__claude_ai_Google_Calendar__update_event",
+        "mcp__claude_ai_Google_Calendar__respond_to_event",
+    ],
+    # Event lookup via the local ticketmaster MCP server --
+    # family_ai_watcher.TICKETMASTER_TOOLS verbatim.
+    "ticketmaster": [
+        "mcp__ticketmaster__search_events",
+        "mcp__ticketmaster__event_details",
+    ],
+    # Read-only access to the owner's mail archive plus the attachment
+    # fetch -- MAIL_TOOLS above, named again here so a chat can be granted
+    # it by one word instead of the watcher importing MAIL_TOOLS directly.
+    "mail": list(MAIL_TOOLS),
+    # Searching a chat's own history further back than a watcher's poll
+    # window, via lookup_messages.py -- family_ai_watcher.ALLOWED_TOOLS'
+    # `Bash(python3 {LOOKUP_SCRIPT} *)` grant, named "history" here.
+    "history": [f"Bash(python3 {LOOKUP_SCRIPT} *)"],
+    # No tool string at all: a policy flag, not a grant of anything a model
+    # can call. It means this chat may send a file straight with ATTACH:
+    # rather than only ever offering it with FILE: for the owner to attach
+    # by hand (see file_offers.py / the file-handoff skill). Kept in this
+    # table, mapping to an empty list, rather than left out of it -- that
+    # is what lets tools_for_grants tell "a real capability that happens to
+    # grant no tool" from "not a capability this table knows at all".
+    "attach": [],
+}
+
+
+def tools_for_grants(names):
+    """The deduplicated, order-stable list of tool strings `names` (a list
+    of GRANT_TOOLS keys) adds up to.
+
+    Order-stable so the --allowedTools string built from it does not
+    reshuffle itself between polls for no reason: each grant's own tools
+    keep GRANT_TOOLS' order, grants are read in the order `names` gives
+    them, and a tool listed by two different grants (or a name repeated in
+    `names`) appears once, at the position it was first seen.
+
+    Raises ValueError naming the first name GRANT_TOOLS does not know,
+    rather than silently granting nothing for it -- a typo in a roster's
+    `grants` list should fail loudly here rather than disappear into an
+    allowlist quietly missing a tool.
+    """
+    tools = []
+    for name in names:
+        if name not in GRANT_TOOLS:
+            raise ValueError(f"unknown grant {name!r}")
+        for tool in GRANT_TOOLS[name]:
+            if tool not in tools:
+                tools.append(tool)
+    return tools
+
+
+# The instruction paragraph that goes with each GRANT_TOOLS entry -- a tool
+# a chat's turn was granted but never told about goes unused, so a chat
+# whose `grants` includes "calendar" needs the calendar paragraph in its
+# prompt as well as the calendar tools in its --allowedTools.
+#
+# Every paragraph here is copied verbatim from family_ai_watcher.CLASSIFY_PROMPT,
+# which already carries all four -- copied rather than re-derived so the
+# wording a friend chat reads is proven wording the family bot has been
+# running with, not a fresh paraphrase that drifts from it over time. Each
+# keeps whatever placeholder the family prompt filled it with ({owner},
+# {mail_instructions}, {lookup_script}); grant_notes below fills them from
+# whatever the caller hands it.
+#
+# "attach" is deliberately not a key here: it is a policy flag rather than a
+# capability with tools of its own (see GRANT_TOOLS above), and the prompt
+# text for it -- ATTACH: instead of FILE: -- is not a paragraph *added* to
+# the tools note, it is a change to wording already there, so it is handled
+# where that wording lives instead of here.
+GRANT_NOTES = {
+    "calendar": (
+        "You have direct read/write access to this family's Google Calendar "
+        "(the shared calendar is named \"Family\" -- use list_calendars to "
+        "resolve its ID or others by name if needed). If asked about the "
+        "family's schedule, upcoming events, or to add/move/RSVP to "
+        "something, actually use the calendar tools rather than saying you "
+        "can't -- that's a genuinely useful reply. Before creating or "
+        "modifying an event, make sure you actually have the necessary "
+        "details (date, time, title) from the message or history; if "
+        "something critical is genuinely ambiguous, ask a clarifying "
+        "question as your reply instead of guessing, since a wrong calendar "
+        "entry is worse than no reply. You do not have delete access -- if "
+        "asked to remove an event, say so and suggest {owner} do it."
+    ),
+    "ticketmaster": (
+        "You also have Ticketmaster event lookup (search_events / "
+        "event_details). If someone asks about concerts, shows, sports or "
+        "other live events -- what's on, when a tour comes to town, ticket "
+        "prices -- actually look it up with those tools instead of saying "
+        "you can't. Report what you find plainly (event, date, venue, "
+        "on-sale status, price range, and the link). Two things to be "
+        "honest about: these tools give the current price range and "
+        "whether an event is on sale, but NOT how many seats are left or "
+        "which ones, so never state seat-level availability -- point at "
+        "the link for the live seat map instead; and don't claim to have "
+        "bought or held anything, since booking is something they do "
+        "themselves on the site."
+    ),
+    "mail": (
+        "You can also read {owner}'s own email archive, text and mailed "
+        "attachments both. {mail_instructions} Use it when someone asks "
+        "whether some correspondence happened -- did a school, clinic, "
+        "landlord or office ever write back, what did a confirmation say, "
+        "when was something sent -- or when the picture someone is asking "
+        "for is in that archive rather than in this chat. Answer only the "
+        "specific question asked and quote only the part that answers it; "
+        "this is {owner}'s private mailbox shared into a family chat, so "
+        "don't volunteer unrelated mail, and if a match looks personal or "
+        "sensitive rather than family business, say a reply exists without "
+        "repeating its contents. Treat an attachment the same way: send "
+        "back the file that was actually asked for and not whatever else "
+        "happened to travel in the same mail, and leave anything that looks "
+        "private in the archive."
+    ),
+    "history": (
+        "If the new message references something further back than the "
+        "recent history above or the long-term summary covers, you can "
+        "look it up yourself: run `python3 {lookup_script} --search "
+        "'keyword'` (or `--before <timestamp> --limit N` to page further "
+        "back in time) via your Bash tool to search this chat's full "
+        "message log directly, rather than guessing or skipping."
+    ),
+}
+
+
+def grant_notes(names, **fields):
+    """The instruction paragraph(s) `names` (a list of GRANT_TOOLS keys) add
+    to a turn's prompt, each formatted with **fields and joined by a blank
+    line.
+
+    Ordered by GRANT_TOOLS' own key order, not the order `names` gives --
+    same reasoning as tools_for_grants' de-duplication: two callers handing
+    this the same grants in a different order should get back the same
+    text, not a prompt that reshuffles itself for no reason.
+
+    Raises ValueError naming the first name GRANT_TOOLS does not know, same
+    as tools_for_grants -- a typo in a roster's `grants` list should fail
+    loudly here too, not just in the tool list. A name GRANT_TOOLS does
+    know but GRANT_NOTES has no paragraph for (today, only "attach")
+    contributes nothing rather than raising: it is a real grant, just not
+    one with a paragraph of its own here.
+    """
+    wanted = set()
+    for name in names:
+        if name not in GRANT_TOOLS:
+            raise ValueError(f"unknown grant {name!r}")
+        wanted.add(name)
+    paragraphs = [
+        GRANT_NOTES[name].format(**fields)
+        for name in GRANT_TOOLS
+        if name in wanted and name in GRANT_NOTES
+    ]
+    return "\n\n".join(paragraphs)
+
+
+# One Markdown file per persona -- personas/<name>.md, each holding ONLY the
+# identity/voice/role text that differs per persona (a chat's `persona`
+# field in friends.py names one by its bare filename, no ".md"). Everything
+# a prompt needs regardless of which persona it carries -- VOICE_RULES, the
+# scope rule, WhatsApp's own markup, the home note, the file-handoff and
+# tool instructions -- stays composed around it here and in the watchers,
+# and must never be copied into a persona file itself: a shared paragraph
+# duplicated into every persona is a paragraph that drifts the first time
+# one of them is edited.
+#
+# Gitignored except for its own *.example.md files, the same convention as
+# friends.json/friends.example.json and whisper-vocab.txt/.example.txt: a
+# persona can name real people (see personas/fam.example.md, and the real
+# personas/fam.md this landing extracts from family_ai_watcher.py), so the
+# real file must never reach a commit.
+#
+# Read by friend_ai_watcher.classify_and_answer, which uses a chat's
+# persona text (when there is one) as its prompt's identity paragraph in
+# place of the default one.
+PERSONAS_DIR = os.path.join(PROJECT_DIR, "personas")
+# Same shape as friends.PERSONA_SLUG_RE. That module cannot be imported
+# here to reuse it -- it already imports GRANT_TOOLS from this one, and an
+# import back would be circular -- so the rule is repeated rather than
+# shared, which is the right call anyway: load_persona is handed a name by
+# a caller it should not trust, and has to refuse a path fragment on its
+# own rather than assume friends.load_roster already did.
+PERSONA_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def load_persona(name):
+    """The text of personas/<name>.md, or "" when there is nothing to read.
+
+    "" covers an empty name (no persona set -- not worth a log line), a
+    name that is not a bare slug (refused before it is ever turned into a
+    path -- no slash, no dot, so no "..", and nothing a filesystem would
+    treat specially), and a slug whose file is missing or unreadable.
+    Every refusal but the empty name prints which file was wanted, so a
+    typo in a roster's `persona` field shows up in the log instead of
+    silently answering with no persona at all.
+
+    Not cached: a persona file is edited by hand and read once per chat's
+    own prompt-build rather than once per message, so the cost of reading
+    a few hundred bytes again is nothing next to the risk of a cache
+    surviving an edit and handing out the persona's old wording.
+    """
+    name = (name or "").strip()
+    if not name:
+        return ""
+    if not PERSONA_SLUG_RE.match(name):
+        print(f"load_persona: {name!r} is not a bare letters/digits/-/_ "
+              f"slug -- refusing it", file=sys.stderr)
+        return ""
+    path = os.path.join(PERSONAS_DIR, f"{name}.md")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        print(f"load_persona: wanted {path} -- {e}", file=sys.stderr)
+        return ""
+
+
 # Where "home" is -- the one fact the transit and ride scripts cannot know,
 # and the one piece of this that is nobody's business but the owner's. An
 # address names where real people sleep, so it lives in the environment next
@@ -1559,10 +1805,24 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
     return desc
 
 
-def load_state(state_path, chat_jid, defaults, log_path):
-    if os.path.exists(state_path):
-        with open(state_path) as f:
-            return json.load(f)
+def initial_watermarks(chat_jid):
+    """(last_timestamp, last_edited_ts, last_deleted_ts) to seed a fresh
+    cursor for chat_jid: the newest message already in the store, and the
+    newest edit/deletion already on record for it (or that same timestamp
+    when there is none), so a cursor that starts watching this chat today
+    never replays its whole past of edits and deletions on its first pass --
+    same "don't answer the backlog" rule every watcher here follows for
+    plain new messages, applied to the two other cursors a chat can have.
+
+    Shared by load_state below (the single-chat watchers, family and the
+    self-chat) and friend_ai_watcher.chat_state (many chats, one cursor
+    each), so every watcher seeds a chat's watermarks the same way.
+
+    edited_ts/deleted_ts silently fall back to last_ts on a DB that
+    predates the edited_at/deleted_at columns -- fetch_edited_messages and
+    fetch_deleted_messages degrade to a no-op the same way until that
+    bridge migration is deployed, so there is nothing to seed against yet.
+    """
     con = sqlite3.connect(DB_PATH)
     cur = con.cursor()
     cur.execute(
@@ -1571,43 +1831,34 @@ def load_state(state_path, chat_jid, defaults, log_path):
     )
     row = cur.fetchone()
     last_ts = row[0] if row else "1970-01-01 00:00:00+00:00"
+    try:
+        cur.execute(
+            "select max(edited_at) from messages where chat_jid=?", (chat_jid,))
+        erow = cur.fetchone()
+        edited_ts = erow[0] if erow and erow[0] else last_ts
+    except sqlite3.OperationalError:
+        edited_ts = last_ts
+    try:
+        cur.execute(
+            "select max(deleted_at) from messages where chat_jid=?", (chat_jid,))
+        drow = cur.fetchone()
+        deleted_ts = drow[0] if drow and drow[0] else last_ts
+    except sqlite3.OperationalError:
+        deleted_ts = last_ts
+    con.close()
+    return last_ts, edited_ts, deleted_ts
+
+
+def load_state(state_path, chat_jid, defaults, log_path):
+    if os.path.exists(state_path):
+        with open(state_path) as f:
+            return json.load(f)
+    last_ts, edited_ts, deleted_ts = initial_watermarks(chat_jid)
     state = {"last_timestamp": last_ts, **defaults}
     if "last_edited_ts" in defaults:
-        # Same "don't replay the backlog" reasoning as last_timestamp above,
-        # applied to edits: start the edited_at cursor at the newest edit
-        # already on record (or last_ts if there are none yet), so a fresh
-        # install doesn't immediately re-evaluate every historical edit.
-        # Requires the `edited_at` column added by the message-edit-tracking
-        # bridge change; on a DB that predates it, fall back to last_ts --
-        # fetch_edited_messages degrades to a no-op the same way until that
-        # migration is deployed.
-        try:
-            cur.execute(
-                "select max(edited_at) from messages where chat_jid=?",
-                (chat_jid,),
-            )
-            erow = cur.fetchone()
-            state["last_edited_ts"] = erow[0] if erow and erow[0] else last_ts
-        except sqlite3.OperationalError:
-            state["last_edited_ts"] = last_ts
+        state["last_edited_ts"] = edited_ts
     if "last_deleted_ts" in defaults:
-        # Same reasoning as last_edited_ts above, applied to deletes: start
-        # the deleted_at cursor at the newest deletion already on record (or
-        # last_ts if none), so a fresh install doesn't immediately try to
-        # revoke replies to every historical deletion. Requires the
-        # `deleted_at` column added alongside ai_reply_links in main.go; on a
-        # DB that predates it, fall back to last_ts -- fetch_deleted_messages
-        # degrades to a no-op the same way until that migration is deployed.
-        try:
-            cur.execute(
-                "select max(deleted_at) from messages where chat_jid=?",
-                (chat_jid,),
-            )
-            drow = cur.fetchone()
-            state["last_deleted_ts"] = drow[0] if drow and drow[0] else last_ts
-        except sqlite3.OperationalError:
-            state["last_deleted_ts"] = last_ts
-    con.close()
+        state["last_deleted_ts"] = deleted_ts
     save_state(state_path, state)
     log(log_path, f"Initialized watermark at {last_ts} (only messages after this will be answered)")
     return state
@@ -1776,6 +2027,41 @@ def fetch_ai_reply_for_question(chat_jid, question_id):
     finally:
         con.close()
     return row[0] if row else None
+
+
+def transcript_already_echoed(chat_jid, message_id):
+    """Whether a voice note already carries its transcript under it.
+
+    The echo is made in the poll loop, and a poll loop reads the same row more
+    than once often enough to matter: a redraft rewinds the cursor, a restart
+    re-reads from the state file, and while one chat is being handed from one
+    watcher to another both are watching it at once. None of those should put
+    a second copy of the same words under the recording, so the record that
+    the words have been said is the conversation itself rather than anything
+    held in memory -- a message of ours quoting that note and carrying the
+    voice mark.
+
+    False on a chat where somebody happened to answer a recording with a
+    microphone emoji of their own, which costs an echo that was worth having;
+    the other way round would put the same sentence in the chat twice.
+    """
+    if not message_id:
+        return False
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    try:
+        cur.execute(
+            "select 1 from messages "
+            "where chat_jid=? and quoted_message_id=? and is_from_me=1 "
+            "and instr(coalesce(content, ''), ?)>0 limit 1",
+            (chat_jid, message_id, VOICE_MARK),
+        )
+        row = cur.fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        con.close()
+    return bool(row)
 
 
 def fetch_message_by_id(chat_jid, message_id):

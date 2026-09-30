@@ -8,7 +8,8 @@
     wadraft unwatch <name>         stop
     wadraft brief <name>           the briefing read off its recent history
     wadraft briefs [--merge]       every memory, one per person; --merge folds strays
-    wadraft mode <name> <mode>     off | draft | auto  (auto is 1:1 only)
+    wadraft mode <name> <mode>     off | draft | auto  (auto: 1:1, or a
+                                   group hand-granted group_auto)
     wadraft lang <name> <code>     auto | ru | uk | en | ...
     wadraft person <name> ...      record who a number belongs to
     wadraft link <name> <chat>...  these chats are one human (histories merge)
@@ -144,6 +145,17 @@ def cmd_chats(args, roster):
             print(f"  {chat.person} ({same.index(chat.jid) + 1} of {len(same)})")
         if chat.aliases:
             print(f"  aka {', '.join(chat.aliases)}")
+        if chat.grants:
+            print(f"  grants: {','.join(chat.grants)}")
+        if chat.persona:
+            print(f"  persona: {chat.persona}")
+        # The flag is a standing permission, and the mode above says whether
+        # it is being used -- so a room granted it but left on draft prints
+        # the grant rather than nothing, which is how the owner sees that one
+        # `wadraft mode` away is an unattended room.
+        if chat.group_auto:
+            print("  group auto: on" if chat.may_autopilot
+                  else "  group auto allowed")
         if waiting.get(chat.jid):
             print(f"  {waiting[chat.jid]} waiting")
         if chat.notes:
@@ -215,6 +227,10 @@ def cmd_watch(args, roster):
         label = args.label or friend_lookup.address_book().get(jid) or jid
     kind = args.kind or ("dm" if friend_lookup.is_dm(jid) else "group")
     mode = args.mode or "draft"
+    # No group_auto check here, and no flag to set: a chat being watched for
+    # the first time has no roster entry yet, so the hand-granted exception
+    # cannot apply to it. Watch it as draft, grant the flag in the file, then
+    # `wadraft mode <it> auto`.
     if mode == "auto" and kind == "group":
         die("Autopilot is refused for groups -- everyone in the room reads a "
             "wrong answer before it can be pulled back. Watch it as draft.")
@@ -375,11 +391,19 @@ def cmd_mode(args, roster):
     # One person's two identities are one conversation, so they get one mode:
     # leaving the second on draft answers half of what they write and queues
     # the other half, which reads as the bot ignoring them at random.
+    #
+    # A group is left out of an `auto` sweep unless it was hand-granted
+    # group_auto in the roster file -- see friends.FriendChat.group_auto. This
+    # command never sets that flag, only reads it, so autopilot for a room
+    # cannot be turned on from the phone.
     targets = [c for c in roster.identity_chats(chat)
-               if not (args.mode == "auto" and c.kind == "group")]
-    if args.mode == "auto" and chat.kind == "group":
+               if not (args.mode == "auto" and c.kind == "group"
+                       and not c.group_auto)]
+    if args.mode == "auto" and chat.kind == "group" and not chat.group_auto:
         die(f"{chat.label} is a group -- autopilot is refused there. It stays "
-            f"on {chat.mode}.")
+            f"on {chat.mode}. A room that really should answer itself needs "
+            f'"group_auto": true added to its entry in the roster file by '
+            f"hand.")
     for c in targets:
         c.mode = args.mode
     roster.save()
@@ -387,6 +411,13 @@ def cmd_mode(args, roster):
     if args.mode == "auto":
         print(f"{names} on AUTOPILOT -- replies go straight to the chat, "
               f"unreviewed. Turn it off with: wadraft mode {chat.label} draft")
+        # Worth saying out loud rather than leaving to be inferred from the
+        # roster line: in a room an unreviewed reply is read by everyone in
+        # it, including whoever it is about.
+        rooms = [c.label for c in targets if c.kind == "group"]
+        if rooms:
+            print(f"  {', '.join(rooms)} is a group -- everyone in it reads "
+                  f"those replies.")
     elif args.mode == "off":
         print(f"{names} off -- still watched for context, never answered.")
     else:
@@ -967,11 +998,20 @@ def cmd_say(args, roster):
     waiting = drafts.pending(chat.jid)
     typed, note = text, ""
     if args.iron and not args.raw:
-        composed, why = friend_ai_watcher.compose_owner_message(
+        composed, why, aside = friend_ai_watcher.compose_owner_message(
             roster, chat, text,
             language=friends.LANG_NAMES.get(chat.lang, "") if chat.lang != "auto" else "")
         if composed:
             text = composed
+        elif aside:
+            # The model read the note as not wholly a message -- a question
+            # put to it, an instruction. Sending it as typed would push the
+            # aside into the other person's chat, which is the one outcome
+            # worse than clumsy wording, so nothing goes and nothing is
+            # queued. Its line comes back here instead.
+            die(f"Not sent to {chat.label} -- {aside}\n"
+                f"you typed: {text}\n"
+                f"`wadraft say {args.target} --raw <text>` sends it as typed.")
         else:
             # An unpolished message is a smaller loss than none: the note goes
             # as typed, and the failure is said out loud rather than swallowed.
