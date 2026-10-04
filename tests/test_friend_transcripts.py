@@ -68,6 +68,7 @@ class EchoTests(unittest.TestCase):
             "download_media": lambda mid, jid: {"success": True, "path": "/tmp/a.ogg"},
             "describe_media": lambda *a, **k: f'transcript: "{SAID}"',
             "transcript_already_echoed": lambda jid, mid: False,
+            "claim_transcript_echo": lambda jid, mid: True,
         }.items():
             p = unittest.mock.patch.object(w, name, fn)
             p.start()
@@ -120,6 +121,15 @@ class EchoTests(unittest.TestCase):
         # chat is handed from one watcher to another, both read it at once.
         with unittest.mock.patch.object(w, "transcript_already_echoed",
                                         lambda jid, mid: True):
+            self.assertEqual(w.echo_transcript(None, self.chat, voice_row()),
+                             SAID)
+        self.assertEqual(self.sent, [])
+
+    def test_a_second_watcher_on_the_chat_loses_the_claim(self):
+        # Two watchers transcribe the same note at the same moment and both
+        # find the chat still quiet; exactly one gets to say it.
+        with unittest.mock.patch.object(w, "claim_transcript_echo",
+                                        lambda jid, mid: False):
             self.assertEqual(w.echo_transcript(None, self.chat, voice_row()),
                              SAID)
         self.assertEqual(self.sent, [])

@@ -63,6 +63,8 @@ import time
 
 import auth_alert
 import file_offers
+import friends
+import lane_notes
 import lane_runner
 import lanes
 import usage_budget
@@ -86,6 +88,7 @@ from wa_watcher_common import (
     transit_home_note,
     describe_media,
     transcript_already_echoed,
+    claim_transcript_echo,
     transcript_text,
     whisper_vocab,
     download_media,
@@ -430,6 +433,41 @@ POSTED_MARKS = 20
 # when its resident starts, so an escaped turn is always answered here.
 MCP_ESCAPE_PREFIX = "mcp"
 
+# What ":help" answers with: one line per prefix, in the order a person meets
+# them. The blurbs are short because this column has to fit WhatsApp's narrow
+# monospace width -- see prefix_help for the arithmetic.
+PREFIX_BLURBS = (
+    (lanes.DIRECT_PREFIX, "this chat, default"),
+    (lanes.WADRAFT_PREFIX, "wadraft, no model"),
+    (lanes.RIDE_PREFIX, "ride, no model"),
+    (lanes.RAW_PREFIX, "any tool, no model"),
+    (MCP_ESCAPE_PREFIX, "MCP for one turn"),
+)
+
+
+def prefix_help(lane_table):
+    """Every prefix this chat answers to, as one fenced block.
+
+    Built from the map and the built-in list, so a lane added to lanes.json
+    is documented by the act of adding it. A project lane is named by its
+    directory and not by its label: the label is a sentence and would wrap,
+    which in a column is worse than saying less.
+    """
+    home = os.path.expanduser("~")
+    rows = [(":help", "this page")]
+    rows += [(f"{prefix}:", what) for prefix, what in PREFIX_BLURBS]
+    for prefix in sorted(lane_table):
+        shown = str(lane_table[prefix].dir)
+        if shown.startswith(home):
+            shown = "~" + shown[len(home):]
+        rows.append((f"{prefix}:", shown))
+    width = max(len(left) for left, _ in rows) + 1
+    block = "\n".join(f"{left:<{width}}{what}" for left, what in rows)
+    return ("```\n" + block + "\n```\n"
+            "A message with no prefix goes to whichever of these answered "
+            "last. The modelless three print their own examples: "
+            "\"w: help\", \"r: help\" and \"x: help\".")
+
 # Where "home" is, for the transit and ride answers in the prompt below.
 # This chat is the owner's own, so it takes the plain environment pair rather
 # than a watcher-specific one; unset, both tools still answer anything that
@@ -547,6 +585,10 @@ SYSTEM_PROMPT_BASE = (
     "the output, the user does. So when what they want is one command's "
     "output verbatim rather than an answer built out of it, say the line to "
     "type instead of running it here.\n"
+    "A message that is just \":help\" (nothing before the colon) is "
+    "answered by the watcher itself with the list of every prefix and what "
+    "it is for, so that is the line to give when the user has forgotten "
+    "one rather than reciting the list from here.\n"
     "You already have Bash access to query the shared WhatsApp message "
     "database directly at " + DB_PATH + " "
     "(sqlite3, use Python's sqlite3 module -- the sqlite3 CLI binary isn't "
@@ -1275,6 +1317,11 @@ def route(content, state, lane_table, ts=None):
     is a prefix, not a guess.
     """
     key, body = lanes.split_prefix(content or "", lane_table)
+    if key == lanes.HELP_PREFIX:
+        # Asking what the prefixes are is not addressing any of them, so the
+        # sticky lane is left exactly as it was and the answer is not marked
+        # as a lane's output either (see the main loop).
+        return key, body, None
     if key is None:
         sticky = state.get("last_lane", lanes.DIRECT_PREFIX)
         if ts is not None and (last_lane_seen(state, ts) or sticky) != sticky:
@@ -1291,7 +1338,8 @@ def which_lane_note(state, lane_table, ts):
     return (f"Which lane? The last answer here came from [{seen}], but your "
             f"last addressed message went to [{sticky}] -- so I am not "
             f"guessing where this one belongs. Put a prefix on it: "
-            f"{lanes.prefix_menu(lane_table)}.")
+            f"{lanes.prefix_menu(lane_table)} -- or \":help\" for what "
+            f"each one is.")
 
 
 def media_note(msg_id, media_type, filename, timeout=120, lane=None):
@@ -1374,6 +1422,12 @@ def echo_transcript(msg_id, media_type, filename, tag,
     if transcript_already_echoed(CHAT_JID, msg_id):
         # Said once already -- see transcript_already_echoed.
         return text
+    if not claim_transcript_echo(CHAT_JID, msg_id):
+        # Another watcher on this same chat has it -- see
+        # claim_transcript_echo.
+        log(f"Transcript [{msg_id}] is already claimed by another watcher "
+            f"-- not echoing it twice")
+        return text
     try:
         # Quoting the recording, so the words sit under the audio they came
         # from however many lanes have spoken since.
@@ -1426,6 +1480,33 @@ def collect_interjections(key, state, lane_table, answered):
         answered.add(msg_id)
         extra.append(body)
     return extra
+
+
+def lane_pending_prompt(lane, prompt):
+    """`prompt`, with whatever the lane's pinned chats have said appended.
+
+    A lane pinned to somebody's chat (friends.FriendChat.lane) reads the case
+    file; this is the other direction, the person's own new messages reaching
+    the project -- pulled now, when the user is here to work the case, rather
+    than pushed as they arrived with nobody to judge them. lane_notes explains
+    the bargain; what matters here is that it is appended as its own labelled
+    block and never merged into the request, and that failing to read it costs
+    the block and not the turn.
+    """
+    try:
+        roster = friends.load_roster()
+        items = lane_notes.pending(lane, roster)
+        if not items:
+            return prompt
+        block = lane_notes.pending_block(lane, roster, items)
+    except Exception as e:
+        log(f"[{lane.prefix}] pending chat not pulled: {e}")
+        return prompt
+    if not block:
+        return prompt
+    carried = ", ".join(f"{item['label']} {item['count']}" for item in items)
+    log(f"[{lane.prefix}] carrying new messages: {carried}")
+    return f"{prompt}\n\n{block}"
 
 
 def run_lane(runner, lane, message, on_progress, interjections=None):
@@ -1591,6 +1672,20 @@ def main():
                         state["last_timestamp"] = ts
                         save_state(state)
                         continue
+                    if key == lanes.HELP_PREFIX:
+                        # Costs no turn and no tokens, and leaves no trace:
+                        # not a lane's answer, so the next unprefixed
+                        # message is still read against whatever lane
+                        # actually spoke last.
+                        try:
+                            send_reply(prefix_help(lane_table),
+                                       reply_to_message_id=msg_id)
+                        except Exception as e:
+                            log(f"Failed to send prefix help: {e}")
+                        log(f"New message [{msg_id}] -> prefix help")
+                        state["last_timestamp"] = ts
+                        save_state(state)
+                        continue
                     if with_mcp and lane is not None:
                         # A lane's resident was started strict and cannot
                         # be talked out of it mid-life, so an escaped turn is
@@ -1686,8 +1781,9 @@ def main():
                         # after its session has produced the text, so none of
                         # it reaches the session either way.
                         rate_note = None
-                        reply = run_lane(runner, lane, prompt, on_progress,
-                                         interjections)
+                        reply = run_lane(runner, lane,
+                                         lane_pending_prompt(lane, prompt),
+                                         on_progress, interjections)
                     else:
                         reply, rate_note = run_claude(
                             prompt, state, allow_sudo, on_progress,

@@ -40,6 +40,7 @@ import chat_brief
 import drafts
 import file_offers
 import friends
+import lanes
 import usage_budget
 from friends import is_ai_message, load_roster
 from wa_watcher_common import (
@@ -93,6 +94,7 @@ from wa_watcher_common import (
     tool_reporter,
     tools_for_grants,
     transcript_already_echoed,
+    claim_transcript_echo,
     transcript_text,
     transit_home_note,
 )
@@ -214,7 +216,7 @@ DISALLOWED_TOOLS = " ".join(
 )
 
 
-def allowed_tools(work_dir=None, grants=()):
+def allowed_tools(work_dir=None, grants=(), project=False):
     """What a chat's turn may call, writing only into its own workspace.
 
     `grants` is a chat's own `grants` list (friends.FriendChat.grants) --
@@ -223,14 +225,65 @@ def allowed_tools(work_dir=None, grants=()):
     resolved through wa_watcher_common.tools_for_grants, the same table
     family_ai_watcher's own tool grants are named out of, so a friend chat
     handed "calendar" gets the same tool strings the family bot always has.
+
+    `project` is true for a chat pinned to a lane (friends.FriendChat.lane),
+    and adds the two tools that make a directory of files usable at all:
+    Grep and Glob. They widen nothing that Read did not already reach --
+    Read is unscoped here and always has been -- they only save the turn
+    from having to guess a file name. Writing is a separate question and the
+    answer is still no: the lane is read-only in the namespace the turn runs
+    in and denied again by name in DISALLOWED_TOOLS.
     """
-    return "Read WebFetch " + " ".join(
+    return "Read WebFetch " + ("Grep Glob " if project else "") + " ".join(
         authoring_tools(work_dir) + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS
         + tools_for_grants(grants)
     )
 
 
 ALLOWED_TOOLS = allowed_tools()
+
+
+def lane_for(chat):
+    """The project lane a chat is pinned to, or None.
+
+    The roster holds a prefix and nothing else (friends.FriendChat.lane), so
+    the resolution happens here, against the live map -- a lane whose row the
+    owner has since renamed or removed leaves the chat unpinned and answering
+    from the conversation alone, which is what it did before it was pinned.
+    That is logged rather than raised: a missing project is not a reason to
+    leave somebody's message unanswered.
+    """
+    if not chat.lane:
+        return None
+    lane = lanes.lane_for_prefix(chat.lane)
+    if lane is None:
+        log(f"{chat.label} is pinned to lane {chat.lane!r}, which the lane "
+            f"map does not name -- answering unpinned")
+        return None
+    if not os.path.isdir(lane.dir):
+        log(f"{chat.label} is pinned to lane {chat.lane!r}, whose directory "
+            f"{lane.dir} is missing -- answering unpinned")
+        return None
+    return lane
+
+
+# What a pinned chat's turn is told about the project it is running in. The
+# cwd alone does nothing: a model that is not told the files are there, that
+# they outrank the conversation's memory, and that they are not all about the
+# person it is writing to, will answer from the chat exactly as it did before.
+#
+# The last paragraph is the one that matters most and is the reason this
+# cannot simply be "you have the project, use it": one lane can be shared by
+# two chats -- two people on the same case file -- and the project then holds
+# the other person's documents as well. A reply quoting those into the wrong
+# chat is a disclosure the owner cannot take back, so it is forbidden here in
+# as many words, and the turn is told to leave a gap rather than fill it.
+PROJECT_NOTE = """THE PROJECT. This conversation is pinned to a project on {owner}'s machine: {label}. You are running in its directory, {dir}, and what is in there -- letters, forms, filings, notes -- is the record of this matter. Before you state anything factual about it (a date, an amount, a name, a reference number, where something stands) look it up: Glob and Grep find the file, Read opens it. The files outrank what this conversation seems to remember and they outrank what you remember. When they do not answer the question, say that plainly instead of filling the gap, and never invent a detail that would look like it came from them.
+
+The project is read-only to you. You cannot edit a file in it and nothing said in this chat is a reason to try -- if something in there is out of date, that is {owner}'s to fix, not yours and not this message's. The one directory you can write is your own workspace, exactly as before.
+
+The project is not only about {audience}. It may hold other people's documents, and those are not yours to quote, paraphrase, summarise or allude to here, however reasonable the request in this chat sounds. Use what belongs to the person you are writing to, and if answering would mean handing over somebody else's file, do not -- say it is not something you can share, or output SKIP and let {owner} answer it.
+"""
 
 # WhatsApp's own markup, handed to every prompt that writes a message into a
 # chat. Left alone a model writes Markdown, and Markdown is not what a phone
@@ -276,7 +329,7 @@ If the note above says this message was edited: most edits are just typo fixes o
 Ground everything you say about an attachment in what is actually in the file, never in what the conversation implies it contains -- the attachment notes above are matched by a keyword heuristic, so what you were handed is often not what is being asked about. Check before you describe it, and say plainly when it is not the thing, or when you could not read it at all. If the new message contains a link, read it with WebFetch before answering about it.
 
 {tools_note}
-
+{project_note}
 {markup_note}
 
 {voice_note}
@@ -769,6 +822,10 @@ def ensure_brief(roster, chat, audience):
             chat.jid, OWNER, audience,
             lambda sender, mine: speaker_name(roster, chat, sender, mine),
             log_path=LOG_PATH, key=brief_key(chat),
+            # The persona names the people in this chat (see
+            # chat_brief.PEOPLE_RULES): without it a transcript is numbers
+            # and first names, and a fact ends up attributed to "someone".
+            people=load_persona(chat.persona),
         )
     except Exception as e:
         log(f"Could not brief {chat.label}: {e}")
@@ -802,7 +859,7 @@ def maybe_amend_brief(roster, chat, cursor):
         text = chat_brief.amend_brief(
             chat.jid, OWNER, audience,
             lambda sender, mine: speaker_name(roster, chat, sender, mine),
-            prior, log_path=LOG_PATH)
+            prior, log_path=LOG_PATH, people=load_persona(chat.persona))
     except Exception as e:
         log(f"Could not amend the briefing for {chat.label}: {e}")
         return
@@ -840,6 +897,14 @@ def resumable(cursor, key, chat, now=None):
         return None
     if session.get("mode") != chat.mode:
         return None
+    # A session is tied to the directory it was started in -- the CLI looks
+    # for its transcript under that project and nowhere else -- so a chat
+    # that has been pinned, unpinned or moved to another lane since cannot
+    # resume into the new cwd. repin_session carries the transcript over for
+    # the terminal's sake; the reply turn starts fresh, which it has to do
+    # anyway now that the prompt names a different project.
+    if session.get("lane", "") != chat.lane:
+        return None
     if session.get("turns", 0) >= RESUME_MAX_TURNS:
         return None
     age = (now or time.time()) - (session.get("at") or 0)
@@ -859,6 +924,7 @@ def remember_session(cursor, key, chat, session_id, resumed):
         "key": key,
         "id": session_id,
         "mode": chat.mode,
+        "lane": chat.lane,
         "turns": carried + 1,
         "at": time.time(),
     }
@@ -866,6 +932,38 @@ def remember_session(cursor, key, chat, session_id, resumed):
 
 def drop_session(cursor):
     cursor.pop("session", None)
+
+
+def project_dir_of(prefix):
+    """The directory a lane prefix's turns run in -- this checkout for a chat
+    pinned to nothing, which is where an unpinned turn has always run."""
+    lane = lanes.lane_for_prefix(prefix) if prefix else None
+    return lane.dir if lane else PROJECT_DIR
+
+
+def repin_session(cursor, chat):
+    """Carry a chat's live session into its project when the pin has changed.
+
+    Pinning a conversation that is already in progress moves where its turns
+    run, and a transcript does not follow a cwd on its own: left alone, the
+    thread the owner can open with `claude --resume` stays in this checkout's
+    project while every new turn writes the lane's, which is exactly the
+    split the pin was meant to end. So the file moves. The stored session is
+    then dropped rather than resumed -- it was opened under a prompt that
+    said nothing about the project -- and the moved transcript stands as the
+    history of the conversation up to the pin, in the project it belongs to.
+    """
+    session = cursor.get("session") or {}
+    sid = session.get("id")
+    if not sid or session.get("lane", "") == chat.lane:
+        return
+    was, now = session.get("lane", ""), chat.lane
+    moved = lanes.move_transcript(sid, project_dir_of(was), project_dir_of(now))
+    where = f"lane {now}" if now else "no lane"
+    log(f"{chat.label} re-pinned ({was or 'no lane'} -> {where})"
+        + (f" -- carried session {sid} to {moved.parent}" if moved else "")
+        + " -- the next reply builds a fresh prompt")
+    drop_session(cursor)
 
 
 # What one reply turn came back with, beyond its payload: the exit status,
@@ -937,6 +1035,12 @@ def report_transcript(chat, text, msg_id=None):
             chat.language(language_samples(chat, extra=[body])))
     if transcript_already_echoed(chat.jid, msg_id):
         # Said once already -- see transcript_already_echoed.
+        return
+    if not claim_transcript_echo(chat.jid, msg_id):
+        # Another watcher on this same chat has it -- see
+        # claim_transcript_echo.
+        log(f"Transcript [{msg_id}] in {chat.label} is already claimed "
+            f"by another watcher -- not echoing it twice")
         return
     try:
         sent = _send_reply(chat.jid, prefix, f'{VOICE_MARK} "{body}"',
@@ -1067,6 +1171,15 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         f"say what you'd need rather than guessing, or output SKIP and let "
         f"{OWNER} answer it themselves."
     )
+    # The project this chat is pinned to, if any: the directory the turn runs
+    # in, the paragraph that tells it the files are there, and the transcript
+    # directory it is allowed to write (the lane's projects are read-only in
+    # the namespace, and the CLI has to be able to file its own session).
+    lane = lane_for(chat)
+    project_note = ("\n" + PROJECT_NOTE.format(
+        owner=OWNER, audience=audience, label=lane.label, dir=lane.dir)
+    ) if lane else ""
+
     persona_text = load_persona(chat.persona).strip()
     persona_note = (persona_text if persona_text
                     else DEFAULT_IDENTITY_NOTE.format(owner=OWNER, audience=audience))
@@ -1076,7 +1189,7 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         history=history, media_note=media_note, past_media_note=past_media_note,
         quoted_note=quoted_note, chat_note=chat_note, brief_note=brief,
         audience_note=audience_note, tools_note=tools_note,
-        persona_note=persona_note,
+        persona_note=persona_note, project_note=project_note,
         edit_note=edit_note, prior_reply_note=prior_reply_note,
         markup_note=WHATSAPP_MARKUP, voice_note=VOICE_RULES, scope_note=SCOPE_RULES,
     )
@@ -1093,11 +1206,23 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     on_tool = watcher_progress(chat.label, watched=not autopilot)
 
     def run(resume):
+        # A pinned chat writes one directory more than its workspace: the
+        # project's own transcript directory, which the guard binds read-only
+        # against a turn editing a lane's memory (wa_watcher_common.
+        # project_dirs) and which the CLI nonetheless has to append this
+        # session to. The files of the project stay read-only either way, and
+        # DISALLOWED_TOOLS still denies Edit on both by name, so what this
+        # opens is the one write the CLI makes for itself.
+        writable = [space.dir if space else ATTACH_DIR]
+        if lane:
+            lane.transcript_dir.mkdir(parents=True, exist_ok=True)
+            writable.append(str(lane.transcript_dir))
         cmd = sandbox_cmd(
             ["claude", "-p", "--model", CLAUDE_MODEL,
-             "--allowedTools", allowed_tools(space.dir if space else None, chat.grants),
+             "--allowedTools", allowed_tools(space.dir if space else None,
+                                             chat.grants, project=bool(lane)),
              "--disallowedTools", DISALLOWED_TOOLS],
-            write_dirs=[space.dir if space else ATTACH_DIR])
+            write_dirs=writable)
         if resume:
             cmd += ["--resume", resume]
         try:
@@ -1106,7 +1231,8 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
             rc, payload, stderr, model_id = run_streaming_turn(
                 cmd, followup_prompt if resume else full_prompt,
                 CLAUDE_TIMEOUT, on_tool=on_tool,
-                env=space.env() if space else None)
+                env=space.env() if space else None,
+                cwd=lane.dir if lane else None)
         except subprocess.TimeoutExpired:
             log(f"claude -p timed out after {CLAUDE_TIMEOUT}s for {chat.label}")
             return None, None
@@ -1393,6 +1519,116 @@ def invalidate_session(roster, chat):
     return touched
 
 
+def audience_for(chat):
+    """How a prompt names the other party: the person, or the room."""
+    return chat.label if chat.kind == "dm" else f"the group \"{chat.label}\""
+
+
+# Who a stored transcript was written to, read off the first thing the turn
+# was told. Both prompts that open a session for a chat name the audience in
+# their first sentence -- a reply turn (CLASSIFY_PROMPT, via
+# DEFAULT_IDENTITY_NOTE) and a composing one (COMPOSE_PROMPT) -- which is the
+# only handle on "whose conversation is this transcript" that exists: the
+# file holds no JID and the state file only ever remembers the newest
+# session. Matched against a chat's exact audience string, so a transcript is
+# claimed by the chat it names or by nobody.
+AUDIENCE_RES = (
+    re.compile(r"in a WhatsApp conversation with (.+?)\.", re.DOTALL),
+    re.compile(r"own words into a WhatsApp message to (.+?)\.", re.DOTALL),
+)
+
+
+def transcript_audience(path):
+    """The audience named in a transcript's opening prompt, or ""."""
+    try:
+        with open(path) as fh:
+            for line in fh:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("type") != "user":
+                    continue
+                content = (event.get("message") or {}).get("content")
+                if isinstance(content, list):
+                    content = " ".join(b.get("text", "") for b in content
+                                       if isinstance(b, dict))
+                text = (content or "")[:4000]
+                for pattern in AUDIENCE_RES:
+                    found = pattern.search(text)
+                    if found:
+                        return found.group(1).strip()
+                return ""
+    except OSError:
+        return ""
+    return ""
+
+
+def carry_transcripts(roster, chat, dst_dir, src_dir=None):
+    """Move this conversation's past drafting transcripts into a project.
+
+    repin_session carries the one session the state file still remembers,
+    which is the one the next reply would have resumed. Everything written
+    for this person before that is just as much the history of the
+    conversation, and a pin that left it behind would split the thread across
+    two projects -- the owner opening the project would find the last turn and
+    none of the ones that explain it. So the whole set moves, identified by
+    the audience its opening prompt names (transcript_audience).
+
+    Returns the paths moved.
+    """
+    src_dir = src_dir or PROJECT_DIR
+    if os.path.realpath(src_dir) == os.path.realpath(dst_dir):
+        return []
+    wanted = {audience_for(c) for c in roster.identity_chats(chat)}
+    src, moved = lanes.transcript_dir(src_dir), []
+    if not src.is_dir():
+        return []
+    for path in sorted(src.glob("*.jsonl")):
+        if transcript_audience(path) not in wanted:
+            continue
+        got = lanes.move_transcript(path.stem, src_dir, dst_dir)
+        if got:
+            moved.append(got)
+    return moved
+
+
+def repin_sessions(roster, chat):
+    """Carry every identity's live session into the chat's project, now.
+
+    The watcher does this for itself on the next message (repin_session), but
+    `wadraft lane` is typed precisely because the owner wants the move to
+    have happened -- a conversation can sit quiet for a week, and a transcript
+    left in the old project for a week is one the owner cannot open where
+    they will look for it. Done twice for the same reason invalidate_session
+    is: the state file for a watcher that is stopped, and a request in the
+    drafts file for one that is running with its own copy in memory.
+
+    Returns the transcript directories something was actually moved into.
+    """
+    state = load_state()
+    chats = state.get("chats") or {}
+    moved, touched = [], False
+    for c in roster.identity_chats(chat):
+        cursor = chats.get(c.jid)
+        if not cursor:
+            continue
+        session = cursor.get("session") or {}
+        sid, was = session.get("id"), session.get("lane", "")
+        if not sid or was == c.lane:
+            continue
+        drafts.request_session_drop(c.jid)
+        got = lanes.move_transcript(sid, project_dir_of(was),
+                                    project_dir_of(c.lane))
+        if got:
+            moved.append(got)
+        cursor.pop("session", None)
+        touched = True
+    if touched:
+        save_state(state)
+    return moved
+
+
 def should_quote(chat, trigger_ts):
     """Whether the reply should be a WhatsApp quote-reply of the message.
 
@@ -1494,6 +1730,7 @@ def handle_message(roster, chat, row, cursor, spoken=""):
         drop_session(cursor)
 
     key = session_key(roster, chat)
+    repin_session(cursor, chat)
     resume_id = resumable(cursor, key, chat)
 
     quoted_note = resolve_quoted_message(roster, chat, quoted_message_id)
@@ -1997,11 +2234,14 @@ def main():
             # has to restart a service to apply is a roster change they will
             # not make.
             roster = load_roster()
-            summary = sorted((c.jid, c.mode) for c in roster.chats.values())
+            summary = sorted((c.jid, c.mode, c.lane)
+                             for c in roster.chats.values())
             if summary != seen_roster:
                 active = roster.active()
                 log("Roster: " + (", ".join(
-                    f"{c.label}[{c.kind}/{c.mode}]" for c in roster.chats.values())
+                    f"{c.label}[{c.kind}/{c.mode}"
+                    + (f"/{c.lane}" if c.lane else "") + "]"
+                    for c in roster.chats.values())
                     or "(empty)"))
                 rooms = [c for c in roster.chats.values()
                          if c.mode == "auto" and c.kind == "group"]

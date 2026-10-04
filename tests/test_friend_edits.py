@@ -61,7 +61,7 @@ class ClassifyPromptEditNoteTests(unittest.TestCase):
                 owner="Owner", audience="Anna", who="Anna", content="hi",
                 history="(no earlier history available)", media_note="",
                 past_media_note="", quoted_note="", chat_note="", brief_note="",
-                audience_note="", tools_note="",
+                audience_note="", tools_note="", project_note="",
                 edit_note='(This message was edited -- it originally said: "hey")\n',
                 prior_reply_note="", markup_note="", voice_note="", scope_note="",
                 persona_note="You are a helper.",
@@ -78,6 +78,7 @@ class ClassifyPromptEditNoteTests(unittest.TestCase):
                 owner="Owner", audience="Anna", who="Anna", content="hi",
                 history="", media_note="", past_media_note="", quoted_note="",
                 chat_note="", brief_note="", audience_note="", tools_note="",
+                project_note="",
                 edit_note="", prior_reply_note="", markup_note="",
                 voice_note="", scope_note="", persona_note="You are a helper.",
             )

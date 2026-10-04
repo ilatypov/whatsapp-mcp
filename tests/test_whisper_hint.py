@@ -145,6 +145,10 @@ class EchoHintTests(unittest.TestCase):
             "download_media": lambda mid, jid: {"success": True,
                                                 "path": "/tmp/a.ogg"},
             "describe_media": describe,
+            # Neither the live message store nor the claim directory is this
+            # test's business -- it is only watching the hint go down.
+            "transcript_already_echoed": lambda jid, mid: False,
+            "claim_transcript_echo": lambda jid, mid: True,
         }.items():
             p = unittest.mock.patch.object(w, name, fn)
             p.start()

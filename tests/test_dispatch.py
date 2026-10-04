@@ -226,6 +226,40 @@ class LanePromptTest(unittest.TestCase):
         self.assertNotIn("carried forward as plain text", prompt)
 
 
+class PrefixHelpTest(unittest.TestCase):
+    """":help" -- the prefix that names the others and goes nowhere."""
+
+    def test_the_bare_colon_asks_for_the_list(self):
+        for text in (":help", ": help", ":HELP", ":?", ":prefixes", ":"):
+            key, body, lane = watcher.route(text, {}, TABLE)
+            self.assertEqual(key, lanes.HELP_PREFIX, text)
+            self.assertIsNone(lane)
+
+    def test_prose_with_a_leading_colon_is_not_the_help_page(self):
+        for text in (":)", ": see below", ":help me with the filing"):
+            key, _body, _lane = watcher.route(text, {"last_lane": "vz"}, TABLE)
+            self.assertEqual(key, "vz", text)
+
+    def test_asking_does_not_move_the_sticky_lane(self):
+        state = {"last_lane": "vz"}
+        watcher.route(":help", state, TABLE)
+        self.assertEqual(state["last_lane"], "vz")
+        key, body, _lane = watcher.route("and what did he file?", state, TABLE)
+        self.assertEqual((key, body), ("vz", "and what did he file?"))
+
+    def test_the_page_lists_every_builtin_and_every_lane(self):
+        page = watcher.prefix_help(TABLE)
+        for prefix in ("d:", "w:", "r:", "x:", "mcp:", "vz:", "ym:", ":help"):
+            self.assertIn(prefix, page)
+
+    def test_the_aligned_lines_fit_the_monospace_column(self):
+        page = watcher.prefix_help(TABLE)
+        block = page.split("```")[1].strip().splitlines()
+        self.assertTrue(block)
+        for line in block:
+            self.assertLessEqual(len(line), 24, line)
+
+
 class McpEscapeTest(unittest.TestCase):
     """The one prefix that is not a lane: it buys this turn its MCP servers."""
 

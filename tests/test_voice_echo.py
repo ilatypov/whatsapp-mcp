@@ -55,7 +55,7 @@ class Sent:
 
 def echo(tag="[o] ", desc='transcript: "call the office"', lane=None,
          media_type="audio", transcripts=True, download=None,
-         describe=None, sent=None, already=False):
+         describe=None, sent=None, already=False, claimed=True):
     """Run echo_transcript against fakes, returning (words, sent)."""
     sent = sent if sent is not None else Sent()
     download = download or (lambda msg_id, jid: {"success": True,
@@ -64,6 +64,8 @@ def echo(tag="[o] ", desc='transcript: "call the office"', lane=None,
     with unittest.mock.patch.object(watcher, "TRANSCRIPTS", transcripts), \
             unittest.mock.patch.object(watcher, "transcript_already_echoed",
                                        lambda jid, mid: already), \
+            unittest.mock.patch.object(watcher, "claim_transcript_echo",
+                                       lambda jid, mid: claimed), \
             unittest.mock.patch.object(watcher, "download_media", download), \
             unittest.mock.patch.object(watcher, "describe_media", describe), \
             unittest.mock.patch.object(watcher, "send_reply", sent), \
@@ -177,6 +179,8 @@ class TurnTest(unittest.TestCase):
                                         lambda *a: {"success": True,
                                                     "path": "/tmp/n.ogg"}), \
                 unittest.mock.patch.object(watcher, "describe_media", describe), \
+                unittest.mock.patch.object(watcher, "claim_transcript_echo",
+                                           lambda jid, mid: True), \
                 unittest.mock.patch.object(watcher, "send_reply", sent), \
                 unittest.mock.patch.object(watcher, "log", lambda *a: None):
             watcher.echo_transcript("m1", "audio", "n.ogg", "[o] ")
@@ -204,6 +208,8 @@ class InterjectionEchoTest(unittest.TestCase):
         sent = Sent()
         with unittest.mock.patch.object(watcher, "fetch_new_messages",
                                         lambda jid, since: rows), \
+                unittest.mock.patch.object(watcher, "claim_transcript_echo",
+                                           lambda jid, mid: True), \
                 unittest.mock.patch.object(watcher, "media_note",
                                            lambda *a, **k: "[a voice note]"), \
                 unittest.mock.patch.object(watcher, "download_media",
@@ -334,10 +340,12 @@ class FamilyEchoTest(unittest.TestCase):
         family._echo_ids.clear()
 
     def echo(self, desc='transcript: "we are on the 7:40"', msg_id="m1",
-             sent=None, already=False):
+             sent=None, already=False, claimed=True):
         sent = sent if sent is not None else Sent()
         with unittest.mock.patch.object(family, "transcript_already_echoed",
                                         lambda jid, mid: already), \
+                unittest.mock.patch.object(family, "claim_transcript_echo",
+                                           lambda jid, mid: claimed), \
                 unittest.mock.patch.object(family, "download_media",
                                         lambda *a: {"success": True,
                                                     "path": "/tmp/n.ogg"}), \
@@ -488,6 +496,121 @@ class EchoOnceTest(unittest.TestCase):
         self.assertEqual(sent.calls, [])
         # Still the words, so the turn that follows reads what was said.
         self.assertEqual(words, "call the office")
+
+
+class SentReplyIsTheRecordTest(unittest.TestCase):
+    """A reply the bridge sent carries no quoted_message_id -- it is recorded
+    in ai_reply_links instead, which is why the echo kept being said twice."""
+
+    def store(self, messages, links):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "messages.db")
+        con = sqlite3.connect(path)
+        con.execute("create table messages (id text, chat_jid text, "
+                    "content text, is_from_me integer, "
+                    "quoted_message_id text)")
+        con.executemany("insert into messages values (?,?,?,?,?)", messages)
+        con.execute("create table ai_reply_links (reply_id text, "
+                    "chat_jid text, question_id text, created_at text)")
+        con.executemany("insert into ai_reply_links values (?,?,?,?)", links)
+        con.commit()
+        con.close()
+        return path
+
+    def asked(self, messages, links, chat="c@g.us", note="note1"):
+        with unittest.mock.patch.object(wa_watcher_common, "DB_PATH",
+                                        self.store(messages, links)):
+            return wa_watcher_common.transcript_already_echoed(chat, note)
+
+    def test_an_echo_the_bridge_sent_is_found_without_the_column(self):
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertTrue(self.asked(
+            [("e1", "c@g.us", f'[ai] {mark} "call the office"', 1, "")],
+            [("e1", "c@g.us", "note1", "2026-10-01")]))
+
+    def test_an_ordinary_answer_on_record_is_not_a_transcript(self):
+        self.assertTrue(not self.asked(
+            [("a1", "c@g.us", "I called them, it is booked", 1, "")],
+            [("a1", "c@g.us", "note1", "2026-10-01")]))
+
+    def test_a_link_to_another_note_does_not_count(self):
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertFalse(self.asked(
+            [("e1", "c@g.us", f'{mark} "something else"', 1, "")],
+            [("e1", "c@g.us", "note2", "2026-10-01")]))
+
+    def test_a_link_in_another_chat_does_not_count(self):
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertFalse(self.asked(
+            [("e1", "other@g.us", f'{mark} "call the office"', 1, "")],
+            [("e1", "other@g.us", "note1", "2026-10-01")]))
+
+    def test_a_quote_typed_on_the_phone_still_counts(self):
+        # The column is still filled for a message that came in from a
+        # device, so both records are consulted.
+        mark = wa_watcher_common.VOICE_MARK
+        self.assertTrue(self.asked(
+            [("e1", "c@g.us", f'{mark} "call the office"', 1, "note1")],
+            []))
+
+
+class EchoClaimTest(unittest.TestCase):
+    """claim_transcript_echo: the window between Whisper finishing in two
+    processes and either send landing in the chat."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp()) / "echoes"
+        patch = unittest.mock.patch.object(wa_watcher_common,
+                                           "ECHO_CLAIM_DIR", self.dir)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def claim(self, chat="c@g.us", note="note1"):
+        return wa_watcher_common.claim_transcript_echo(chat, note)
+
+    def test_the_first_caller_takes_it(self):
+        self.assertTrue(self.claim())
+
+    def test_the_second_caller_is_turned_away(self):
+        self.claim()
+        self.assertFalse(self.claim())
+
+    def test_another_note_in_the_same_chat_is_its_own_claim(self):
+        self.claim()
+        self.assertTrue(self.claim(note="note2"))
+
+    def test_the_same_note_id_in_another_chat_is_its_own_claim(self):
+        self.claim()
+        self.assertTrue(self.claim(chat="other@g.us"))
+
+    def test_a_jid_is_not_a_path(self):
+        self.claim(chat="../../etc", note="../passwd")
+        self.assertEqual([p.parent for p in self.dir.iterdir()],
+                         [self.dir])
+
+    def test_nothing_to_claim_without_an_id(self):
+        self.assertTrue(self.claim(note=None))
+        self.assertFalse(self.dir.exists())
+
+    def test_a_var_it_cannot_write_does_not_stop_the_echo(self):
+        with unittest.mock.patch.object(wa_watcher_common.os, "open",
+                                        side_effect=OSError("read-only")):
+            self.assertTrue(self.claim())
+
+
+class TwoWatchersTest(unittest.TestCase):
+    """The family group was handed from one watcher to the other with both
+    running, and the same sentence reached it twice."""
+
+    def test_the_loser_of_the_claim_sends_nothing(self):
+        words, sent = echo(already=False, claimed=False)
+        self.assertEqual(sent.calls, [])
+        # Still the words, so the turn that follows reads what was said.
+        self.assertEqual(words, "call the office")
+
+    def test_the_winner_of_the_claim_sends(self):
+        words, sent = echo(already=False, claimed=True)
+        self.assertEqual(len(sent.calls), 1)
 
 
 if __name__ == "__main__":

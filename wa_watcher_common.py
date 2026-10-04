@@ -21,6 +21,7 @@ import urllib.request
 import zoneinfo
 
 import usage_budget
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 # Where this checkout actually lives, resolved from this file rather than
@@ -1415,7 +1416,7 @@ def tool_reporter(on_progress):
     return report
 
 
-def run_streaming_turn(cmd, prompt, timeout, on_tool=None, env=None):
+def run_streaming_turn(cmd, prompt, timeout, on_tool=None, env=None, cwd=None):
     """One `claude -p` turn, narrated while it runs instead of after it.
 
     Same contract as the `--output-format json` call this replaces: returns
@@ -1430,12 +1431,15 @@ def run_streaming_turn(cmd, prompt, timeout, on_tool=None, env=None):
     `cmd` is the argument list without the output flags, which are added
     here. `on_tool` is called with each tool_use block (see tool_reporter).
     `env` replaces the child's environment -- how a caller narrows the
-    attachment sandbox to one conversation (see attach_env). Raises
+    attachment sandbox to one conversation (see attach_env). `cwd` is the
+    directory the turn runs in, which is also the project its transcript is
+    filed under: a chat pinned to a lane passes that lane's directory, and
+    None keeps the caller's own (see friends.FriendChat.lane). Raises
     subprocess.TimeoutExpired, like subprocess.run would.
     """
     args = list(cmd) + ["--output-format", "stream-json", "--verbose"]
     proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, bufsize=0, env=env)
+                            stderr=subprocess.PIPE, bufsize=0, env=env, cwd=cwd)
     try:
         proc.stdin.write(prompt.encode())
     except OSError:
@@ -2044,24 +2048,84 @@ def transcript_already_echoed(chat_jid, message_id):
     False on a chat where somebody happened to answer a recording with a
     microphone emoji of their own, which costs an echo that was worth having;
     the other way round would put the same sentence in the chat twice.
+
+    Two records are consulted, because `quoted_message_id` alone was not one.
+    The bridge only fills that column from an incoming message's ContextInfo;
+    a message *it* sends with reply_to_message_id is recorded as answering the
+    question in `ai_reply_links` and comes back through the event handler with
+    the column empty. So the link table is the record for anything this
+    machine sent, and the column still catches a quote typed on the phone.
     """
     if not message_id:
         return False
     con = sqlite3.connect(DB_PATH)
     cur = con.cursor()
+    row = None
     try:
         cur.execute(
-            "select 1 from messages "
-            "where chat_jid=? and quoted_message_id=? and is_from_me=1 "
-            "and instr(coalesce(content, ''), ?)>0 limit 1",
-            (chat_jid, message_id, VOICE_MARK),
+            "select 1 from ai_reply_links l join messages m "
+            "  on m.id=l.reply_id and m.chat_jid=l.chat_jid "
+            "where l.question_id=? and l.chat_jid=? "
+            "and instr(coalesce(m.content, ''), ?)>0 limit 1",
+            (message_id, chat_jid, VOICE_MARK),
         )
         row = cur.fetchone()
     except sqlite3.OperationalError:
         row = None
-    finally:
-        con.close()
+    if not row:
+        try:
+            cur.execute(
+                "select 1 from messages "
+                "where chat_jid=? and quoted_message_id=? and is_from_me=1 "
+                "and instr(coalesce(content, ''), ?)>0 limit 1",
+                (chat_jid, message_id, VOICE_MARK),
+            )
+            row = cur.fetchone()
+        except sqlite3.OperationalError:
+            row = None
+    con.close()
     return bool(row)
+
+
+# Where a watcher leaves its claim on a transcript it is about to echo. One
+# empty file per (chat, voice note), created exclusively, so the claim is the
+# creation itself and two processes cannot both win it.
+ECHO_CLAIM_DIR = Path(os.environ.get("WHATSAPP_ECHO_CLAIMS")
+                      or Path(__file__).resolve().parent / "var" / "echoes")
+
+
+def claim_transcript_echo(chat_jid, message_id):
+    """Take the right to echo this voice note, or report it already taken.
+
+    transcript_already_echoed asks the conversation, which is the durable
+    record but a late one: the echo only appears there once the send has
+    returned and the bridge has stored it. Two watchers on one chat --
+    deliberately, while a room is being handed from one to the other, or
+    accidentally after a restart -- run Whisper on the same note at the same
+    moment and both find the chat still quiet, which is how the same sentence
+    reached a group twice. This closes that window: the claim is an O_EXCL
+    file create, so exactly one of them gets True.
+
+    Claimed just before the send rather than before Whisper, so a process
+    that dies while transcribing does not take the echo down with it. The
+    files are tiny and keyed by message id, so they are also a second, cheap
+    answer to "has this already been said" across restarts.
+    """
+    if not message_id:
+        return True
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{chat_jid}-{message_id}")
+    try:
+        ECHO_CLAIM_DIR.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(ECHO_CLAIM_DIR / safe),
+                     os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    except OSError:
+        # No claim to be had (read-only var, say) -- fall back to the
+        # conversation check alone rather than refusing to echo at all.
+        return True
+    os.close(fd)
+    return True
 
 
 def fetch_message_by_id(chat_jid, message_id):

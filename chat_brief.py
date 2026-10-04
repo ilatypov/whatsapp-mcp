@@ -122,9 +122,24 @@ PREVIOUS MEMORY:
 {prior}
 """
 
+# What a chat's persona file (wa_watcher_common.load_persona) contributes to
+# the memory-writing call. A briefing is built from the transcript alone, and
+# a transcript is numbers and first names: the reader cannot tell that a
+# number belongs to the owner's wife, so a request she made comes out of the
+# summarizer attributed to "someone", and the next rebuild has no way to
+# recover who. The persona names those people, so it is handed in here as
+# identification -- never as facts to be copied, which would spend the word
+# budget restating what the reply prompt already carries.
+PEOPLE_RULES = """WHO THESE PEOPLE ARE -- background, so that you can tell whose message is whose and attribute a fact to the right person:
+
+{people}
+
+That background is already known elsewhere and must not be copied into the memory. Use it only to read the transcript: name the person a message came from, and attribute a request, a promise or a complaint to them rather than to "someone"."""
+
+
 BRIEF_PROMPT = """Below is a transcript of a WhatsApp conversation between {owner} and {audience}, covering the last {days} days ({count} messages). You are reading it so that a future assistant, drafting replies in this chat, knows what it is walking into.
 
-{carry}{weights}
+{carry}{people}{weights}
 
 Cover what matters for drafting: who {audience} is to {owner}; threads still open, with their dates; facts it would be embarrassing to ask again; how {owner} writes here -- language, length, formality, openings and closings; and anything a stand-in should leave to {owner} personally.
 
@@ -136,6 +151,17 @@ Output only the memory lines.
 
 TRANSCRIPT:
 {transcript}"""
+
+
+def people_note(people):
+    """The PEOPLE_RULES block for a chat that has a persona, else "".
+
+    Returning "" rather than an empty heading keeps a chat with no persona --
+    every chat but the household one today -- byte-identical to the prompt it
+    was briefed with before this existed.
+    """
+    people = (people or "").strip()
+    return PEOPLE_RULES.format(people=people) + "\n\n" if people else ""
 
 
 WEIGHT_RE = re.compile(r"^\s*\[([123])\]\s*(.+?)\s*$")
@@ -351,7 +377,7 @@ def format_transcript(rows, speaker_for, chat_jid=None, describe=True,
 
 
 def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
-              model=None, prior=None):
+              model=None, prior=None, people=None):
     """One throwaway `claude -p` over the transcript. Returns text or None.
 
     `prior` is the memory this chat already has. Passing it turns the call
@@ -361,7 +387,7 @@ def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
     carry = CARRY_RULES.format(prior=prior.strip()) + "\n" if (prior or "").strip() else ""
     prompt = BRIEF_PROMPT.format(owner=owner, audience=audience, days=days,
                                  count=count, words=BRIEF_WORDS,
-                                 carry=carry,
+                                 carry=carry, people=people_note(people),
                                  weights=WEIGHT_RULES.format(owner=owner),
                                  transcript=transcript)
     try:
@@ -385,7 +411,7 @@ def summarize(transcript, owner, audience, days, count, timeout=CLAUDE_TIMEOUT,
 
 def build_brief(chat_jid, owner, audience, speaker_for, days=DEFAULT_DAYS,
                 db_path=None, path=None, log_path=None, describe=True,
-                now=None, store=True, fresh=False, key=None):
+                now=None, store=True, fresh=False, key=None, people=None):
     """Read the window, describe its attachments, summarize, store, return.
 
     A rebuild carries the chat's existing memory into the call unless `fresh`
@@ -416,7 +442,7 @@ def build_brief(chat_jid, owner, audience, speaker_for, days=DEFAULT_DAYS,
         return {"text": "", "days": used, "messages": len(rows),
                 "built_at": built_at, "reason": "nothing readable in the window"}
     text = summarize(transcript, owner, audience, used, len(rows),
-                     prior=prior_text or None)
+                     prior=prior_text or None, people=people)
     if not text:
         # A failed rebuild must not cost the chat the memory it already had:
         # the old record stays on disk untouched, and the caller is told why.
@@ -466,7 +492,7 @@ AMEND_TIMEOUT = 120
 
 AMEND_PROMPT = """Below is the recent log of a WhatsApp conversation between {owner} and {audience}, and the memory already kept of it.
 
-{carry}{weights}
+{carry}{people}{weights}
 
 Amend the memory: keep what still matters long-term about {audience} and the threads running through this conversation. Do not invent anything the log or the memory do not show.
 
@@ -498,7 +524,8 @@ def fetch_recent(chat_jid, limit, db_path=None):
 
 
 def amend_brief(chat_jid, owner, audience, speaker_for, prior, window=None,
-                db_path=None, log_path=None, model=None, timeout=None):
+                db_path=None, log_path=None, model=None, timeout=None,
+                people=None):
     """One cheap, text-only amendment of the memory already held for this
     chat. Returns the amended text, or None -- nothing to read, or the call
     failed -- in which case the caller keeps whatever it already has.
@@ -517,6 +544,7 @@ def amend_brief(chat_jid, owner, audience, speaker_for, prior, window=None,
         return None
     carry = CARRY_RULES.format(prior=(prior or "").strip()) + "\n" if (prior or "").strip() else ""
     prompt = AMEND_PROMPT.format(owner=owner, audience=audience, carry=carry,
+                                 people=people_note(people),
                                  weights=WEIGHT_RULES.format(owner=owner),
                                  words=BRIEF_WORDS, transcript=transcript)
     try:

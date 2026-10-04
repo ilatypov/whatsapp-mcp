@@ -11,9 +11,11 @@ token or depends on who this machine happens to be talking to.
 """
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 from datetime import datetime, timedelta, timezone
@@ -207,7 +209,7 @@ class BriefStoreTest(unittest.TestCase):
         calls = {}
 
         def fake(transcript, owner, audience, days, count, timeout=None,
-                 prior=None):
+                 prior=None, people=None):
             calls["transcript"] = transcript
             calls["audience"] = audience
             calls["prior"] = prior
@@ -241,7 +243,7 @@ class BriefStoreTest(unittest.TestCase):
         seen = {}
 
         def fake(transcript, owner, audience, days, count, timeout=None,
-                 prior=None):
+                 prior=None, people=None):
             seen["prior"] = prior
             return "[3] Anna is a nurse in Guelph.\n[2] Asked about the move."
 
@@ -265,7 +267,7 @@ class BriefStoreTest(unittest.TestCase):
         seen = {}
 
         def fake(transcript, owner, audience, days, count, timeout=None,
-                 prior=None):
+                 prior=None, people=None):
             seen["prior"] = prior
             return "[2] rewritten"
 
@@ -422,6 +424,95 @@ class SummarizePromptTest(unittest.TestCase):
 
     def test_an_empty_prior_is_not_a_carry(self):
         self.assertNotIn("PREVIOUS MEMORY", self.prompt_for(prior="   "))
+
+
+class PeopleNoteTest(unittest.TestCase):
+    """A chat's persona names the people a transcript only numbers.
+
+    The drift this fixes was real: the household brief rebuilt without it
+    wrote the mother's standing request up as the owner's own preference,
+    because the transcript shows her only as a phone number.
+    """
+
+    def prompt_for(self, fn, **kwargs):
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stdout = json.dumps({"result": "[3] a memory"})
+
+        def fake_run(cmd, **kw):
+            seen["input"] = kw.get("input", "")
+            return Done()
+
+        real, chat_brief.subprocess.run = chat_brief.subprocess.run, fake_run
+        try:
+            fn(**kwargs)
+        finally:
+            chat_brief.subprocess.run = real
+        return seen.get("input", "")
+
+    def summarize_prompt(self, **kwargs):
+        return self.prompt_for(
+            lambda **kw: chat_brief.summarize("Alice: hi", "Owner", "Anna",
+                                              14, 5, **kw), **kwargs)
+
+    def test_no_persona_leaves_the_prompt_as_it_was(self):
+        self.assertEqual(chat_brief.people_note(""), "")
+        self.assertEqual(chat_brief.people_note(None), "")
+        self.assertEqual(chat_brief.people_note("   "), "")
+        self.assertNotIn("WHO THESE PEOPLE ARE", self.summarize_prompt())
+
+    def test_a_persona_names_them_in_the_rebuild(self):
+        prompt = self.summarize_prompt(people="Elmira is the owner's wife.")
+        self.assertIn("WHO THESE PEOPLE ARE", prompt)
+        self.assertIn("Elmira is the owner's wife.", prompt)
+
+    def test_the_persona_is_identification_not_facts_to_copy(self):
+        prompt = self.summarize_prompt(people="Elmira is the owner's wife.")
+        self.assertIn("must not be copied into the memory", prompt)
+        self.assertIn('rather than to "someone"', prompt)
+
+    def test_the_amend_carries_it_too(self):
+        rows = [("m1", "s", "hi", "2026-09-01 00:00:00+00:00", 0, "", "")]
+        real = chat_brief.fetch_recent
+        chat_brief.fetch_recent = lambda *a, **k: rows
+        try:
+            prompt = self.prompt_for(
+                lambda **kw: chat_brief.amend_brief(
+                    "j", "Owner", "the group", lambda s, m: "Someone",
+                    "[3] known", **kw),
+                people="Elmira is the owner's wife.")
+        finally:
+            chat_brief.fetch_recent = real
+        self.assertIn("Elmira is the owner's wife.", prompt)
+        self.assertIn("PREVIOUS MEMORY", prompt)
+
+    def test_the_friend_watcher_hands_over_the_chats_own_persona(self):
+        import friend_ai_watcher
+        seen = {}
+        roster = None  # only reached by the speaker_name callback
+        chat = types.SimpleNamespace(jid="j@g.us", label="Family",
+                                     kind="group", persona="fam",
+                                     aliases=(), person="")
+        real_build = chat_brief.build_brief
+        real_get = chat_brief.get_brief
+        real_persona = friend_ai_watcher.load_persona
+        real_log = friend_ai_watcher.LOG_PATH
+        # Without this the two log lines ensure_brief writes land in the
+        # running watcher's own log, where they read as a real chat.
+        friend_ai_watcher.LOG_PATH = os.path.join(tempfile.mkdtemp(), "log")
+        chat_brief.get_brief = lambda *a, **k: None
+        chat_brief.build_brief = lambda *a, **k: seen.update(k) or {"text": ""}
+        friend_ai_watcher.load_persona = lambda name: f"persona:{name}"
+        try:
+            friend_ai_watcher.ensure_brief(roster, chat, "the group")
+        finally:
+            chat_brief.build_brief = real_build
+            chat_brief.get_brief = real_get
+            friend_ai_watcher.load_persona = real_persona
+            friend_ai_watcher.LOG_PATH = real_log
+        self.assertEqual(seen.get("people"), "persona:fam")
 
 
 if __name__ == "__main__":

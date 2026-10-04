@@ -232,7 +232,7 @@ class ReplyTurnNarrationTests(unittest.TestCase):
     def turn(self, mode):
         seen = {}
 
-        def fake(cmd, prompt, timeout, on_tool=None, env=None):
+        def fake(cmd, prompt, timeout, on_tool=None, env=None, cwd=None):
             seen["on_tool"] = on_tool
             return 0, {"result": "SKIP"}, "", "claude-sonnet-5"
 

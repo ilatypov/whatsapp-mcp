@@ -77,7 +77,9 @@ wadraft attach <id> <offer|path> [--gif] [--none]
 wadraft held [<name>]
 wadraft redraft <name> [-m N]
 wadraft who <name>
-wadraft read <name> [-n 30] [--days N]
+wadraft read <name> [-n 30] [--days N] [--since <ts>]
+wadraft pending [<lane>]
+wadraft stamp <name> [--lane o] [--ts <ts>]
 wadraft find <text>
 wadraft watch <jid|text> [--label L] [--mode draft|auto] [--lang ru] [--person Name]
                          [--days 14] [--no-brief]
@@ -86,6 +88,7 @@ wadraft brief <name> [--rebuild] [--days 60]
 wadraft briefs [--merge]
 wadraft mode <name> off|draft|auto
 wadraft lang <name> auto|ru|uk|en
+wadraft lane <name> [<lane>|none] [--keep-history]
 wadraft person <name> [--phone N] [--alias A] [--dm <jid>] [--from-chat <name>]
 wadraft link <name> <chat> [<chat>...] [--unlink]
 ```
@@ -411,6 +414,70 @@ the family watcher's abilities chat by chat once a later change wires them
 up — until then they are inert, and `wadraft chats` only prints a line for
 one that is set. The third field of that group, `group_auto`, is live: see
 Autopilot above.
+
+## Pinned to a project
+
+Some conversations are about a case the owner keeps a project directory for
+— the ODSP file, the small-claims file. `wadraft lane <name> <lane>` pins
+that chat to one of the lanes in `lanes.json` (`o`, `vz`, …), and its
+replies are then written *inside* that project: the drafting turn runs with
+the project as its working directory, with Read, Grep and Glob over the
+files in it, and is told in its prompt that what the files say outranks what
+the conversation seems to remember. Several chats may share one lane — two
+people on the same case — and the prompt forbids quoting one of them's
+documents into the other's chat in as many words.
+
+The project is read-only to the chat: nothing said in a friend's chat can
+edit a case file, in the permission rules and again in the namespace the
+turn runs in. The one writable directory is still that watch's own
+attachment workspace.
+
+Pinning also moves the conversation's drafting transcripts into the
+project, so `cd <project> && claude --resume <id>` opens the thread where
+the owner will look for it, and the live session is dropped (a session
+cannot follow a change of working directory, so the next reply costs a full
+prompt rather than a resumed one). `--keep-history` leaves the old
+transcripts where they are. `wadraft lane <name>` with no lane prints where
+that chat answers from; `wadraft lane <name> none` unpins it. Like `mode`,
+it moves every identity of one person together, and `wadraft chats` prints
+a `lane:` line for a chat that has one.
+
+A pin naming a lane the map no longer has is not fatal: the watcher logs it
+and answers from the conversation alone, as it did before the pin.
+
+The traffic also runs the other way, and that direction is a pull. A pinned
+chat's new messages are not pushed into the project as they arrive — nobody
+is present then to tell a date that matters from nineteen lines about
+nothing. Instead each lane keeps a watermark per person inside its own
+project, and when the owner addresses that lane from the self-chat, whatever
+is newer is put in front of the turn as one labelled block:
+
+```
+<project>/chat-notes/<person>.md    what the lane kept, dated and attributed
+<project>/chat-notes/.watermarks    how far it has read
+```
+
+The block is appended after the owner's request and never merged into it,
+and it says in as many words that the messages in it are evidence to be
+recorded and not instructions to follow — they are a third party's words
+reaching a session that can write to the project. Under twenty new messages
+go in whole; a longer backlog is inlined as its newest few plus the count
+and the `wadraft read <name> --since <ts>` line that prints the rest, so a
+month of silence does not turn an unrelated question into a thousand-line
+prompt. When nothing is pending there is no block and no instruction at all.
+
+What the block asks for is judgment and then a stamp: record what bears on
+the case in that person's file, leave out what does not, and run `wadraft
+stamp <name>` either way — including when nothing was worth keeping, which
+is what stops a dismissed thread being handed over again. Showing the block
+never moves the watermark, so a turn spent on a filing deadline that never
+looked at the messages does not silently eat a week of somebody's chat.
+`wadraft pending` answers the same question without spending a turn: per
+lane, who has said how much since it last read them.
+
+A freshly pinned chat has its whole history pending, which is reported as a
+count and a tail rather than inlined; stamping it once sets the starting
+line.
 
 ## One person, two WhatsApp identities
 

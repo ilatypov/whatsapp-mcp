@@ -70,7 +70,7 @@ class ReadTests(unittest.TestCase):
         }, path=Path(os.devnull))
 
     def read(self, target, limit=30, days=None):
-        args = unittest.mock.Mock(target=target, limit=limit, days=days)
+        args = unittest.mock.Mock(target=target, limit=limit, days=days, since="")
         out = io.StringIO()
         with redirect_stdout(out):
             wadraft.cmd_read(args, self.roster)

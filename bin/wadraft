@@ -11,10 +11,16 @@
     wadraft mode <name> <mode>     off | draft | auto  (auto: 1:1, or a
                                    group hand-granted group_auto)
     wadraft lang <name> <code>     auto | ru | uk | en | ...
+    wadraft lane <name> <lane>     pin the chat to a project lane, so its
+                                   replies are written in that project
+                                   (none unpins; `wadraft lane <name>` shows)
     wadraft person <name> ...      record who a number belongs to
     wadraft link <name> <chat>...  these chats are one human (histories merge)
     wadraft who <name>             where that person last wrote, and where to answer
     wadraft read <name>            that chat's recent messages, as the watcher reads them
+    wadraft pending [<lane>]       what a lane's pinned chats have said since
+                                   it last read them
+    wadraft stamp <name>           record that the lane has read this chat
     wadraft drafts [--chat X]      what is waiting
     wadraft held [<name>]          messages arrived since, unanswered
     wadraft redraft <name> [-m N]  answer a held one instead of the draft
@@ -58,6 +64,7 @@ import file_offers
 import friend_ai_watcher
 import friend_lookup
 import friends
+import lane_notes
 import lanes
 from friends import FriendChat, Person, load_roster
 from wa_watcher_common import send_reply
@@ -129,6 +136,7 @@ def cmd_chats(args, roster):
     order = sorted(roster.chats.values(),
                    key=lambda c: ((c.person or c.label).lower(), c.label.lower()))
     seen_notes = {}
+    lane_map = lanes.load_lanes()
     trimmed = False
     for chat in order:
         # "auto" as a language and "auto" as a mode are different things, and
@@ -149,6 +157,13 @@ def cmd_chats(args, roster):
             print(f"  grants: {','.join(chat.grants)}")
         if chat.persona:
             print(f"  persona: {chat.persona}")
+        # Where this chat's replies are written from. A pin naming a lane the
+        # map no longer has is printed as broken rather than silently: the
+        # chat still answers, just from the conversation alone.
+        if chat.lane:
+            lane = lane_map.get(chat.lane)
+            print(f"  lane: {chat.lane} ({lane.dir})" if lane
+                  else f"  lane: {chat.lane} (no such lane -- answers unpinned)")
         # The flag is a standing permission, and the mode above says whether
         # it is being used -- so a room granted it but left on draft prints
         # the grant rather than nothing, which is how the owner sees that one
@@ -434,6 +449,69 @@ def cmd_lang(args, roster):
           f"(replies signed {chat.prefix(friends_samples(chat)).strip()})")
 
 
+def cmd_lane(args, roster):
+    """Pin a chat to a project lane, unpin it, or say where it is pinned.
+
+    Pinning is a per-person decision, not a per-JID one, so it lands on every
+    identity of the same human for the same reason `mode` does: two chats
+    that are one conversation answered out of two different directories
+    would answer half of what somebody writes from the case file and the
+    other half from memory.
+    """
+    lanes_map = lanes.load_lanes()
+    chat = one_chat(roster, args.target)
+    if not args.lane:
+        # Asked rather than set: print where this chat answers from.
+        for c in roster.identity_chats(chat):
+            lane = lanes_map.get(c.lane)
+            if not c.lane:
+                print(f"{c.label}: no lane -- answered from the chat alone")
+            elif lane:
+                print(f"{c.label}: {c.lane} -- {lane.dir}")
+                print(f"  {lane.label}")
+            else:
+                print(f"{c.label}: {c.lane} -- no such lane in the map, "
+                      f"so it answers unpinned")
+        return
+    prefix = args.lane.strip().lower()
+    clear = prefix in ("none", "off", "no", "-", "unpin")
+    if not clear and prefix not in lanes_map:
+        known = ", ".join(sorted(lanes_map)) or "(the lane map is empty)"
+        die(f"No lane '{prefix}'. Lanes: {known} -- or none to unpin.")
+    targets = roster.identity_chats(chat)
+    for c in targets:
+        c.lane = "" if clear else prefix
+    roster.save()
+    moved = friend_ai_watcher.repin_sessions(roster, chat)
+    # Everything this conversation has already been drafted in, not only the
+    # session the next reply would have resumed -- otherwise the thread the
+    # owner opens in the project starts mid-sentence. Skipped with
+    # --keep-history, which leaves the old transcripts where they are.
+    carried = [] if args.keep_history else friend_ai_watcher.carry_transcripts(
+        roster, chat, friend_ai_watcher.project_dir_of("" if clear else prefix))
+    names = ", ".join(c.label for c in targets)
+    if clear:
+        print(f"{names}: unpinned -- replies are written from the "
+              f"conversation alone again.")
+    else:
+        lane = lanes_map[prefix]
+        print(f"{names}: pinned to {prefix} ({lane.dir}).")
+        print(f"  {lane.label}")
+        print(f"  Replies are written in that directory, with its files to "
+              f"read and nothing there writable.")
+    # The live session cannot follow a change of directory, so it is dropped
+    # and its transcript carried over -- worth saying, since the next reply
+    # costs a full prompt rather than a resumed one.
+    if moved:
+        print(f"  Moved {len(moved)} session transcript"
+              f"{'' if len(moved) == 1 else 's'} to {moved[0].parent}")
+    if carried:
+        print(f"  Carried {len(carried)} earlier transcript"
+              f"{'' if len(carried) == 1 else 's'} of this conversation over "
+              f"with it")
+    print(f"  The next reply starts a fresh session there.")
+
+
 def friends_samples(chat):
     """Language samples for a chat, without importing the watcher itself."""
     import sqlite3
@@ -542,11 +620,78 @@ def cmd_read(args, roster):
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(days=args.days)).strftime("%Y-%m-%d")
         pairs = [pair for pair in pairs if str(pair[0][3]) >= cutoff]
+    # What a lane has not read yet (lane_notes): the watermark is a timestamp
+    # out of the chat itself, so "newer than it" is a string compare on the
+    # same column the merge already sorted on.
+    since = getattr(args, "since", "")
+    if since:
+        pairs = [pair for pair in pairs if str(pair[0][3]) > str(since)]
     others = [c.label for c in roster.identity_chats(chat) if c.jid != chat.jid]
     merged = f", merged with {', '.join(others)}" if others else ""
+    bound = f" since {since}" if since else ""
     print(f"{chat.label} ({chat.kind}/{chat.mode}){merged} -- "
-          f"last {len(pairs)} messages:")
+          f"last {len(pairs)} messages{bound}:")
     print(friend_ai_watcher.format_history(roster, chat, pairs))
+
+
+def _lane_or_die(prefix, chat=None):
+    """The lane a prefix names, or the one this chat is pinned to."""
+    prefix = (prefix or (chat.lane if chat else "") or "").strip().lower()
+    if not prefix:
+        die(f"{chat.label} is pinned to no lane. `wadraft lane {chat.label} "
+            f"<prefix>` pins it, `wadraft lane` lists the pins."
+            if chat else "Name a lane: wadraft pending <prefix>.")
+    lane = lanes.load_lanes().get(prefix)
+    if not lane:
+        known = ", ".join(sorted(lanes.load_lanes())) or "none"
+        die(f"No lane '{prefix}'. Lanes: {known}.")
+    return lane
+
+
+def cmd_pending(args, roster):
+    """What the pinned chats have said that a lane has not read yet.
+
+    The same question the watcher answers for itself before every lane turn
+    (lane_notes.pending_block) -- here so the owner can ask it without
+    spending a turn, and so a watermark that looks wrong can be looked at.
+    """
+    prefixes = [args.target.strip().lower()] if args.target else sorted(
+        {c.lane for c in roster.chats.values() if c.lane})
+    if not prefixes:
+        print("No chat is pinned to a lane. `wadraft lane <name> <prefix>` pins one.")
+        return
+    for prefix in prefixes:
+        lane = _lane_or_die(prefix)
+        items = lane_notes.pending(lane, roster)
+        if not items:
+            print(f"{prefix}: up to date.")
+            continue
+        print(f"{prefix}: {len(items)} thread(s) with new messages.")
+        for item in items:
+            how = f"{item['count']}+" if item["capped"] else item["count"]
+            seen = item["since"][:16] if item["since"] else "never read"
+            print(f"  {item['label']}: {how} new")
+            print(f"    since {seen}")
+            print(f"    note {lane_notes.note_path(lane, item['chat'])}")
+
+
+def cmd_stamp(args, roster):
+    """Record that a lane has read a pinned chat up to now.
+
+    Written by the lane session itself once it has judged a pulled block, and
+    deliberately a separate step from being shown the messages: a turn that
+    was asked about something else and never looked at them must not lose
+    them. Stamping after deciding nothing mattered is correct and expected --
+    that is what keeps a dismissed thread from coming back forever.
+    """
+    chat = one_chat(roster, args.target)
+    lane = _lane_or_die(args.lane, chat)
+    ts = lane_notes.stamp(lane, chat, args.ts or None, roster=roster)
+    if not ts:
+        print(f"{chat.label}: nothing in the chat to stamp -- watermark left alone.")
+        return
+    print(f"{chat.label}: {lane.prefix} has read up to {ts}.")
+    print(f"  {lane_notes.watermark_path(lane)}")
 
 
 def cmd_drafts(args, roster):
@@ -1122,6 +1267,10 @@ the roster
   wadraft watch <jid> --person Sergey
   wadraft mode Anna auto
   wadraft lang Anna ru
+  wadraft lane Anna vz
+  wadraft pending vz
+  wadraft stamp Anna
+  wadraft lane Anna none
   wadraft brief Anna
   wadraft unwatch Anna
 
@@ -1217,6 +1366,15 @@ def build_parser():
     l = sub.add_parser("lang"); l.add_argument("target"); l.add_argument("lang")
     l.set_defaults(fn=cmd_lang)
 
+    ln = sub.add_parser("lane"); ln.add_argument("target")
+    ln.add_argument("lane", nargs="?", default="",
+                    help="a lane prefix (o, vz, ...), or none to unpin; "
+                         "omitted, it prints where the chat is pinned")
+    ln.add_argument("--keep-history", action="store_true",
+                    help="leave this conversation's earlier drafting "
+                         "transcripts in the project they were written in")
+    ln.set_defaults(fn=cmd_lane)
+
     pe = sub.add_parser("person"); pe.add_argument("name")
     pe.add_argument("--phone", action="append"); pe.add_argument("--alias", action="append")
     pe.add_argument("--dm")
@@ -1237,7 +1395,23 @@ def build_parser():
     rd.add_argument("-n", "--limit", type=int, default=30,
                     help="how many messages (newest last)")
     rd.add_argument("--days", type=int, help="only the last N days of those")
+    rd.add_argument("--since", default="",
+                    help="only messages newer than this timestamp -- what a "
+                         "lane's watermark holds")
     rd.set_defaults(fn=cmd_read)
+
+    pn = sub.add_parser("pending")
+    pn.add_argument("target", nargs="?", help="a lane prefix (o, vz); "
+                                              "all pinned lanes if omitted")
+    pn.set_defaults(fn=cmd_pending)
+
+    st = sub.add_parser("stamp"); st.add_argument("target")
+    st.add_argument("--lane", default="",
+                    help="which lane has read it (default: the chat's own pin)")
+    st.add_argument("--ts", default="",
+                    help="read up to this timestamp (default: the newest "
+                         "message in the chat)")
+    st.set_defaults(fn=cmd_stamp)
 
     d = sub.add_parser("drafts"); d.add_argument("--chat"); d.add_argument("--all", action="store_true")
     d.add_argument("--limit", type=int, default=20); d.set_defaults(fn=cmd_drafts)

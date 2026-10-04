@@ -25,6 +25,18 @@ project, it is the same one. Only one side may write it at a time, though, so
 the terminal takes it over rather than joining it -- see bin/lane, and
 lane_runner.py for the warm process the chat side talks to.
 
+A lane is also what a friend chat can be pinned to. A chat carrying `lane`
+in the friend roster (friends.FriendChat.lane) has its drafting turns run in
+that lane's directory, reading the project's files and writing its
+transcripts here beside the lane's own -- so the conversation and the case
+file are no longer two separate memories. Several chats may name one lane.
+The lane's session and a pinned chat's are still separate sessions in the
+same project: only the directory is shared, and a chat's turn may read it
+but never write it (wa_watcher_common.project_dirs). What the person said
+travels the other way as a pull rather than as a shared memory: a lane keeps
+a watermark per pinned chat in its own project and is handed the newer
+messages when the user addresses it -- see lane_notes.
+
 The map itself names real people's files, so it is not in this repo. It lives
 in a gitignored lanes.json next to this module (override with WHATSAPP_LANES_FILE);
 lanes.example.json is the tracked template. Nothing here fails when the file is
@@ -59,6 +71,14 @@ RIDE_PREFIX = "r"
 RAW_PREFIX = "x"
 BUILTIN_PREFIXES = (DIRECT_PREFIX, WADRAFT_PREFIX, RIDE_PREFIX, RAW_PREFIX)
 
+# The one prefix that is not a destination: ":help" asks what the prefixes
+# are, and is answered with the list of them. Written with nothing before the
+# colon because that is what a person types when they have forgotten which
+# letter goes where -- there is no letter left to remember. Only these words
+# match, so ":)" and ": see below" stay prose.
+HELP_PREFIX = "?"
+HELP_WORDS = ("", "help", "h", "?", "prefix", "prefixes", "lane", "lanes")
+
 # Where Claude Code keeps a session's transcript: one directory per working
 # directory, with the path's separators flattened to dashes.
 PROJECTS_ROOT = Path.home() / ".claude" / "projects"
@@ -82,10 +102,20 @@ class Lane:
         return f"[{self.prefix}]"
 
     @property
+    def transcript_dir(self):
+        """Where Claude Code keeps every transcript written in this project.
+
+        Not only this lane's own session: a friend chat pinned to this lane
+        (friends.FriendChat.lane) runs its drafting turns in this directory
+        too, so its transcripts land here beside the lane's and are openable
+        from a terminal with the same `claude --resume`.
+        """
+        return transcript_dir(self.dir)
+
+    @property
     def transcript(self):
         """Path Claude Code will write this session's transcript to."""
-        slug = self.dir.replace("/", "-")
-        return PROJECTS_ROOT / slug / f"{self.session}.jsonl"
+        return self.transcript_dir / f"{self.session}.jsonl"
 
     @property
     def started(self):
@@ -137,12 +167,56 @@ def load_lanes(path=None):
     return lanes
 
 
+def lane_for_prefix(prefix, lanes=None):
+    """The lane a prefix names, or None -- including for the built-ins.
+
+    The one lookup a caller outside the watcher wants: a friend chat carries
+    a lane prefix in the roster, and what it needs back is the project, not
+    the whole map.
+    """
+    if not prefix or prefix in BUILTIN_PREFIXES:
+        return None
+    return (lanes if lanes is not None else load_lanes()).get(prefix)
+
+
+def project_slug(directory):
+    """A project directory as Claude Code names it under ~/.claude/projects:
+    the absolute path with its separators flattened to dashes."""
+    return os.path.expanduser(directory).replace("/", "-")
+
+
+def transcript_dir(directory):
+    """Where Claude Code writes the transcripts of turns run in `directory`."""
+    return PROJECTS_ROOT / project_slug(directory)
+
+
+def move_transcript(session_id, src_dir, dst_dir):
+    """Carry one session's transcript from one project to another.
+
+    Resuming a session is a question about a directory: the CLI looks for
+    <id>.jsonl under the project it was started in, so a chat whose turns
+    move to a new cwd -- which is what pinning a friend chat to a lane does
+    -- leaves its own history behind unless the file moves with it. Returns
+    the new path when something was moved, None when there was nothing to
+    move or it is already there.
+    """
+    if not session_id:
+        return None
+    src = transcript_dir(src_dir) / f"{session_id}.jsonl"
+    dst = transcript_dir(dst_dir) / f"{session_id}.jsonl"
+    if dst.exists() or not src.exists():
+        return None
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src, dst)
+    return dst
+
+
 def split_prefix(text, lanes):
     """("vz", "rest of the message") when text is addressed to a lane.
 
     The built-in prefixes answer here too and are not in the map: "d:" is the
-    watcher's own history, "w:" is the wadraft command line, "r:" a ride and
-    "x:" any other local tool. Returns
+    watcher's own history, "w:" is the wadraft command line, "r:" a ride,
+    "x:" any other local tool, and a bare ":help" the list itself. Returns
     (None, text) when nothing is addressed, which the caller resolves as
     "whichever lane was used last" rather than as "direct".
     """
@@ -150,6 +224,9 @@ def split_prefix(text, lanes):
     if not sep:
         return None, text
     key = head.strip().lower()
+    if not key:
+        word = rest.strip().lower().lstrip("-")
+        return (HELP_PREFIX, word) if word in HELP_WORDS else (None, text)
     if key in BUILTIN_PREFIXES or key in lanes:
         return key, rest.strip()
     return None, text

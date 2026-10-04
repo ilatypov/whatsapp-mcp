@@ -47,6 +47,7 @@ from wa_watcher_common import (
     DB_PATH,
     describe_media,
     transcript_already_echoed,
+    claim_transcript_echo,
     transcript_text,
     download_media,
     edit_message,
@@ -565,6 +566,12 @@ def echo_transcript(msg_id, media_type):
     log(f"Transcript [{msg_id}]: {body[:200]}")
     if transcript_already_echoed(CHAT_JID, msg_id):
         # Said once already -- see transcript_already_echoed.
+        return text
+    if not claim_transcript_echo(CHAT_JID, msg_id):
+        # Another watcher on this same chat has it -- see
+        # claim_transcript_echo.
+        log(f"Transcript [{msg_id}] is already claimed by another watcher "
+            f"-- not echoing it twice")
         return text
     try:
         sent = send_reply(f'{VOICE_MARK} "{body}"', reply_to_message_id=msg_id)

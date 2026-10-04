@@ -11,6 +11,14 @@ edits it from the self-chat through bin/wadraft (see skills/whatsapp-drafts).
     chats    jid -> label, kind (dm/group), mode, language, aliases, person
     people   name -> the phone numbers that are them, and their 1:1 chat
 
+A chat may also carry `lane`, which pins it to one of the project lanes
+(lanes.py): its drafting turns then run in that project's directory, with
+the project's files to read and its transcripts beside the lane's own, so
+the agent answering somebody about their case is working in that case's
+project rather than guessing from the chat alone. Several chats may name
+the same lane -- two people on one case share it -- and a chat naming none
+runs exactly as it always did.
+
 A chat may also carry `grants`, `persona` and `group_auto` -- capability
 names, a persona file, and a flag for a group answering itself. All three
 are optional and validated at load time (see load_roster). They exist so a
@@ -71,6 +79,14 @@ DEFAULT_ROSTER_PATH = Path(__file__).resolve().parent / "friends.json"
 # "..", and no sneaking in a different extension), nothing a shell or a
 # filesystem would treat specially.
 PERSONA_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# A `lane` is a lanes.json prefix ("o", "vz"), held to the same bare slug as
+# a persona for the same reason: it is turned into a directory lookup and a
+# cwd without further checking. Whether the prefix names a lane that exists
+# is not asked here -- the roster loads in processes with no lane map at all
+# (tests, the bridge-side tools) and a chat must not lose its pin to that.
+# friend_ai_watcher.lane_for resolves it and logs a prefix that is unknown.
+LANE_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 MODES = ("off", "draft", "auto")
 KINDS = ("dm", "group")
@@ -191,7 +207,7 @@ class FriendChat:
 
     def __init__(self, jid, label="", kind="dm", mode="draft", lang="auto",
                  aliases=(), notes="", person="", grants=(), persona="",
-                 group_auto=False):
+                 group_auto=False, lane=""):
         self.jid = jid
         self.label = label or jid
         self.kind = kind if kind in KINDS else "dm"
@@ -223,6 +239,14 @@ class FriendChat:
         # as "it does" -- which keeps `wadraft mode <group> draft` working as
         # the ordinary way to stop it.
         self.group_auto = bool(group_auto)
+        # The project lane this chat's turns run in, by prefix -- see the
+        # module docstring. Also what lane_notes pulls on: a pinned chat's
+        # new messages are offered to that lane's own session, which judges
+        # them and files what bears on the case.
+        # Read by friend_ai_watcher.lane_for, which turns
+        # it into the cwd of the reply turn, the directory its transcript is
+        # written to, and a paragraph in the prompt naming the project.
+        self.lane = lane or ""
 
     def __repr__(self):
         return f"<FriendChat {self.label} {self.kind}/{self.mode}>"
@@ -256,6 +280,7 @@ class FriendChat:
             "grants": self.grants,
             "persona": self.persona,
             "group_auto": self.group_auto,
+            "lane": self.lane,
         }
 
     def matches(self, term):
@@ -382,6 +407,16 @@ def _valid_persona(jid, value):
     return value
 
 
+def _valid_lane(jid, value):
+    """`value` as a bare lane prefix, or "" if it is not one."""
+    if not value:
+        return ""
+    if not isinstance(value, str) or not LANE_SLUG_RE.match(value):
+        _row_warn(jid, "lane", value, "is not a bare lane prefix")
+        return ""
+    return value
+
+
 def _valid_group_auto(jid, value):
     """`value` as a bool, or False if it is not one (json null included --
     a roster row omitting the key hits the row.get default below instead,
@@ -423,6 +458,7 @@ def load_roster(path=None):
             grants=_valid_grants(jid, row.get("grants", [])),
             persona=_valid_persona(jid, row.get("persona", "")),
             group_auto=_valid_group_auto(jid, row.get("group_auto", False)),
+            lane=_valid_lane(jid, row.get("lane", "")),
         )
     people = {}
     for name, row in (raw.get("people") or {}).items():
