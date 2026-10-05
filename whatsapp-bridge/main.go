@@ -263,6 +263,23 @@ func (store *MessageStore) GetAIReplyForQuestion(questionID, chatJID string) (re
 }
 
 // Get messages from a chat
+// Oldest stored message for a chat. This is the anchor an on-demand history
+// request has to name: the phone replies with the messages immediately before
+// it, so walking further back means re-reading this after each chunk lands.
+func (store *MessageStore) GetOldestMessage(chatJID string) (id string, isFromMe bool, timestamp time.Time, found bool, err error) {
+	err = store.db.QueryRow(
+		"SELECT id, is_from_me, timestamp FROM messages WHERE chat_jid = ? ORDER BY timestamp ASC LIMIT 1",
+		chatJID,
+	).Scan(&id, &isFromMe, &timestamp)
+	if err == sql.ErrNoRows {
+		return "", false, time.Time{}, false, nil
+	}
+	if err != nil {
+		return "", false, time.Time{}, false, err
+	}
+	return id, isFromMe, timestamp, true, nil
+}
+
 func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, error) {
 	rows, err := store.db.Query(
 		"SELECT sender, content, timestamp, is_from_me, media_type, filename FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?",
@@ -399,6 +416,25 @@ type EditMessageRequest struct {
 type EditMessageResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
+}
+
+// HistoryBackfillRequest asks the primary device for the messages immediately
+// before the oldest one already stored for a chat. The sync WhatsApp pushes at
+// pairing time only reaches a few months back; everything older stays on the
+// phone until it is requested a chunk at a time.
+type HistoryBackfillRequest struct {
+	ChatJID string `json:"chat_jid"`
+	Count   int    `json:"count,omitempty"`
+}
+
+// HistoryBackfillResponse reports which message the request was anchored on.
+// The messages themselves arrive later, asynchronously, as a history sync.
+type HistoryBackfillResponse struct {
+	Success    bool   `json:"success"`
+	Message    string `json:"message"`
+	AnchorID   string `json:"anchor_id,omitempty"`
+	AnchorTime string `json:"anchor_time,omitempty"`
+	Count      int    `json:"count,omitempty"`
 }
 
 // Function to send a WhatsApp message
@@ -1609,6 +1645,42 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 		}
 	})
 
+	// Handler for pulling older history from the primary device, one chunk
+	// per call. Anchored server-side on the oldest message already stored
+	// for the chat, so a caller only has to repeat the call to keep going
+	// back; the messages land in the store asynchronously, not in the
+	// response.
+	http.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req HistoryBackfillRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if req.ChatJID == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(HistoryBackfillResponse{Message: "chat_jid is required"})
+			return
+		}
+		if req.Count <= 0 {
+			req.Count = 50 // whatsmeow's recommended chunk size
+		}
+
+		resp, err := requestHistorySync(client, messageStore, req.ChatJID, req.Count, logger)
+		if err != nil {
+			logger.Warnf("History backfill request for %s failed: %v", req.ChatJID, err)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		json.NewEncoder(w).Encode(resp)
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
@@ -1846,7 +1918,10 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 // Handle history sync events
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
-	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
+	// The sync type matters when reading the log: RECENT/FULL arrive on their
+	// own at pairing time, ON_DEMAND is a reply to /api/history.
+	fmt.Printf("Received %s history sync event with %d conversations\n",
+		historySync.Data.GetSyncType(), len(historySync.Data.Conversations))
 
 	syncedCount := 0
 	for _, conversation := range historySync.Data.Conversations {
@@ -2005,43 +2080,65 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 	}
 
-	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
+	fmt.Printf("History sync complete (%s). Stored %d messages.\n",
+		historySync.Data.GetSyncType(), syncedCount)
 }
 
-// Request history sync from the server
-func requestHistorySync(client *whatsmeow.Client) {
-	if client == nil {
-		fmt.Println("Client is not initialized. Cannot request history sync.")
-		return
+// Ask the primary device for the chunk of messages immediately before the
+// oldest one stored for a chat. The reply is asynchronous: it arrives as an
+// events.HistorySync of type ON_DEMAND and is written to the store by
+// handleHistorySync, so a caller walking further back has to wait for the
+// store to grow and then ask again against the new oldest message.
+func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, chatJID string, count int, logger waLog.Logger) (HistoryBackfillResponse, error) {
+	if client == nil || !client.IsConnected() {
+		return HistoryBackfillResponse{Message: "Not connected to WhatsApp"}, fmt.Errorf("not connected")
 	}
-
-	if !client.IsConnected() {
-		fmt.Println("Client is not connected. Please ensure you are connected to WhatsApp first.")
-		return
-	}
-
 	if client.Store.ID == nil {
-		fmt.Println("Client is not logged in. Please scan the QR code first.")
-		return
+		return HistoryBackfillResponse{Message: "Not logged in"}, fmt.Errorf("not logged in")
 	}
 
-	// Build and send a history sync request
-	historyMsg := client.BuildHistorySyncRequest(nil, 100)
-	if historyMsg == nil {
-		fmt.Println("Failed to build history sync request.")
-		return
-	}
-
-	_, err := client.SendMessage(context.Background(), types.JID{
-		Server: "s.whatsapp.net",
-		User:   "status",
-	}, historyMsg)
-
+	jid, err := types.ParseJID(chatJID)
 	if err != nil {
-		fmt.Printf("Failed to request history sync: %v\n", err)
-	} else {
-		fmt.Println("History sync requested. Waiting for server response...")
+		return HistoryBackfillResponse{Message: fmt.Sprintf("Error parsing JID: %v", err)}, err
 	}
+
+	id, isFromMe, timestamp, found, err := messageStore.GetOldestMessage(chatJID)
+	if err != nil {
+		return HistoryBackfillResponse{Message: fmt.Sprintf("Error reading the store: %v", err)}, err
+	}
+	if !found {
+		// Nothing stored means nothing to anchor on. The phone will only
+		// serve messages before a message it can be told the ID of.
+		return HistoryBackfillResponse{Message: "No stored message for this chat to anchor the request on"}, nil
+	}
+
+	info := &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     jid,
+			IsFromMe: isFromMe,
+			IsGroup:  jid.Server == types.GroupServer,
+		},
+		ID:        types.MessageID(id),
+		Timestamp: timestamp,
+	}
+
+	historyMsg := client.BuildHistorySyncRequest(info, count)
+	if historyMsg == nil {
+		return HistoryBackfillResponse{Message: "Failed to build the history sync request"}, fmt.Errorf("failed to build request")
+	}
+
+	if _, err := client.SendPeerMessage(context.Background(), historyMsg); err != nil {
+		return HistoryBackfillResponse{Message: fmt.Sprintf("Error requesting history: %v", err)}, err
+	}
+
+	logger.Infof("Requested %d messages before %s (%s) in %s", count, id, timestamp.Format("2006-01-02 15:04:05"), chatJID)
+	return HistoryBackfillResponse{
+		Success:    true,
+		Message:    fmt.Sprintf("Requested %d messages before %s in %s", count, timestamp.Format("2006-01-02 15:04:05"), chatJID),
+		AnchorID:   id,
+		AnchorTime: timestamp.Format(time.RFC3339),
+		Count:      count,
+	}, nil
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file

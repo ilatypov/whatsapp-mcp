@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Pull older WhatsApp history out of the phone, one chat at a time.
+
+The sync WhatsApp pushes when a device is paired only reaches back a few
+months -- on this machine the bridge was paired 2026-08-10 and almost every
+busy chat therefore starts 2026-05-12. Everything older still lives on the
+primary device and has to be asked for a chunk at a time.
+
+One round is: read the oldest message stored for the chat, POST it to the
+bridge's /api/history (which anchors a whatsmeow on-demand history request
+on it), then wait for the store to grow. The reply is asynchronous, so the
+only way to know it landed is to watch the oldest timestamp move. When a
+round brings nothing the phone has nothing older to give -- or is offline --
+and the chat is done.
+
+    bin/wa-backfill Heorhii Serhii --until 2025-01-01
+    bin/wa-backfill 120363383407714632@g.us --chunk 50
+
+Names are resolved through the watcher roster, so a person's second number
+is walked back too, and a bare JID is taken as given.
+"""
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from friends import load_roster
+from wa_watcher_common import DB_PATH
+
+BRIDGE = "http://127.0.0.1:8080/api/history"
+
+
+def resolve(terms, roster):
+    """[(label, jid)] for every chat the named people own, in order given."""
+    out, seen = [], set()
+    for term in terms:
+        if "@" in term:
+            label = next((c.label for c in roster.chats.values()
+                          if c.jid.lower() == term.lower()), term)
+            pairs = [(label, term)]
+        else:
+            hits = roster.find(term)
+            if not hits:
+                print(f"no watched chat matches {term!r}", file=sys.stderr)
+                continue
+            # Every number of the same human, not just the one that matched.
+            pairs = [(c.label, c.jid)
+                     for h in hits for c in roster.identity_chats(h)]
+        for label, jid in pairs:
+            if jid not in seen:
+                seen.add(jid)
+                out.append((label, jid))
+    return out
+
+
+def stats(con, jid):
+    row = con.execute(
+        "SELECT COUNT(*), MIN(timestamp) FROM messages WHERE chat_jid = ?",
+        (jid,),
+    ).fetchone()
+    return row[0], (row[1] or "")
+
+
+def ask(jid, count):
+    body = json.dumps({"chat_jid": jid, "count": count}).encode()
+    req = urllib.request.Request(
+        BRIDGE, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return {"success": False, "message": f"HTTP {e.code}: {e.read().decode()[:200]}"}
+    except OSError as e:
+        return {"success": False, "message": f"bridge unreachable: {e}"}
+
+
+def walk(con, label, jid, args):
+    total0, oldest0 = stats(con, jid)
+    if not total0:
+        print(f"  {label}: nothing stored, no anchor to ask from")
+        return 0
+    oldest = oldest0
+    for rnd in range(1, args.max_rounds + 1):
+        if args.until and oldest[:10] <= args.until:
+            print(f"  {label}: reached {args.until}, stopping")
+            break
+        resp = ask(jid, args.chunk)
+        if not resp.get("success"):
+            print(f"  {label}: {resp.get('message', 'request failed')}")
+            break
+        # The messages arrive on their own schedule; the store growing is the
+        # only acknowledgement there is.
+        deadline = time.time() + args.wait
+        moved = False
+        while time.time() < deadline:
+            time.sleep(2)
+            total, new_oldest = stats(con, jid)
+            if new_oldest and new_oldest < oldest:
+                print(f"  {label}: round {rnd} -> {new_oldest[:10]} "
+                      f"({total} stored)")
+                oldest, moved = new_oldest, True
+                break
+        if not moved:
+            print(f"  {label}: round {rnd} brought nothing older than "
+                  f"{oldest[:10]} -- phone has no more, or is offline")
+            break
+    total, oldest = stats(con, jid)
+    gained = total - total0
+    print(f"  {label}: {gained:+d} messages, now {total} from {oldest[:10]}"
+          f" (was {oldest0[:10]})")
+    return gained
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("names", nargs="+", help="roster names or chat JIDs")
+    p.add_argument("--chunk", type=int, default=50,
+                   help="messages per request (whatsmeow suggests 50)")
+    p.add_argument("--max-rounds", type=int, default=20,
+                   help="requests per chat before giving up")
+    p.add_argument("--until", default="",
+                   help="stop once the chat reaches this date (YYYY-MM-DD)")
+    p.add_argument("--wait", type=int, default=45,
+                   help="seconds to wait for a chunk to land")
+    args = p.parse_args()
+
+    roster = load_roster()
+    targets = resolve(args.names, roster)
+    if not targets:
+        return 1
+    con = sqlite3.connect(DB_PATH)
+    gained = 0
+    for label, jid in targets:
+        print(f"{label}  {jid}")
+        gained += walk(con, label, jid, args)
+    print(f"total {gained:+d} messages")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

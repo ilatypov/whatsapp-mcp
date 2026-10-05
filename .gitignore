@@ -50,3 +50,6 @@ whisper-vocab.txt
 # template next to each real one is tracked.
 personas/*.md
 !personas/*.example.md
+
+# Backups of state files, made by hand before an edit.
+*.bak
