@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("WHATSAPP_DIRECT_CHAT_JID", "test@s.whatsapp.net")
 
 import direct_session_watcher as watcher  # noqa: E402
+import friends  # noqa: E402
 import lanes  # noqa: E402
 
 
@@ -41,6 +42,22 @@ class FakeLane:
 
 
 TABLE = {"vz": FakeLane("vz"), "ym": FakeLane("ym")}
+
+EMPTY_ROSTER = friends.Roster(chats={}, path=Path(os.devnull))
+
+
+def pinned_roster():
+    """Two identities of one pinned person, a second lane, and a stranger."""
+    return friends.Roster(chats={
+        "a@s.whatsapp.net": friends.FriendChat(
+            "a@s.whatsapp.net", label="Zed-num", person="Zed Zedov",
+            lane="vz"),
+        "a@lid": friends.FriendChat(
+            "a@lid", label="Zed", person="Zed Zedov", lane="vz"),
+        "b@lid": friends.FriendChat(
+            "b@lid", label="Mykola", person="Mykola Mykolaiv", lane="ym"),
+        "c@lid": friends.FriendChat("c@lid", label="Nobody"),
+    }, path=Path(os.devnull))
 
 
 class RouteTest(unittest.TestCase):
@@ -248,16 +265,41 @@ class PrefixHelpTest(unittest.TestCase):
         self.assertEqual((key, body), ("vz", "and what did he file?"))
 
     def test_the_page_lists_every_builtin_and_every_lane(self):
-        page = watcher.prefix_help(TABLE)
+        page = watcher.prefix_help(TABLE, roster=EMPTY_ROSTER)
         for prefix in ("d:", "w:", "r:", "x:", "mcp:", "vz:", "ym:", ":help"):
             self.assertIn(prefix, page)
 
     def test_the_aligned_lines_fit_the_monospace_column(self):
-        page = watcher.prefix_help(TABLE)
-        block = page.split("```")[1].strip().splitlines()
-        self.assertTrue(block)
-        for line in block:
-            self.assertLessEqual(len(line), 24, line)
+        page = watcher.prefix_help(TABLE, roster=pinned_roster())
+        blocks = page.split("```")[1::2]
+        self.assertEqual(len(blocks), 2)
+        for block in blocks:
+            for line in block.strip().splitlines():
+                self.assertLessEqual(len(line), 24, line)
+
+    def test_a_pinned_person_is_named_against_their_lane(self):
+        page = watcher.prefix_help(TABLE, roster=pinned_roster())
+        people = page.split("```")[3].strip().splitlines()
+        self.assertEqual(people, ["Mykola ym:", "Zed    vz:"])
+
+    def test_two_identities_of_one_person_are_one_row(self):
+        page = watcher.prefix_help(TABLE, roster=pinned_roster())
+        self.assertEqual(page.count("Zed"), 1)
+
+    def test_an_unpinned_chat_is_not_in_the_page(self):
+        page = watcher.prefix_help(TABLE, roster=pinned_roster())
+        self.assertNotIn("Nobody", page)
+
+    def test_a_lane_with_nobody_pinned_prints_the_prefixes_alone(self):
+        page = watcher.prefix_help(TABLE, roster=EMPTY_ROSTER)
+        self.assertEqual(page.count("```"), 2)
+
+    def test_an_unreadable_roster_still_prints_the_prefixes(self):
+        with unittest.mock.patch.object(watcher.friends, "load_roster",
+                                        side_effect=OSError("no file")):
+            page = watcher.prefix_help(TABLE)
+        self.assertIn("vz:", page)
+        self.assertEqual(page.count("```"), 2)
 
 
 class McpEscapeTest(unittest.TestCase):

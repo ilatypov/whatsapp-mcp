@@ -445,13 +445,44 @@ PREFIX_BLURBS = (
 )
 
 
-def prefix_help(lane_table):
+def lane_people(lane_table, roster=None):
+    """[(first name, prefix)] -- which lane each pinned person's chat uses.
+
+    A lane row in the help names a directory, which is no help at all to
+    somebody asking where one person's case is handled: the project is called
+    ~/odsp and the person is not. Folded per human by lane_notes.thread_key,
+    so two identities of one friend are one row, and first names only because
+    this column is narrow and the roster's labels are sentences. A roster that
+    will not load costs the second block and nothing else -- the prefixes are
+    the part that must always print.
+    """
+    if roster is None:
+        try:
+            roster = friends.load_roster()
+        except Exception as e:                        # noqa: BLE001
+            log(f"Prefix help: no roster, listing prefixes only: {e}")
+            return []
+    rows = []
+    for prefix in sorted(lane_table):
+        for _key, chat in lane_notes.pinned_threads(lane_table[prefix],
+                                                    roster):
+            first = (chat.person or chat.label or "").strip().split()
+            if first:
+                rows.append((first[0], prefix))
+    rows.sort(key=lambda row: (row[0].lower(), row[1]))
+    return rows
+
+
+def prefix_help(lane_table, roster=None):
     """Every prefix this chat answers to, as one fenced block.
 
     Built from the map and the built-in list, so a lane added to lanes.json
     is documented by the act of adding it. A project lane is named by its
     directory and not by its label: the label is a sentence and would wrap,
-    which in a column is worse than saying less.
+    which in a column is worse than saying less. The people pinned to the
+    lanes follow in a second block rather than on the lane's own row, for the
+    same width reason -- three names beside "~/odsp" is a wrapped row, and a
+    wrapped row in a column is unreadable.
     """
     home = os.path.expanduser("~")
     rows = [(":help", "this page")]
@@ -463,10 +494,19 @@ def prefix_help(lane_table):
         rows.append((f"{prefix}:", shown))
     width = max(len(left) for left, _ in rows) + 1
     block = "\n".join(f"{left:<{width}}{what}" for left, what in rows)
-    return ("```\n" + block + "\n```\n"
+    page = ("```\n" + block + "\n```\n"
             "A message with no prefix goes to whichever of these answered "
             "last. The modelless three print their own examples: "
             "\"w: help\", \"r: help\" and \"x: help\".")
+    people = lane_people(lane_table, roster)
+    if people:
+        pad = max(len(name) for name, _ in people) + 1
+        keyw = max(len(prefix) for _, prefix in people)
+        page += ("\nWhose chats a lane is drafted with:\n```\n"
+                 + "\n".join(f"{name:<{pad}}{prefix:>{keyw}}:"
+                              for name, prefix in people)
+                 + "\n```")
+    return page
 
 # Where "home" is, for the transit and ride answers in the prompt below.
 # This chat is the owner's own, so it takes the plain environment pair rather
