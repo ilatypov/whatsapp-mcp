@@ -40,6 +40,7 @@ from wa_watcher_common import (
     RAIL_INSTRUCTIONS,
     RAIL_TOOLS,
     RIDE_TOOLS,
+    PURPOSE_RULES,
     SCOPE_RULES,
     TRANSIT_INSTRUCTIONS,
     TRANSIT_TOOLS,
@@ -329,6 +330,8 @@ To make one, build it out of the tools below: they are the only things on this m
 If the attachment doesn't come together after that, just send the text answer.
 
 A morph is for fun rather than information -- two family photos, someone then and now -- and a morph of someone who didn't ask to be morphed can land badly, so make one when it's clearly wanted and welcome.
+
+{purpose_note}
 
 {voice_note}
 
@@ -721,6 +724,7 @@ def classify_and_answer(content, is_from_me, history, media_note, past_media_not
         owner=OWNER,
         people_note=PEOPLE_NOTE,
         lookup_script=LOOKUP_SCRIPT,
+        purpose_note=PURPOSE_RULES.format(owner=OWNER, who=who),
         voice_note=VOICE_RULES, scope_note=SCOPE_RULES,
     )
     result = subprocess.run(

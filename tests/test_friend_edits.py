@@ -64,6 +64,7 @@ class ClassifyPromptEditNoteTests(unittest.TestCase):
                 audience_note="", tools_note="", project_note="",
                 edit_note='(This message was edited -- it originally said: "hey")\n',
                 prior_reply_note="", markup_note="", voice_note="", scope_note="",
+                purpose_note="",
                 persona_note="You are a helper.",
             )
         except KeyError as e:
@@ -80,7 +81,8 @@ class ClassifyPromptEditNoteTests(unittest.TestCase):
                 chat_note="", brief_note="", audience_note="", tools_note="",
                 project_note="",
                 edit_note="", prior_reply_note="", markup_note="",
-                voice_note="", scope_note="", persona_note="You are a helper.",
+                voice_note="", scope_note="", purpose_note="",
+                persona_note="You are a helper.",
             )
         except KeyError as e:
             self.fail(f"CLASSIFY_PROMPT is missing a slot: {e}")

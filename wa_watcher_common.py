@@ -229,6 +229,26 @@ SCOPE_RULES = (
     "make it in your workspace and offer it. "
 )
 
+# Handed to every prompt that writes a reply in somebody else's chat.
+# Without it a capable model keeps putting the owner in the middle of other
+# people's business: it answers a question by offering to ask someone, routes
+# two people who could speak to each other through the owner, and closes by
+# asking to be kept in the loop. It reads as helpful and is not -- it makes
+# the owner a checkpoint on somebody else's matter, and makes the reply's
+# goal the owner's involvement rather than the other person's problem.
+PURPOSE_RULES = (
+    "PURPOSE. The reply exists to help {who}, not to give {owner} a part in "
+    "it. When {who} can do a thing themselves, say how and leave them to it; "
+    "when somebody else is the person to speak to, name that person and let "
+    "the two of them talk directly rather than offering to pass it along. Do "
+    "not ask to be kept in the loop, do not ask to be told how it went, and "
+    "do not make {owner} the step everything has to come through. {owner} "
+    "does not want to be an obstacle in other people's business and is not "
+    "doing this in order to be needed. Say {owner} will come back to them "
+    "only when the answer is genuinely {owner}'s to give: something only "
+    "{owner} knows, owns, or has to decide. "
+)
+
 ATTACH_INSTRUCTIONS = (
     "To send a file (image/video/document) along with your reply, put a "
     "line by itself anywhere in it: 'ATTACH: /absolute/path/to/file' -- "

@@ -23,7 +23,7 @@ import lanes                      # noqa: E402
 import direct_session_watcher     # noqa: E402
 import family_ai_watcher          # noqa: E402
 import friend_ai_watcher          # noqa: E402
-from wa_watcher_common import SCOPE_RULES, VOICE_RULES  # noqa: E402
+from wa_watcher_common import PURPOSE_RULES, SCOPE_RULES, VOICE_RULES  # noqa: E402
 
 
 class VoiceRuleText(unittest.TestCase):
@@ -91,6 +91,40 @@ class ScopeRuleText(unittest.TestCase):
         for name, tmpl in prompts.items():
             with self.subTest(name):
                 self.assertIn("scope_note", re.findall(r"\{(\w+)\}", tmpl))
+
+
+class PurposeRuleText(unittest.TestCase):
+    """A reply is for the person it is written to, not for the owner's role in
+    it.
+
+    Drafts kept routing other people through the owner -- offering to pass a
+    question along to somebody they could ask themselves, and closing by
+    asking to be kept in the loop -- which turns the owner into a checkpoint
+    on business that was never theirs.
+    """
+
+    def test_says_what_it_forbids(self):
+        rendered = PURPOSE_RULES.format(owner="Owner", who="Anna")
+        for phrase in ("PURPOSE.", "talk directly", "kept in the loop",
+                       "obstacle"):
+            self.assertIn(phrase, rendered)
+
+    def test_it_still_allows_the_answers_that_are_the_owner_s(self):
+        rendered = PURPOSE_RULES.format(owner="Owner", who="Anna")
+        self.assertIn("only when the answer is genuinely Owner's to give",
+                      rendered)
+
+    def test_no_long_dashes_either(self):
+        self.assertNotIn("\u2014", PURPOSE_RULES)
+
+    def test_both_reply_prompts_have_a_purpose_slot(self):
+        prompts = {
+            "family reply": family_ai_watcher.CLASSIFY_PROMPT,
+            "friend reply": friend_ai_watcher.CLASSIFY_PROMPT,
+        }
+        for name, tmpl in prompts.items():
+            with self.subTest(name):
+                self.assertIn("purpose_note", re.findall(r"\{(\w+)\}", tmpl))
 
 
 if __name__ == "__main__":

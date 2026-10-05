@@ -58,6 +58,7 @@ from wa_watcher_common import (
     RIDE_TOOLS,
     TRANSIT_INSTRUCTIONS,
     TRANSIT_TOOLS,
+    PURPOSE_RULES,
     SCOPE_RULES,
     VOICE_MARK,
     VOICE_RULES,
@@ -331,6 +332,8 @@ Ground everything you say about an attachment in what is actually in the file, n
 {tools_note}
 {project_note}
 {markup_note}
+
+{purpose_note}
 
 {voice_note}
 
@@ -1191,7 +1194,9 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         audience_note=audience_note, tools_note=tools_note,
         persona_note=persona_note, project_note=project_note,
         edit_note=edit_note, prior_reply_note=prior_reply_note,
-        markup_note=WHATSAPP_MARKUP, voice_note=VOICE_RULES, scope_note=SCOPE_RULES,
+        markup_note=WHATSAPP_MARKUP, voice_note=VOICE_RULES,
+        scope_note=SCOPE_RULES,
+        purpose_note=PURPOSE_RULES.format(owner=OWNER, who=who),
     )
     # A resumed session already holds the briefing, the notes, the tool
     # instructions and the history, so the follow-up says only what is new.
