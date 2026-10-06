@@ -67,7 +67,10 @@ MAIL_SEND = HOME / "mail" / "bin" / "mail-send"
 
 # The long-lived token minted by `claude setup-token`, kept in the login
 # keyring rather than in a file, and read only at the moment it is needed.
-KEYRING_SERVICE = "code-token/claude.com"
+# Which keyring entry holds it is a per-machine choice, so it comes from the
+# environment; the fallback is a name, not anybody's name.
+KEYRING_SERVICE = os.environ.get(
+    "CLAUDE_TOKEN_KEYRING_SERVICE") or "claude-code-token/anthropic.com"
 
 # Both watcher units load this via EnvironmentFile=, so a line here is what
 # moves them onto the token -- but the line names the keyring entry rather than
@@ -612,11 +615,16 @@ def enable_keyring_token_in_env(service=KEYRING_SERVICE):
 
 def restart_watchers():
     """Pick up the new environment. EnvironmentFile is read at start, so a
-    running watcher keeps the old credential until it is restarted."""
+    running watcher keeps the old credential until it is restarted.
+
+    `try-restart` rather than `restart`: a watcher that is deliberately stopped
+    must stay stopped. On 2026-10-05 a credential rotation used `restart` and
+    so started the retired family watcher, which then worked through three days
+    of backlog and posted six replies into that group."""
     results = []
     for unit in watcher_units():
         try:
-            proc = subprocess.run(["systemctl", "--user", "restart", unit],
+            proc = subprocess.run(["systemctl", "--user", "try-restart", unit],
                                   capture_output=True, text=True, timeout=120)
             results.append((unit, proc.returncode == 0,
                             (proc.stderr or "").strip()[:120]))

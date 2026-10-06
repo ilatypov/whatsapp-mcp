@@ -67,6 +67,7 @@ import friends
 import lane_notes
 import lane_runner
 import lanes
+import model_guard
 import usage_budget
 from wa_watcher_common import (
     PROJECT_DIR,
@@ -124,7 +125,6 @@ CLAUDE_TIMEOUT = 900
 # self-chat can be pinned to one model without moving every terminal session
 # with it, or left to follow the global setting.
 DIRECT_MODEL = os.environ.get("WHATSAPP_DIRECT_MODEL", "").strip()
-MODEL_ARGS = ["--model", DIRECT_MODEL] if DIRECT_MODEL else []
 # Describing an interjected photo happens between two reads of a resident's
 # pipe, so it is capped well under the 120 s a first-turn attachment gets:
 # better a bare path than a turn that goes quiet for two minutes.
@@ -885,6 +885,22 @@ def log(msg):
     return _log(LOG_PATH, msg)
 
 
+def model_args():
+    """`--model` for one `claude -p`, resolved at the moment it is spawned.
+
+    DIRECT_MODEL is the pin; model_guard may override it with a cheaper
+    model when the account's five-hour window is nearly spent (see that
+    module). Resolved per spawn rather than once at import so the switch
+    needs no restart and never lands on a turn already in flight -- the
+    model a conversation is answered with is fixed for the whole of it.
+    """
+    model = model_guard.model_for(DIRECT_MODEL)
+    if model and model != DIRECT_MODEL:
+        log(f"model_guard: 5h window hot, this turn runs on {model} "
+            f"instead of {DIRECT_MODEL or 'the CLI default'}")
+    return ["--model", model] if model else []
+
+
 def send_reply(text, media_path=None, gif=False, reply_to_message_id=None):
     return _send_reply(
         CHAT_JID, REPLY_PREFIX, text, media_path=media_path, gif=gif,
@@ -975,7 +991,7 @@ def summarize_session(state):
     args = [
         "claude", "-p",
         "--disallowedTools", "Bash Edit Write NotebookEdit",
-    ] + MODEL_ARGS
+    ] + model_args()
     try:
         result = subprocess.run(args, input=prompt, capture_output=True,
                                 text=True, timeout=120)
@@ -1020,7 +1036,7 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
         "--permission-mode", "bypassPermissions",
         "--output-format", "stream-json",
         "--verbose",
-    ] + MODEL_ARGS
+    ] + model_args()
     if not with_mcp:
         # No MCP unless this turn asked for it: the whatsapp server and the
         # claude.ai connectors together are ~190 MB of resident memory while
@@ -1040,7 +1056,7 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
     last_text = None
     cost_usd = None
     rate_info = None
-    # Which model the CLI actually resolved to. MODEL_ARGS names an alias at
+    # Which model the CLI actually resolved to. model_args() names an alias at
     # most, and may name nothing at all, so the id in the stream is the only
     # place the answer is written down.
     model_id = None

@@ -24,8 +24,13 @@ from wa_watcher_common import (model_label, rate_limit_note,  # noqa: E402
 
 
 def info(five, seven, status="allowed", hours=2):
-    now = datetime.datetime.now()
-    at = int((now + datetime.timedelta(hours=hours)).timestamp())
+    return info_at(five, seven,
+                   datetime.datetime.now() + datetime.timedelta(hours=hours),
+                   status=status)
+
+
+def info_at(five, seven, when, status="allowed"):
+    at = int(when.timestamp())
     return {
         "status": status,
         "unifiedWindows": {
@@ -60,8 +65,15 @@ class RateLimitNoteTests(unittest.TestCase):
         self.assertIn("5h 2%", note)
 
     def test_a_reset_today_is_a_clock_and_a_later_one_names_its_day(self):
-        today = rate_limit_note(info(0.9, 0.1, hours=1))
-        later = rate_limit_note(info(0.9, 0.1, hours=30))
+        # Pinned to a local noon instead of "an hour from now": run in the
+        # last hour before local midnight, a +1h reset falls on tomorrow and
+        # gets named with its day, which is the other case entirely.
+        noon = datetime.datetime.now().replace(hour=12, minute=0, second=0,
+                                               microsecond=0)
+        today = rate_limit_note(info_at(0.9, 0.1, noon + datetime.timedelta(hours=1)),
+                                now=noon)
+        later = rate_limit_note(info_at(0.9, 0.1, noon + datetime.timedelta(hours=30)),
+                                now=noon)
         self.assertRegex(today, r"resets \d+:\d\d [AP]M\)")
         self.assertRegex(later, r"resets [A-Z][a-z]{2} \d+:\d\d [AP]M\)")
 

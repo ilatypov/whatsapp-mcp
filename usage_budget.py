@@ -87,6 +87,19 @@ def _empty():
     return {"entries": [], "windows": {}, "observed_at": 0}
 
 
+def _window_dict(windows, key):
+    """One window's stored reading, old or new shape.
+
+    Before resetsAt was tracked, a window was a bare float. A file written
+    by a not-yet-restarted watcher can still hold that shape, so both are
+    read here rather than treating the old one as corrupt.
+    """
+    window = (windows or {}).get(key)
+    if isinstance(window, (int, float)):
+        return {"utilization": float(window)}
+    return window or {}
+
+
 def _read(path=None):
     try:
         with open(path or STATE_PATH) as f:
@@ -158,9 +171,14 @@ def note_windows(info, path=None):
     windows = info.get("unifiedWindows") or {}
     keep = {}
     for key, _secs in WINDOWS:
-        used = (windows.get(key) or {}).get("utilization")
+        window = windows.get(key) or {}
+        used = window.get("utilization")
         if isinstance(used, (int, float)):
-            keep[key] = float(used)
+            entry = {"utilization": float(used)}
+            resets_at = window.get("resetsAt")
+            if isinstance(resets_at, (int, float)):
+                entry["resets_at"] = float(resets_at)
+            keep[key] = entry
     if not keep:
         return
 
@@ -169,6 +187,36 @@ def note_windows(info, path=None):
         state["observed_at"] = time.time()
 
     _update(mutate, path)
+
+
+def window_reading(key="five_hour", path=None, now=None):
+    """The raw utilization and reset time for one window, account-wide.
+
+    Unlike `estimate`, this is not scaled by any chat's share of the
+    ledger -- it is the number `rate_limit_note` itself would print, for a
+    caller that needs the account's own standing rather than one chat's
+    slice of it. `utilization` is None when the reading is missing or
+    older than UTILIZATION_MAX_AGE; `utilization_raw` is the same number
+    with no age gate at all, and `resets_at` is returned regardless of
+    staleness, since "this window already rolled over" is exactly the
+    thing a stale reading can still tell you -- and inside a window whose
+    reset time has not arrived, an old utilization is a floor rather than
+    a guess, because utilization within one window only ever climbs.
+    """
+    now = time.time() if now is None else now
+    state = _read(path)
+    observed_at = state.get("observed_at") or 0
+    fresh = (now - observed_at) <= UTILIZATION_MAX_AGE
+    window = _window_dict(state.get("windows"), key)
+    used = window.get("utilization")
+    numeric = float(used) if isinstance(used, (int, float)) else None
+    return {
+        "utilization": numeric if fresh else None,
+        "utilization_raw": numeric,
+        "resets_at": window.get("resets_at"),
+        "observed_at": observed_at,
+        "fresh": fresh,
+    }
 
 
 def record(chat_key, cost, kind="turn", path=None, now=None):
@@ -218,7 +266,7 @@ def estimate(chat_key, path=None, now=None):
             if entry.get("chat") == str(chat_key):
                 used += cost
         share = (used / total) if total > 0 else 0.0
-        utilization = windows.get(key) if fresh else None
+        utilization = _window_dict(windows, key).get("utilization") if fresh else None
         out[key] = {
             "share": share,
             "used": used,

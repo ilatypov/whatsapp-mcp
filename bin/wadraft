@@ -34,9 +34,14 @@
       --uploads N                  how many of your own uploads to list (0 off)
     wadraft attach <id> <offer>    put an offered file on a draft (--none clears)
     wadraft show <id>              one draft in full, with its attachment
-    wadraft amend <remark>         tell the chat's agent what is wrong with the
-                                   newest draft; its rewrite replaces it
-                                   (no id, no quotes -- the rest of the line)
+    wadraft amend [<id>] <remark>  tell the chat's agent what is wrong with a
+                                   draft; its rewrite replaces it (the newest
+                                   waiting one without an id, and no quotes --
+                                   the rest of the line is the remark)
+    wadraft fix <name> <text>      the newest message already sent into that
+                                   chat, rewritten in place -- WhatsApp allows
+                                   it for about 15 minutes, and the text goes
+                                   exactly as typed
     wadraft send [<id>]            send it (the newest waiting one by default)
     wadraft drop <id> [reason]     discard it
 
@@ -67,7 +72,7 @@ import friends
 import lane_notes
 import lanes
 from friends import FriendChat, Person, load_roster
-from wa_watcher_common import send_reply
+from wa_watcher_common import edit_message, send_reply
 
 # Whether `say` rewrites by default. On: a note typed from the phone is a
 # rough one -- typed in a hurry, often in the wrong language for the chat it
@@ -81,7 +86,7 @@ IRON_BY_DEFAULT = os.environ.get("WHATSAPP_SAY_IRON", "").strip() \
 def joined(value):
     """The words of a text argument, as one string.
 
-    `say` and `amend` take their text unquoted -- the rest of the command
+    `say`, `fix` and `amend` take their text unquoted -- the rest of the command
     line, however many words that is -- because they are typed from a phone,
     where a pair of quotes around a sentence is three extra taps and an
     apostrophe inside one is a parse error. argparse hands those back as a
@@ -1028,6 +1033,71 @@ def newest_pending(verb):
     return waiting[0]
 
 
+EDIT_WINDOW_MINUTES = 15
+
+
+def cmd_fix(args, roster):
+    """Correct a message that has already gone into a chat.
+
+    `amend` reworks a draft that has not left yet; this one reaches a
+    message the other person can already see. WhatsApp lets the sender edit
+    its own message for about fifteen minutes, and that window is the whole
+    of what this can do: inside it a wrong fact can be withdrawn instead of
+    chased by a correction, and once it closes the only honest move is
+    another message, which is what this says when it is too late.
+
+    The text replaces the message whole, so write the corrected message and
+    not the correction to it, in the chat's own language. It goes exactly as
+    typed, with no ironing pass -- a sentence written to fix one error is the
+    last place to let a rewrite in. The prefix of the original is kept, so
+    the edited message still reads as coming from the same hand.
+    """
+    chat = one_chat(roster, args.target)
+    text = joined(args.text)
+    if not text:
+        die(f"Nothing to put in its place -- "
+            f"`wadraft fix {args.target} <the corrected message>`.")
+    import sqlite3
+    from wa_watcher_common import DB_PATH
+    con = sqlite3.connect(DB_PATH)
+    # This chat only -- an edit, like a quote, cannot reach into the other
+    # thread of a linked person -- and nothing already deleted for everyone.
+    found = con.execute(
+        "select id, content, timestamp from messages where chat_jid=? "
+        "and is_from_me=1 and deleted_at is null and content!='' "
+        "order by timestamp desc limit 1", (chat.jid,)).fetchone()
+    con.close()
+    if not found:
+        die(f"Nothing of ours to fix in {chat.label}.")
+    msg_id, old, ts = found[0], found[1] or "", found[2]
+    try:
+        when = datetime.fromisoformat(str(ts)[:19]).replace(tzinfo=timezone.utc)
+        minutes = int((datetime.now(timezone.utc) - when).total_seconds()) // 60
+    except ValueError:
+        minutes = None
+    if minutes is not None and minutes >= EDIT_WINDOW_MINUTES:
+        die(f"Too late -- that message went {ago(ts)} ago, and WhatsApp lets the "
+            f"sender edit for about {EDIT_WINDOW_MINUTES} minutes.\n"
+            f"`wadraft say {args.target} --raw <text>` sends the correction as a "
+            f"message of its own.")
+    kept = re.match(r"\s*(\[[^\]]{1,12}\]\s*)", old)
+    prefix = kept.group(1) if kept else ""
+    body = text if not prefix or text.startswith(prefix.strip()) else prefix + text
+    try:
+        result = edit_message(chat.jid, msg_id, body)
+    except Exception as e:
+        die(f"Edit failed: {e}\nThe message in {chat.label} still reads as it did.")
+    if not (result or {}).get("success"):
+        die(f"Edit refused: {(result or {}).get('message', 'no reason given')}\n"
+            f"The message in {chat.label} still reads as it did.")
+    # Same reason as in `say`: a warm session is told only what newly
+    # arrived, so it would go on answering out of the words it wrote.
+    friend_ai_watcher.invalidate_session(roster, chat)
+    print(f"Edited in {chat.label} -- {msg_id}.")
+    print(f"  was: {old[len(prefix):].strip()}")
+    print(f"  now: {body[len(prefix):].strip()}")
+
+
 def cmd_amend(args, roster):
     """Hand the owner's remark about the waiting draft back to its agent.
 
@@ -1036,11 +1106,32 @@ def cmd_amend(args, roster):
     the briefing and history the draft came out of. A correction typed on a
     phone in English does not have to be the words that go to a Ukrainian
     friend.
+
+    The remark is the rest of the line, unquoted, and a draft id may stand in
+    front of it -- `amend d7 too formal` -- which is what the refusal to guess
+    between several waiting drafts asks for. A first word shaped like an id
+    that names no draft is an error rather than the opening word of a remark:
+    the alternative is reworking the wrong draft out of a typo.
     """
-    comment = joined(args.text)
+    words = list(args.text)
+    wanted = None
+    if words and re.fullmatch(r"d\d+", words[0]):
+        wanted, words = words[0], words[1:]
+    comment = joined(words)
     if not comment:
-        die("Nothing to say about it -- `wadraft amend make it shorter`.")
-    d = newest_pending("amend")
+        die("Nothing to say about it -- `wadraft amend make it shorter`."
+            if not wanted else
+            f"Nothing to say about {wanted} -- `wadraft amend {wanted} make it shorter`.")
+    if wanted:
+        d = drafts.get(wanted)
+        if not d:
+            die(f"No draft {wanted}. `wadraft drafts` shows what is waiting.")
+        if d["status"] != drafts.PENDING:
+            die(f"{d['id']} is already {d['status']} -- there is nothing waiting to "
+                f"rework. `wadraft fix {d['chat_label']} <text>` reaches a message "
+                f"that has already gone.")
+    else:
+        d = newest_pending("amend")
     chat = roster.chats.get(d["chat_jid"])
     if not chat:
         die(f"{d['id']} is for {d['chat_label']}, which is no longer watched -- "
@@ -1281,7 +1372,8 @@ worth knowing
   send and amend with nothing after
   them mean the one waiting draft,
   and refuse to guess when more
-  than one is waiting.
+  than one is: name it, as in
+  "amend d7 too formal".
   say goes through the chat's own
   agent unless you add --raw.
   From the self-chat, "w: send d7"
@@ -1447,6 +1539,10 @@ def build_parser():
                     help="send the words exactly as typed, no rewriting")
     sy.set_defaults(fn=cmd_say)
 
+    fx = sub.add_parser("fix"); fx.add_argument("target")
+    fx.add_argument("text", nargs="*", default=[])
+    fx.set_defaults(fn=cmd_fix)
+
     of = sub.add_parser("offers")
     of.add_argument("target", nargs="?", help="a watched chat, or a lane prefix (vz)")
     of.add_argument("--lane", help="a project lane, when its prefix could also name a chat")
@@ -1466,8 +1562,8 @@ def build_parser():
 
     s = sub.add_parser("show"); s.add_argument("id"); s.set_defaults(fn=cmd_show)
 
-    # No id and no quotes: the draft is the one that is waiting, and the
-    # remark is the rest of the line.
+    # No quotes: the remark is the rest of the line, with an optional draft
+    # id in front of it, and no id at all means the one that is waiting.
     am = sub.add_parser("amend"); am.add_argument("text", nargs="*", default=[])
     am.set_defaults(fn=cmd_amend)
 

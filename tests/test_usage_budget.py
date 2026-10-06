@@ -23,8 +23,11 @@ os.environ.setdefault("WHATSAPP_DIRECT_CHAT_JID", "test@s.whatsapp.net")
 import usage_budget  # noqa: E402
 
 
-def windows(five, seven):
-    return {"unifiedWindows": {"five_hour": {"utilization": five},
+def windows(five, seven, five_resets_at=None):
+    five_window = {"utilization": five}
+    if five_resets_at is not None:
+        five_window["resetsAt"] = five_resets_at
+    return {"unifiedWindows": {"five_hour": five_window,
                                "seven_day": {"utilization": seven}}}
 
 
@@ -85,6 +88,20 @@ class BudgetTests(unittest.TestCase):
         usage_budget.note_windows(windows(0.99, 0.99), path=self.path)
         self.spend("chat@x", 50.0)
         self.assertTrue(usage_budget.may_spend(None, path=self.path)[0])
+
+    def test_window_reading_carries_resets_at_past_the_freshness_window(self):
+        reset_epoch = time.time() + 1800
+        usage_budget.note_windows(windows(0.92, 0.10, five_resets_at=reset_epoch),
+                                  path=self.path)
+        reading = usage_budget.window_reading("five_hour", path=self.path)
+        self.assertAlmostEqual(reading["utilization"], 0.92)
+        self.assertEqual(reading["resets_at"], reset_epoch)
+        # Hours later the utilization reading is stale and dropped, but the
+        # reset time it carried is still a plain fact about the window.
+        later = time.time() + usage_budget.UTILIZATION_MAX_AGE + 60
+        stale = usage_budget.window_reading("five_hour", path=self.path, now=later)
+        self.assertIsNone(stale["utilization"])
+        self.assertEqual(stale["resets_at"], reset_epoch)
 
     def test_junk_is_survived_and_free_calls_are_not_ledgered(self):
         usage_budget.note_windows(None, path=self.path)

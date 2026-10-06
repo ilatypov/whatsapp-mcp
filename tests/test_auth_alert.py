@@ -192,11 +192,11 @@ class EnvFileWriteTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = self._env(tmp, "WHATSAPP_DIRECT_CHAT_JID=1@lid\n")
             with patch.object(auth_alert, "ENV_FILE", path):
-                replaced = auth_alert.enable_keyring_token_in_env("code-token/claude.com")
+                replaced = auth_alert.enable_keyring_token_in_env("some-entry/example.com")
             body = path.read_text()
             mode = stat.S_IMODE(path.stat().st_mode)
         self.assertFalse(replaced)
-        self.assertIn("CLAUDE_TOKEN_KEYRING_SERVICE=code-token/claude.com", body)
+        self.assertIn("CLAUDE_TOKEN_KEYRING_SERVICE=some-entry/example.com", body)
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", body)
         self.assertIn("WHATSAPP_DIRECT_CHAT_JID=1@lid", body)  # preserved
         self.assertEqual(mode, 0o600)
@@ -390,6 +390,34 @@ class ReportFromWatcherTest(unittest.TestCase):
         with patch.object(auth_alert, "alert") as alert:
             self.assertTrue(auth_alert.report_failure_from_watcher(REAL_FAILURE))
             alert.assert_called_once()
+
+
+class RestartWatchersTest(unittest.TestCase):
+    def test_uses_try_restart_so_a_stopped_watcher_stays_stopped(self):
+        """A rotation must not revive a watcher somebody retired.
+
+        On 2026-10-05 this used plain `restart`, which starts an inactive unit:
+        the retired family watcher came up, replayed three days of backlog from
+        its stale watermark and posted six replies into that group.
+        """
+        calls = []
+
+        class Done:
+            returncode = 0
+            stderr = ""
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            return Done()
+
+        with patch.object(auth_alert, "watcher_units", lambda: ("a.service", "b.service")), \
+             patch.object(auth_alert.subprocess, "run", fake_run):
+            results = auth_alert.restart_watchers()
+
+        self.assertEqual([u for u, _, _ in results], ["a.service", "b.service"])
+        for argv in calls:
+            self.assertEqual(argv[:3], ["systemctl", "--user", "try-restart"])
+            self.assertNotIn("restart", argv[3:])
 
 
 if __name__ == "__main__":

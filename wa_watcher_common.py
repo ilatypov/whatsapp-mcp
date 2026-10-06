@@ -1602,7 +1602,25 @@ def revoke_message(chat_jid, message_id):
         REVOKE_API_URL, data=payload, headers={"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
+        result = json.loads(resp.read().decode())
+    # Keep the local row in step with the chat, the way the bridge's /api/edit
+    # handler does for an edit. A revoke we send ourselves arrives back as no
+    # event, so deleted_at would otherwise stay null and the message would go
+    # on looking live to everything that reads the store -- `wadraft fix`
+    # among them, which would edit a message nobody can see any more.
+    # Best-effort: the revoke has already gone out on the WhatsApp side.
+    if result.get("success"):
+        try:
+            con = sqlite3.connect(DB_PATH)
+            con.execute(
+                "update messages set deleted_at=? where id=? and chat_jid=?",
+                (datetime.datetime.now(datetime.timezone.utc).isoformat(sep=" "),
+                 message_id, chat_jid))
+            con.commit()
+            con.close()
+        except Exception as e:
+            print(f"Revoked {message_id} but failed to mark it deleted locally: {e}")
+    return result
 
 
 def download_media(message_id, chat_jid):
