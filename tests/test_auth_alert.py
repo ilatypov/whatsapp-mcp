@@ -4,7 +4,8 @@ Plain unittest, no third-party dependency. Run with:
     python3 -m unittest discover -s tests
 from the repo root.
 
-Nothing here touches the real credentials, the real .env, the real keyring, or
+Nothing here touches the real credentials, the real .env, the real keyring,
+the real log or state file, or
 sends anything: every path that would leave the process is patched, and the
 files under test are built in a temporary directory. The keyring is never
 consulted at all -- a test that reads a live credential is a test that leaks
@@ -33,6 +34,30 @@ import auth_alert  # noqa: E402
 REAL_FAILURE = "Failed to authenticate: OAuth session expired and could not be refreshed"
 
 DAY = 24 * 3600
+
+# The log and the state file default to the real ones in the repo root, and a
+# test that reaches log() or the alert path writes there. It did: REAL_FAILURE
+# and "auth alert itself failed: RuntimeError: boom" sat in the live log on
+# 2026-10-08 and 2026-10-09, read during an outage as real failures. A test
+# that wants its own path still patches over this one.
+_scratch = None
+_module_patches = []
+
+
+def setUpModule():
+    global _scratch
+    _scratch = tempfile.TemporaryDirectory()
+    for name in ("LOG_PATH", "STATE_PATH"):
+        p = patch.object(auth_alert, name, Path(_scratch.name) / name.lower())
+        p.start()
+        _module_patches.append(p)
+
+
+def tearDownModule():
+    for p in reversed(_module_patches):
+        p.stop()
+    _module_patches.clear()
+    _scratch.cleanup()
 
 
 class LooksLikeAuthFailureTest(unittest.TestCase):

@@ -119,6 +119,11 @@ CHAT_JID = require_chat_jid("WHATSAPP_DIRECT_CHAT_JID")
 POLL_SECONDS = 10
 WAKE_PORT = 8091
 REPLY_PREFIX = "[claude] "
+# Everything this machine posts into the self-chat, not just the replies. The
+# auth alert lands here too, as "[auth] ..."; taken for a message, it is a
+# turn that fails auth, which raises another alert -- on 2026-10-09 that ran
+# every 20s until the watcher was stopped.
+OWN_PREFIXES = (REPLY_PREFIX, "[auth] ")
 CLAUDE_TIMEOUT = 900
 # Which model answers here. Unset, the CLI's own default (~/.claude/settings.json)
 # decides, which is what this watcher did before the variable existed -- so the
@@ -1514,7 +1519,7 @@ def collect_interjections(key, state, lane_table, answered):
         text = (content or "").strip()
         # Our own progress notes are messages in this chat too, and feeding
         # one back would be a loop.
-        if text.startswith(REPLY_PREFIX):
+        if text.startswith(OWN_PREFIXES):
             continue
         if not text and not media_type:
             continue
@@ -1704,7 +1709,7 @@ def main():
                     continue
 
                 has_text = bool(content and content.strip())
-                is_own_reply = has_text and content.startswith(REPLY_PREFIX)
+                is_own_reply = has_text and content.startswith(OWN_PREFIXES)
                 has_media = bool(media_type)
 
                 if (has_text or has_media) and not is_own_reply:
