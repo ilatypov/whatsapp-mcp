@@ -151,6 +151,17 @@ class ShouldEmailTest(unittest.TestCase):
 
 
 class CredentialExpiryTest(unittest.TestCase):
+    """The /login session's own clock. Only warnable when it is in force, so
+    these pin the long-lived token out of the environment; the cases where it
+    is present are in LoginSessionUnusedTest."""
+
+    def setUp(self):
+        env = patch.dict(os.environ, {}, clear=False)
+        env.start()
+        os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        os.environ.pop("CLAUDE_TOKEN_KEYRING_SERVICE", None)
+        self.addCleanup(env.stop)
+
     def _creds(self, tmp, session_delta, access_delta=3600, now=None):
         now = now or time.time()
         path = Path(tmp) / "creds.json"
@@ -202,6 +213,114 @@ class CredentialExpiryTest(unittest.TestCase):
             with patch.object(auth_alert, "CREDENTIALS_PATH", Path(tmp) / "nope.json"):
                 problems, _ = auth_alert.check_claude_credentials(time.time())
         self.assertTrue(any(sev == "failed" for sev, _ in problems))
+
+
+class LoginSessionUnusedTest(unittest.TestCase):
+    """With the watchers on the keyring token, the /login session decides
+    nothing -- so its expiry is context, not an alert. Regression: on
+    2026-10-05 the switchover moved them onto the token and the alert then
+    mailed daily about the credential nobody was using, heading for a subject
+    line saying the watchers were down while they were answering."""
+
+    def setUp(self):
+        env = patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "tok"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _creds(self, tmp, session_delta, now):
+        path = Path(tmp) / "creds.json"
+        path.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "x", "refreshToken": "y",
+            "expiresAt": int((now + 3600) * 1000),
+            "refreshTokenExpiresAt": int((now + session_delta) * 1000),
+        }}))
+        return path
+
+    def test_expiring_session_is_facts_only(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(auth_alert, "CREDENTIALS_PATH",
+                              self._creds(tmp, 2 * DAY, now)):
+                problems, facts = auth_alert.check_claude_credentials(now)
+        self.assertEqual(problems, [])
+        self.assertTrue(facts["login_session_unused"])
+        self.assertIn("session_expires_at", facts)
+
+    def test_lapsed_session_is_not_a_failure(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(auth_alert, "CREDENTIALS_PATH",
+                              self._creds(tmp, -DAY, now)):
+                problems, _ = auth_alert.check_claude_credentials(now)
+        self.assertEqual(problems, [])
+
+    def test_missing_credentials_file_is_not_a_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(auth_alert, "CREDENTIALS_PATH", Path(tmp) / "nope.json"):
+                problems, facts = auth_alert.check_claude_credentials(time.time())
+        self.assertEqual(problems, [])
+        self.assertTrue(facts["login_session_unused"])
+
+    def test_the_body_marks_the_session_unused(self):
+        now = time.time()
+        body = auth_alert.compose_message(
+            "ok", [], {"session_expires_at": now + 2 * DAY,
+                       "login_session_unused": True,
+                       "cli_token_in_use": True},
+            None, "not attempted", now)
+        self.assertIn("(unused)", body)
+
+
+class TokenInForceTest(unittest.TestCase):
+    """The alert's own timer gets EnvironmentFile=.env and nothing else, so
+    the token's value is never in its environment -- only the keyring entry
+    the switchover named. Deciding from the value alone would read every
+    switched-over machine as still running on /login."""
+
+    def setUp(self):
+        self.env = patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        os.environ.pop("CLAUDE_TOKEN_KEYRING_SERVICE", None)
+        self.addCleanup(self.env.stop)
+
+    def test_token_in_the_environment_counts(self):
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "tok"
+        self.assertTrue(auth_alert.token_in_force()[0])
+
+    def test_no_keyring_entry_named_means_login_is_in_force(self):
+        in_force, why = auth_alert.token_in_force()
+        self.assertFalse(in_force)
+        self.assertIn("CLAUDE_TOKEN_KEYRING_SERVICE", why)
+
+    def test_a_named_entry_holding_a_token_counts(self):
+        os.environ["CLAUDE_TOKEN_KEYRING_SERVICE"] = "svc"
+        with patch.object(auth_alert, "keyring_token", return_value=("tok", "found")):
+            self.assertTrue(auth_alert.token_in_force()[0])
+
+    def test_a_named_entry_holding_nothing_does_not(self):
+        os.environ["CLAUDE_TOKEN_KEYRING_SERVICE"] = "svc"
+        with patch.object(auth_alert, "keyring_token", return_value=(None, "empty")):
+            in_force, why = auth_alert.token_in_force()
+        self.assertFalse(in_force)
+        self.assertIn("empty", why)
+
+    def test_an_unrecorded_mint_date_is_estimated_not_reported(self):
+        # The token is opaque: the date cannot be recovered, so nagging about
+        # it asks for something nobody can give. First sight is the bound.
+        now = time.time()
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "tok"
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(auth_alert, "STATE_PATH", Path(tmp) / "state.json"):
+                problems, facts = auth_alert.check_cli_token(now)
+                again, _ = auth_alert.check_cli_token(now + DAY)
+                state = auth_alert.load_state()
+        self.assertEqual(problems, [])
+        self.assertEqual(again, [])
+        self.assertTrue(facts["cli_token_expiry_is_estimate"])
+        self.assertAlmostEqual(facts["cli_token_expires_at"], now + 365 * DAY, delta=5)
+        # Recorded once: a later run must not keep sliding the expiry out.
+        self.assertAlmostEqual(state["cli_token_minted_at"], now, delta=5)
 
 
 class EnvFileWriteTest(unittest.TestCase):

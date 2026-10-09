@@ -16,6 +16,10 @@ Three things follow from that, and this module is all three:
   - WARN AHEAD. The credentials carry their own expiry timestamps, so the last
     working moment is knowable in advance. Reaching a user before the break is
     worth far more than reaching them after it.
+  - WARN ONLY ABOUT THE CREDENTIAL IN FORCE. Two credentials can sit on the
+    machine and only one is used; the other's clock breaks nothing. Warning
+    about it trains the reader to ignore the alert, and ends in a subject
+    line saying the watchers are down while they answer. See token_in_force().
   - USE A CHANNEL THAT SURVIVES THE FAILURE. WhatsApp is the obvious place to
     shout, and usually works -- Claude auth and WhatsApp auth fail
     independently. But "usually" is the wrong bar for the one message whose
@@ -197,8 +201,57 @@ def _ms_to_epoch(value):
     return n / 1000.0 if n > 1e11 else float(n)
 
 
+def _login_problem(severity, text, facts):
+    """A /login-only problem, dropped when that credential is not in use."""
+    if login_session_unused():
+        facts["login_session_unused"] = True
+        return [], facts
+    return [(severity, text)], facts
+
+
+def login_session_unused():
+    """True when the watchers are running on the long-lived keyring token.
+
+    The `/login` session and the `setup-token` token are alternative
+    credentials, not layers: whichever is in CLAUDE_CODE_OAUTH_TOKEN is the
+    one every `claude -p` uses, and the other one's clock then decides
+    nothing. Warning about an unused credential is how this alert ends up
+    mailing daily, and eventually saying the watchers are down while they are
+    answering perfectly well -- so when the token is in force the /login
+    session is reported as context and never as a problem. It is still read:
+    a human at a terminal uses it, and the facts are worth printing.
+
+    Liveness is not inferred from this. check_claude_live() makes a real call
+    with whatever credential is in force, so a dead token still fails loudly."""
+    return bool(token_in_force()[0])
+
+
+def token_in_force():
+    """Is the long-lived token the credential the watchers use? (bool, why).
+
+    Two ways it can be, and this process usually sees the second one. A
+    watcher is launched through systemd/with-claude-token, which reads the
+    keyring and puts the token in CLAUDE_CODE_OAUTH_TOKEN -- but this alert is
+    started by its own timer with only EnvironmentFile=.env, so the token
+    itself is not in its environment and looking for it alone would conclude
+    the watchers are on /login when they are not. What .env does carry is
+    CLAUDE_TOKEN_KEYRING_SERVICE, written by the switchover, naming where the
+    token lives; a token actually stored there is what the next watcher start
+    will use, so that is the honest test from out here."""
+    if os.environ.get(TOKEN_ENV_VAR):
+        return True, "CLAUDE_CODE_OAUTH_TOKEN is set in this environment"
+    if not os.environ.get(KEYRING_ENV_VAR):
+        return False, f"{KEYRING_ENV_VAR} is not set, so .env names no token"
+    token, note = keyring_token()
+    if not token:
+        return False, f"{KEYRING_SERVICE} is named but holds no token ({note})"
+    return True, f"the watchers start on the token at {KEYRING_SERVICE}"
+
+
 def check_claude_credentials(now=None):
     """Expiry of the `/login` OAuth session, read straight from disk.
+
+    Silent whenever login_session_unused(): facts only, no problems.
 
     Two clocks matter and they are not the same. accessToken.expiresAt lapses
     every few hours and is refreshed silently -- it says nothing about health.
@@ -213,13 +266,13 @@ def check_claude_credentials(now=None):
         with open(CREDENTIALS_PATH) as f:
             creds = json.load(f)
     except FileNotFoundError:
-        return [("failed", "no Claude credentials file; the CLI is logged out")], facts
+        return _login_problem("failed", "no Claude credentials file; the CLI is logged out", facts)
     except (OSError, json.JSONDecodeError) as exc:
-        return [("failed", f"cannot read Claude credentials: {type(exc).__name__}")], facts
+        return _login_problem("failed", f"cannot read Claude credentials: {type(exc).__name__}", facts)
 
     oauth = creds.get("claudeAiOauth") or {}
     if not oauth:
-        return [("failed", "credentials file has no claudeAiOauth section")], facts
+        return _login_problem("failed", "credentials file has no claudeAiOauth section", facts)
 
     access_at = _ms_to_epoch(oauth.get("expiresAt"))
     session_at = _ms_to_epoch(oauth.get("refreshTokenExpiresAt"))
@@ -228,6 +281,8 @@ def check_claude_credentials(now=None):
         facts["access_token_expires_at"] = access_at
     if session_at:
         facts["session_expires_at"] = session_at
+    if login_session_unused():
+        facts["login_session_unused"] = True
 
     if session_at is None:
         # No stated session expiry: nothing to warn ahead about, and saying so
@@ -242,6 +297,8 @@ def check_claude_credentials(now=None):
     # cannot refresh, the next turn is the one that breaks.
     if access_at and access_at <= now and session_at and session_at <= now:
         problems.append(("failed", "access token stale with no usable refresh token"))
+    if problems and login_session_unused():
+        return [], facts
     return problems, facts
 
 
@@ -255,24 +312,36 @@ def check_cli_token(now=None):
     now = now or time.time()
     problems = []
     facts = {}
-    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-    if not token:
+    # Not just this process's environment: the watchers get the token from the
+    # keyring at start, so an entry named in .env is a token in use even
+    # though the timer that runs this check never sees its value. Without
+    # that, dropping the /login warning would leave no credential warnable at
+    # all -- the used one invisible and the unused one silenced.
+    in_force, why = token_in_force()
+    if not in_force:
         return problems, facts
     facts["cli_token_in_use"] = True
+    facts["cli_token_why"] = why
 
     state = load_state()
     minted = state.get("cli_token_minted_at")
     lifetime = state.get("cli_token_lifetime_seconds", 365 * 24 * 3600)
     if not minted:
-        problems.append((
-            "unknown",
-            "CLAUDE_CODE_OAUTH_TOKEN is set but its mint date was never "
-            "recorded, so its expiry cannot be predicted",
-        ))
-        return problems, facts
+        # An unrecorded mint date used to be reported as "unknown", which
+        # mails about something nobody can answer: the token is opaque, so
+        # the date is not recoverable, and a nag that cannot be acted on is
+        # the same noise the /login warning was. First sight is a sound lower
+        # bound -- the token cannot have been minted after this machine saw
+        # it -- so record that, flagged as an estimate, and warn off it.
+        minted = now
+        state["cli_token_minted_at"] = minted
+        state["cli_token_mint_date_is_estimate"] = True
+        save_state(state)
 
     expires_at = minted + lifetime
     facts["cli_token_expires_at"] = expires_at
+    if state.get("cli_token_mint_date_is_estimate"):
+        facts["cli_token_expiry_is_estimate"] = True
     if expires_at <= now:
         problems.append(("failed", "the long-lived CLI token has expired"))
     elif expires_at - now <= WARN_AHEAD_SECONDS:
@@ -761,11 +830,13 @@ def compose_message(severity, problems, facts, url, url_note, now=None,
         lines += ["", f"  Automatic switchover: {transition_note}."]
 
     if facts.get("session_expires_at"):
-        lines += ["", f"  /login session expires:  {fmt_when(facts['session_expires_at'], now)}"]
+        unused = " (unused)" if facts.get("login_session_unused") else ""
+        lines += ["", f"  /login session expires:  {fmt_when(facts['session_expires_at'], now)}{unused}"]
     if facts.get("access_token_expires_at"):
         lines.append(f"  access token expires:    {fmt_when(facts['access_token_expires_at'], now)}")
     if facts.get("cli_token_expires_at"):
-        lines.append(f"  CLI token expires:       {fmt_when(facts['cli_token_expires_at'], now)}")
+        approx = " (estimated)" if facts.get("cli_token_expiry_is_estimate") else ""
+        lines.append(f"  CLI token expires:       {fmt_when(facts['cli_token_expires_at'], now)}{approx}")
     elif facts.get("cli_token_in_use"):
         lines.append("  CLI token:               in use, mint date unknown")
     if facts.get("whatsapp_devices") is not None:
