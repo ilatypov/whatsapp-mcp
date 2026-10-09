@@ -420,5 +420,35 @@ class RestartWatchersTest(unittest.TestCase):
             self.assertNotIn("restart", argv[3:])
 
 
+class BrokenCliTest(unittest.TestCase):
+    """2026-10-09: an npm-blocked postinstall left a claude binary that could
+    not exec, and the report read like an auth failure."""
+
+    def setUp(self):
+        self.which = patch.object(auth_alert.shutil, "which", return_value="/usr/local/bin/claude")
+        self.which.start()
+        self.addCleanup(self.which.stop)
+
+    def test_an_unexecutable_cli_is_broken_not_an_auth_failure(self):
+        err = OSError(8, "Exec format error")
+        with patch.object(auth_alert.subprocess, "run", side_effect=err):
+            problems, facts = auth_alert.check_claude_live()
+        self.assertEqual([sev for sev, _ in problems], ["broken"])
+        self.assertIn("Exec format error", problems[0][1])
+
+    def test_a_working_cli_is_not_broken(self):
+        ok = subprocess.CompletedProcess([], 0, "2.1.295 (Claude Code)", "")
+        with patch.object(auth_alert.subprocess, "run", return_value=ok):
+            self.assertIsNone(auth_alert.cli_breakage())
+
+    def test_message_says_reinstall_and_not_to_rotate(self):
+        body = auth_alert.compose_message(
+            "broken", [("broken", "the claude CLI is installed but will not run")],
+            {}, None, "not attempted", now=time.time())
+        self.assertIn("install.cjs", body)
+        self.assertIn("do not rotate", body)
+        self.assertNotIn("claude setup-token", body)
+
+
 if __name__ == "__main__":
     unittest.main()

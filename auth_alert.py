@@ -349,6 +349,25 @@ def probe_claude(env=None, timeout=120):
     return True, "credentials accepted"
 
 
+def cli_breakage(timeout=30):
+    """Why the claude CLI cannot be executed at all, or None when it can.
+
+    Not an auth question, and it must not be reported as one. On 2026-10-09 an
+    auto-update ran under npm 12, which blocks install scripts by default, so
+    the package's postinstall (install.cjs, which puts the native binary at
+    bin/claude.exe) never ran and every exec failed with ENOEXEC. Every turn
+    and every check failed with it, and what the owner saw first was an
+    expired-token line -- so they rotated a token that was fine."""
+    try:
+        subprocess.run(["claude", "--version"], capture_output=True,
+                       text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError as exc:
+        return exc.strerror or type(exc).__name__
+    return None
+
+
 def check_claude_live(timeout=120):
     """Ask the server, which is the only check that cannot be stale.
 
@@ -359,6 +378,12 @@ def check_claude_live(timeout=120):
     facts = {}
     if not shutil.which("claude"):
         return [("unknown", "the claude CLI is not on PATH")], facts
+
+    broken = cli_breakage()
+    if broken:
+        facts["cli_broken"] = broken
+        return [("broken", f"the claude CLI is installed but will not run ({broken}) "
+                           "-- a broken install, not an auth problem")], facts
 
     rc, payload, _ = auth_status()
     if payload.get("authMethod"):
@@ -413,7 +438,9 @@ def check_all(now=None):
     problems += p
     facts.update(f)
 
-    if any(sev == "failed" for sev, _ in problems):
+    if any(sev == "broken" for sev, _ in problems):
+        severity = "broken"
+    elif any(sev == "failed" for sev, _ in problems):
         severity = "failed"
     elif any(sev == "expiring" for sev, _ in problems):
         severity = "expiring"
@@ -717,6 +744,7 @@ def compose_message(severity, problems, facts, url, url_note, now=None,
     """The alert body. Same text by email and WhatsApp, so there is one story."""
     now = now or time.time()
     head = {
+        "broken": f"The claude CLI on {HOST_LABEL} is broken -- the WhatsApp watchers cannot answer.",
         "failed": f"Claude auth has FAILED on {HOST_LABEL} -- the WhatsApp watchers cannot answer.",
         "expiring": f"Claude auth on {HOST_LABEL} is about to expire.",
         "unknown": f"Claude auth on {HOST_LABEL} could not be fully checked.",
@@ -744,6 +772,18 @@ def compose_message(severity, problems, facts, url, url_note, now=None,
         lines.append(f"  WhatsApp paired devices: {facts['whatsapp_devices']}")
 
     lines += ["", "To fix it:"]
+    if severity == "broken":
+        lines += [
+            "",
+            "  The credentials were not checked and are probably fine; do not rotate them.",
+            f"  Reinstall the native binary on {HOST_LABEL}:",
+            "    node \"$(npm root -g)/@anthropic-ai/claude-code/install.cjs\"",
+            "  and if npm blocked the update's install script (npm >= 12):",
+            "    npm config set allow-scripts=@anthropic-ai/claude-code --location=user",
+            "",
+            f"Checked at {local_stamp(now)}.",
+        ]
+        return redact("\n".join(lines))
     if url:
         lines += [
             "",
@@ -844,12 +884,13 @@ def alert(force=False, mint=True, now=None):
     send, reason = should_email(state, severity, now,
                                force or bool(facts.get("transitioned")))
     url, url_note = (None, "not attempted")
-    if mint and (send or force) and not facts.get("transitioned"):
+    if mint and (send or force) and not facts.get("transitioned") and severity != "broken":
         url, url_note = mint_auth_url()
 
     body = compose_message(severity, problems, facts, url, url_note, now,
                            transition_note=transition_note)
     subject = {
+        "broken": f"[{HOST_LABEL}] claude CLI is BROKEN -- WhatsApp watchers are down",
         "failed": f"[{HOST_LABEL}] Claude auth FAILED -- WhatsApp watchers are down",
         "switched": f"[{HOST_LABEL}] Claude auth switched to the long-lived token",
         "expiring": f"[{HOST_LABEL}] Claude auth expires soon",
@@ -865,7 +906,7 @@ def alert(force=False, mint=True, now=None):
 
     if not send:
         log(f"email suppressed ({reason}); severity={severity}")
-        return 1 if severity == "failed" else 0
+        return 1 if severity in ("failed", "broken") else 0
 
     ok, detail = send_email(subject, body,
                             os.environ.get("AUTH_ALERT_EMAIL_TO"),
@@ -876,7 +917,7 @@ def alert(force=False, mint=True, now=None):
         state.setdefault("first_alert_at", now)
         state["last_severity"] = severity
         save_state(state)
-    return 1 if severity == "failed" else 0
+    return 1 if severity in ("failed", "broken") else 0
 
 
 def report_failure_from_watcher(text, now=None):
