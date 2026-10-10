@@ -14,7 +14,12 @@ UNITS=()
 for u in "$SRC_DIR"/*.service "$SRC_DIR"/*.timer; do
   [ -e "$u" ] && UNITS+=("$(basename "$u")")
 done
-mapfile -t WATCHERS < <("$SRC_DIR/watcher-units.sh")
+# --live: a retired watcher is still linked below, so it can be started by
+# hand, but enabling it would put it back in default.target.wants and start it
+# at every login.
+mapfile -t WATCHERS < <("$SRC_DIR/watcher-units.sh" --live)
+mapfile -t RETIRED < <(comm -23 \
+  <("$SRC_DIR/watcher-units.sh") <("$SRC_DIR/watcher-units.sh" --live))
 
 if [ ! -f "$SRC_DIR/../.env" ]; then
   echo "error: $SRC_DIR/../.env is missing -- copy .env.example to .env and" >&2
@@ -33,8 +38,17 @@ systemctl --user daemon-reload
 # stop and restart along with it.
 systemctl --user enable whatsapp-mcp.service "${WATCHERS[@]}" whatsapp-logs.service
 # The timer, not the service it triggers: enabling a oneshot service would run
-# it at boot and never again, which is the opposite of what it is for.
-systemctl --user enable whatsapp-auth-check.timer transit-gtfs.timer via-rail.timer
+# it at boot and never again, which is the opposite of what it is for. The
+# exception is voipmail.service, whose [Install] hangs it off mail-sync.service
+# so it runs after every sync, not at boot.
+systemctl --user enable whatsapp-auth-check.timer transit-gtfs.timer via-rail.timer voipmail.service
+# Retirement is asserted, not assumed: an earlier install may have enabled the
+# unit before it was retired, and that symlink would start it at login.
+for u in "${RETIRED[@]:-}"; do
+  [ -n "$u" ] || continue
+  systemctl --user disable "$u" >/dev/null 2>&1 || true
+  echo "linked but not enabled (retired): $u"
+done
 
 echo
 echo "Installed. Start (or restart) them all with:"

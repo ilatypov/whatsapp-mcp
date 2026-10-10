@@ -15,9 +15,10 @@ set -euo pipefail
 SESSION=services
 WINDOW=whatsapp
 # Bridge first: it is the one the watchers depend on, so it reads top-down.
-# The watchers are discovered, not listed -- see watcher-units.sh.
+# The watchers are discovered, not listed -- see watcher-units.sh. --live, so a
+# retired watcher does not keep a pane tailing a journal that will never move.
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-mapfile -t UNITS < <(echo whatsapp-mcp.service; "$SRC_DIR/watcher-units.sh")
+mapfile -t UNITS < <(echo whatsapp-mcp.service; "$SRC_DIR/watcher-units.sh" --live)
 
 tail_cmd() { echo "journalctl --user -u $1 -f -n 200"; }
 

@@ -1,3 +1,8 @@
+# Retired: this watcher is no longer part of the running set. The marker
+# below is what watcher-units.sh reads, so the installer does not enable it
+# and the tmux log window does not give it a pane. It stays linked, so it
+# can still be started by hand.
+# retired
 [Unit]
 Description=Family WhatsApp group AI watcher
 After=whatsapp-mcp.service
