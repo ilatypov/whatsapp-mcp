@@ -181,6 +181,25 @@ func (store *MessageStore) GetMessageContent(id, chatJID string) (content string
 	return content, true, nil
 }
 
+// A stored message's attribution and text, for quoting it in an outgoing
+// reply -- see buildQuoteContext. The quoted_message_id comes back too, so
+// an edit of one of our own replies can rebuild the quote it was sent with
+// instead of dropping it (see /api/edit).
+func (store *MessageStore) GetMessageForQuote(id, chatJID string) (sender, content, mediaType, quotedID string, isFromMe, found bool, err error) {
+	err = store.db.QueryRow(
+		`SELECT sender, content, COALESCE(media_type, ''), COALESCE(quoted_message_id, ''), is_from_me
+		FROM messages WHERE id = ? AND chat_jid = ?`,
+		id, chatJID,
+	).Scan(&sender, &content, &mediaType, &quotedID, &isFromMe)
+	if err == sql.ErrNoRows {
+		return "", "", "", "", false, false, nil
+	}
+	if err != nil {
+		return "", "", "", "", false, false, err
+	}
+	return sender, content, mediaType, quotedID, isFromMe, true, nil
+}
+
 // Update the content of an existing message in place. WhatsApp delivers an
 // edit as a new event wrapping a ProtocolMessage that references the
 // original message's ID rather than as an update to the original message, so
@@ -383,8 +402,10 @@ type SendMessageRequest struct {
 	// file arrives as a still image however it is flagged.
 	GifPlayback bool `json:"gif_playback,omitempty"`
 	// Optional: the message ID of the question this message answers. When
-	// set, the bridge records reply -> question in ai_reply_links so that if
-	// the question later gets deleted, a watcher can look up and revoke its
+	// set, two things happen. The message goes out as a WhatsApp reply,
+	// quoting that question in the chat (see buildQuoteContext), and the
+	// bridge records reply -> question in ai_reply_links so that if the
+	// question later gets deleted, a watcher can look up and revoke its
 	// own reply (see MessageStore.RecordAIReplyLink / GetAIReplyForQuestion).
 	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
@@ -437,10 +458,130 @@ type HistoryBackfillResponse struct {
 	Count      int    `json:"count,omitempty"`
 }
 
+// What an upload left us holding: the pointers WhatsApp hands back when a
+// file goes up, kept so the outgoing row can record them. Without them a
+// message we sent ourselves is only a filename in the store, and its caption
+// cannot be edited later without replacing the file with plain text.
+type sentMedia struct {
+	URL           string
+	DirectPath    string
+	MediaKey      []byte
+	FileSHA256    []byte
+	FileEncSHA256 []byte
+	FileLength    uint64
+}
+
+// The mime type a file's extension implies, mirroring the switch inside
+// sendWhatsAppMessage. The store keeps a sent file's name but not its mime
+// type, and rebuilding a media message for a caption edit needs one.
+func mimeForFilename(name string) string {
+	switch strings.ToLower(strings.TrimPrefix(filepath.Ext(name), ".")) {
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "ogg":
+		return "audio/ogg; codecs=opus"
+	case "mp4":
+		return "video/mp4"
+	case "avi":
+		return "video/avi"
+	case "mov":
+		return "video/quicktime"
+	case "pdf":
+		return "application/pdf"
+	default:
+		return "application/octet-stream"
+	}
+}
+
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, gifPlayback bool) (bool, string, string) {
+// The JID to name as the author of a message being quoted. WhatsApp wants
+// the sender of the quoted message here, and the local mirror keeps only the
+// bare user part of it, so the server has to be put back: our own JID when we
+// sent it, the other party's when it is a 1:1 chat, and the participant's in
+// a group -- where a sender already carrying a server (a @lid participant) is
+// taken as it stands.
+func quoteParticipant(client *whatsmeow.Client, chatJID types.JID, sender string, isFromMe bool) string {
+	if isFromMe && client.Store.ID != nil {
+		return client.Store.ID.ToNonAD().String()
+	}
+	if chatJID.Server != types.GroupServer {
+		return chatJID.ToNonAD().String()
+	}
+	if strings.Contains(sender, "@") {
+		return sender
+	}
+	return types.NewJID(sender, types.DefaultUserServer).String()
+}
+
+// Build the ContextInfo that makes an outgoing message render as a reply to
+// an earlier one -- the quoted bubble above the text, tappable to jump to the
+// original. A stanza ID on its own is not enough: receiving clients draw the
+// bubble out of QuotedMessage and attribute it with Participant, so a context
+// carrying neither arrives as an ordinary message with no visible quote,
+// which is exactly what /api/send did before this existed.
+//
+// The quoted text comes from our own mirror of the chat, so quoting a message
+// the bridge never stored is not possible; the caller sends it unquoted
+// rather than putting an empty bubble above it.
+func buildQuoteContext(client *whatsmeow.Client, store *MessageStore, chatJID types.JID, messageID string, logger waLog.Logger) *waE2E.ContextInfo {
+	sender, content, mediaType, _, isFromMe, found, err := store.GetMessageForQuote(messageID, chatJID.String())
+	if err != nil {
+		logger.Warnf("Could not read message %s in %s to quote it: %v", messageID, chatJID, err)
+		return nil
+	}
+	if !found {
+		logger.Warnf("Not quoting %s in %s: no such message in the local store", messageID, chatJID)
+		return nil
+	}
+	// A quote preview is always text here, even when the original was a
+	// photo or a voice note: rebuilding the media message without its
+	// upload pointers would render as a broken thumbnail, while the
+	// caption (or a bare type name) reads correctly.
+	text := content
+	if text == "" {
+		text = "[" + mediaType + "]"
+	}
+	return &waE2E.ContextInfo{
+		StanzaID:      proto.String(messageID),
+		Participant:   proto.String(quoteParticipant(client, chatJID, sender, isFromMe)),
+		QuotedMessage: &waE2E.Message{Conversation: proto.String(text)},
+	}
+}
+
+// Hang a quote on a message that is already built, whatever kind it is. Plain
+// text is the one that has to change shape: Conversation has nowhere to carry
+// a ContextInfo, so a quoted text message goes as an ExtendedTextMessage.
+func attachQuote(msg *waE2E.Message, quote *waE2E.ContextInfo, text string) {
+	if quote == nil {
+		return
+	}
+	switch {
+	case msg.ImageMessage != nil:
+		msg.ImageMessage.ContextInfo = quote
+	case msg.VideoMessage != nil:
+		msg.VideoMessage.ContextInfo = quote
+	case msg.AudioMessage != nil:
+		msg.AudioMessage.ContextInfo = quote
+	case msg.DocumentMessage != nil:
+		msg.DocumentMessage.ContextInfo = quote
+	default:
+		msg.Conversation = nil
+		msg.ExtendedTextMessage = &waE2E.ExtendedTextMessage{
+			Text:        proto.String(text),
+			ContextInfo: quote,
+		}
+	}
+}
+
+func sendWhatsAppMessage(client *whatsmeow.Client, store *MessageStore, recipient string, message string, mediaPath string, gifPlayback bool, replyToMessageID string, logger waLog.Logger) (bool, string, string, *sentMedia) {
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp", ""
+		return false, "Not connected to WhatsApp", "", nil
 	}
 
 	// Create JID for recipient
@@ -454,7 +595,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
+			return false, fmt.Sprintf("Error parsing JID: %v", err), "", nil
 		}
 	} else {
 		// Create JID from phone number
@@ -465,13 +606,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	msg := &waProto.Message{}
+	var uploaded *sentMedia
 
 	// Check if we have media to send
 	if mediaPath != "" {
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err), ""
+			return false, fmt.Sprintf("Error reading media file: %v", err), "", nil
 		}
 
 		// Determine media type and mime type based on file extension
@@ -525,10 +667,19 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err), ""
+			return false, fmt.Sprintf("Error uploading media: %v", err), "", nil
 		}
 
 		fmt.Println("Media uploaded", resp)
+
+		uploaded = &sentMedia{
+			URL:           resp.URL,
+			DirectPath:    resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileSHA256:    resp.FileSHA256,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileLength:    resp.FileLength,
+		}
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
@@ -555,7 +706,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), ""
+					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), "", nil
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -605,14 +756,19 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		msg.Conversation = proto.String(message)
 	}
 
+	// Quote the message this one answers, when the caller named one.
+	if replyToMessageID != "" {
+		attachQuote(msg, buildQuoteContext(client, store, recipientJID, replyToMessageID, logger), message)
+	}
+
 	// Send message
 	sendResp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err), ""
+		return false, fmt.Sprintf("Error sending message: %v", err), "", nil
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient), string(sendResp.ID)
+	return true, fmt.Sprintf("Message sent to %s", recipient), string(sendResp.ID), uploaded
 }
 
 // Extract media info from a message. directPath comes straight from
@@ -1208,8 +1364,20 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	// Generate a local path for the file. Names come from the receive
+	// time to the second (or the sender's document name), so two photos sent
+	// together share one; give each such message its own file, suffixed with
+	// its id, or the second download silently returns the first one's bytes.
+	localName := filename
+	var sameName int
+	if err := messageStore.db.QueryRow(
+		"SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND filename = ? AND id != ?",
+		chatJID, filename, messageID,
+	).Scan(&sameName); err == nil && sameName > 0 {
+		ext := filepath.Ext(filename)
+		localName = strings.TrimSuffix(filename, ext) + "_" + messageID + ext
+	}
+	localPath = fmt.Sprintf("%s/%s", chatDir, localName)
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -1220,7 +1388,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	// Check if file already exists
 	if _, err := os.Stat(localPath); err == nil {
 		// File exists, return it
-		return true, mediaType, filename, absPath, nil
+		return true, mediaType, localName, absPath, nil
 	}
 
 	// If we don't have all the media info we need, we can't download
@@ -1275,7 +1443,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
-	return true, mediaType, filename, absPath, nil
+	return true, mediaType, localName, absPath, nil
 }
 
 // Extract direct path from a WhatsApp media URL
@@ -1343,7 +1511,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message, messageID := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.GifPlayback)
+		success, message, messageID, uploaded := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.GifPlayback, req.ReplyToMessageID, logger)
 		fmt.Println("Message sent", success, message, messageID)
 
 		// Record what we just sent in the local message store. WhatsApp does
@@ -1368,13 +1536,26 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 		// on the WhatsApp side, so a store failure must not fail the request.
 		if success && messageID != "" {
 			mediaType, filename := outgoingMediaInfo(req.MediaPath)
+			// Keep what the upload returned, not just the file's name: a
+			// caption edit (/api/edit below) rebuilds the same media message
+			// out of these pointers, and a row without them can only be
+			// replaced by plain text -- which would quietly drop the file
+			// out of the chat along with the wrong caption.
+			var mediaURL, directPath string
+			var mediaKey, fileSHA256, fileEncSHA256 []byte
+			var fileLength uint64
+			if uploaded != nil {
+				mediaURL, directPath = uploaded.URL, uploaded.DirectPath
+				mediaKey, fileSHA256 = uploaded.MediaKey, uploaded.FileSHA256
+				fileEncSHA256, fileLength = uploaded.FileEncSHA256, uploaded.FileLength
+			}
 			// Timestamp in UTC to match the format handleMessage stores for
 			// incoming messages -- watchers compare these as strings, so a
 			// local-zone offset here would sort wrong against the rest.
 			if err := messageStore.StoreMessage(
 				messageID, req.Recipient, client.Store.ID.User, req.Message,
 				time.Now().UTC(), true, mediaType, filename,
-				"", "", nil, nil, nil, 0, "",
+				mediaURL, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength, req.ReplyToMessageID,
 			); err != nil {
 				logger.Warnf("Failed to store outgoing message %s in chat %s: %v", messageID, req.Recipient, err)
 			}
@@ -1510,9 +1691,92 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 			return
 		}
 
-		editMsg := client.BuildEdit(chatJID, types.MessageID(req.MessageID), &waE2E.Message{
-			Conversation: proto.String(req.Message),
-		})
+		// What goes in the message's place. An edit replaces the message
+		// whole, so a bare Conversation sent in place of a document takes
+		// the file out of the chat along with the wrong caption. A media
+		// message's caption is the only part of it an edit can reach: build
+		// the same message again from the pointers stored at send time and
+		// put the new text in its caption.
+		body := &waE2E.Message{Conversation: proto.String(req.Message)}
+		mediaType, filename, mediaURL, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength, err :=
+			messageStore.GetMediaInfo(req.MessageID, req.Recipient)
+		if err != nil && err != sql.ErrNoRows {
+			logger.Warnf("Could not read media info for %s in %s: %v", req.MessageID, req.Recipient, err)
+		}
+		if err == nil && mediaType != "" {
+			if directPath == "" {
+				directPath = extractDirectPathFromURL(mediaURL)
+			}
+			if mediaURL == "" || len(mediaKey) == 0 {
+				// Either an incoming message, or one sent before the send
+				// path started keeping its upload pointers. The file cannot
+				// be put back, and editing it as text would delete it from
+				// the chat, so refuse and let the caller correct in a
+				// message of its own.
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(EditMessageResponse{Success: false, Message: fmt.Sprintf(
+					"the stored copy of %s keeps no upload pointers, so its caption cannot be edited "+
+						"without dropping the attachment", req.MessageID)})
+				return
+			}
+			mimetype := mimeForFilename(filename)
+			switch mediaType {
+			case "image":
+				body = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+					Caption:       proto.String(req.Message),
+					Mimetype:      proto.String(mimetype),
+					URL:           &mediaURL,
+					DirectPath:    &directPath,
+					MediaKey:      mediaKey,
+					FileEncSHA256: fileEncSHA256,
+					FileSHA256:    fileSHA256,
+					FileLength:    &fileLength,
+				}}
+			case "video":
+				body = &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+					Caption:       proto.String(req.Message),
+					Mimetype:      proto.String(mimetype),
+					URL:           &mediaURL,
+					DirectPath:    &directPath,
+					MediaKey:      mediaKey,
+					FileEncSHA256: fileEncSHA256,
+					FileSHA256:    fileSHA256,
+					FileLength:    &fileLength,
+				}}
+			case "document":
+				body = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+					Title:         proto.String(filename),
+					FileName:      proto.String(filename),
+					Caption:       proto.String(req.Message),
+					Mimetype:      proto.String(mimetype),
+					URL:           &mediaURL,
+					DirectPath:    &directPath,
+					MediaKey:      mediaKey,
+					FileEncSHA256: fileEncSHA256,
+					FileSHA256:    fileSHA256,
+					FileLength:    &fileLength,
+				}}
+			default:
+				// A voice note carries no caption at all, so there is
+				// nothing in it an edit could correct.
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(EditMessageResponse{Success: false, Message: fmt.Sprintf(
+					"a %s message has no caption to edit", mediaType)})
+				return
+			}
+		}
+
+		// An edit replaces the message whole here too, so a reply edited
+		// into plain text would lose the quote bubble it was sent with.
+		// Rebuild it from the quoted id recorded at send time -- after the
+		// media branch above, which replaces body outright.
+		if _, _, _, quotedID, _, found, qErr := messageStore.GetMessageForQuote(req.MessageID, req.Recipient); qErr != nil {
+			logger.Warnf("Could not read %s in %s to keep its quote: %v", req.MessageID, req.Recipient, qErr)
+		} else if found && quotedID != "" {
+			attachQuote(body, buildQuoteContext(client, messageStore, chatJID, quotedID, logger), req.Message)
+		}
+
+		editMsg := client.BuildEdit(chatJID, types.MessageID(req.MessageID), body)
 		_, err = client.SendMessage(context.Background(), chatJID, editMsg)
 		if err != nil {
 			logger.Warnf("Failed to edit message %s in chat %s: %v", req.MessageID, req.Recipient, err)
