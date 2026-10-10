@@ -1086,15 +1086,37 @@ def home_env(prefix=""):
     return first("HOME_ADDRESS"), first("HOME_STOP")
 
 
-def transit_home_note(address, stop):
+def not_their_home(owner):
+    """For a chat where the person talking is not the one who lives at home.
+
+    In a friend's chat "home" is the friend's, so the owner's address is named
+    only to be kept out of their trips: the agent takes theirs from the
+    briefing or the conversation, or asks for it, rather than reading the word
+    home as the owner's house.
+    """
+    return (
+        f" That is {owner}'s home, not the home of whoever is writing here: "
+        f"when they say home they mean their own, so never stand {owner}'s "
+        f"address in for it. Use their address if your briefing or this "
+        f"conversation already has it, and otherwise ask them for a street "
+        f"and city before looking anything up. Use {owner}'s address only "
+        f"when somebody is actually going to or from {owner}'s place."
+    )
+
+
+def transit_home_note(address, stop, owner=None):
     """The sentence that lets a transit prompt answer "the next bus home".
 
     Naming the nearest stop alongside the address is what makes the routine
     question cost one lookup instead of three; the prompt is told to check it
-    rather than trust it, since an agency can rename or move a stop.
+    rather than trust it, since an agency can rename or move a stop. With
+    owner given, the chat is somebody else's and the note says so instead.
     """
     if not address:
         return ""
+    if owner:
+        stop_part = f"; the nearest stop is {stop}" if stop else ""
+        return f" {owner} lives at {address}{stop_part}." + not_their_home(owner)
     if stop:
         return (
             f' Home is {address}; the nearest stop is {stop}, so "when '
@@ -1108,10 +1130,13 @@ def transit_home_note(address, stop):
     )
 
 
-def ride_home_note(address):
+def ride_home_note(address, owner=None):
     """The same fact for a ride prompt, where only the address is useful."""
     if not address:
         return ""
+    if owner:
+        return (f" {owner} lives at {address}." + not_their_home(owner)
+                + " Never pass the word home to the ride script.")
     return (
         f' Home is {address}, so "a car home" ends there and "a car from '
         f'home" starts there; give the address to the script rather than the '

@@ -191,8 +191,8 @@ OWNER = os.environ.get("WHATSAPP_FRIENDS_OWNER", "").split("/")[0].strip() \
     or "the chat owner"
 
 HOME_ADDRESS, HOME_STOP = home_env("FRIENDS_")
-HOME_NOTE = transit_home_note(HOME_ADDRESS, HOME_STOP)
-RIDE_HOME_NOTE = ride_home_note(HOME_ADDRESS)
+HOME_NOTE = transit_home_note(HOME_ADDRESS, HOME_STOP, owner=OWNER)
+RIDE_HOME_NOTE = ride_home_note(HOME_ADDRESS, owner=OWNER)
 
 REFERENCE_RE = re.compile(
     r"\b(photo|picture|pic|image|video|pdf|document|doc|file|attachment)\b"
