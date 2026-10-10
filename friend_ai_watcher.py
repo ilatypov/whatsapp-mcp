@@ -66,7 +66,9 @@ from wa_watcher_common import (
     authoring_instructions,
     authoring_tools,
     chat_attach_dir,
+    count_history_since,
     describe_media,
+    media_descriptions,
     whisper_vocab,
     download_media,
     edit_message,
@@ -235,7 +237,7 @@ def allowed_tools(work_dir=None, grants=(), project=False):
     answer is still no: the lane is read-only in the namespace the turn runs
     in and denied again by name in DISALLOWED_TOOLS.
     """
-    return "Read WebFetch " + ("Grep Glob " if project else "") + " ".join(
+    return "Read WebFetch WebSearch " + ("Grep Glob " if project else "") + " ".join(
         authoring_tools(work_dir) + TRANSIT_TOOLS + RIDE_TOOLS + RAIL_TOOLS
         + tools_for_grants(grants)
     )
@@ -320,14 +322,14 @@ New message from {who}: "{content}"
 LANGUAGE. Write in the language this conversation is actually held in -- match what the people in it write, including which of Russian and Ukrainian is being used, and don't switch languages to be helpful. Getting this wrong is worse than a mediocre answer: the tag your reply is signed with is chosen from its language, and somebody who chose to be written to in their own language notices immediately.
 
 Judge honestly whether a reply is worth writing at all. Write one when it genuinely helps {who}: answers a real question, supplies information they asked for, moves a plan forward, or offers support that means something in this particular relationship. Do not write one for pure logistics and acknowledgments ("ok", "thanks", "see you"), a bare forwarded link with no comment, or generic warmth that adds nothing. When there is nothing worth saying, that is the right answer -- silence costs nothing here.
-
+{ask_note}
 Lines in the history above marked "AI (you, already sent)" are replies you already drafted or sent in this conversation -- {who} has read them, or will once a queued one goes out, so treat them as already said. Never repeat yourself: don't restate a fact, date, price, link or piece of advice you already gave, and don't reopen with the same framing or phrasing. When the new message follows up on something you already answered, reply with only what is genuinely new, and leave the rest unsaid. If the only honest reply would restate what you already sent, output SKIP instead -- silence beats an echo. This applies to near-repeats, not just verbatim ones.
 
 If the note above says this message was edited: most edits are just typo fixes or minor rewording of something already drafted or sent -- for those, output SKIP, since a reply already exists for the original text and a cosmetic change doesn't warrant a new one. Only treat it as worth a fresh reply if the edit meaningfully changes the question or request -- a new question, an added ask, or a changed detail (date, name, amount) that changes what the right answer would be. In that case judge the edited text fully on its own merits, exactly like a new message.
 {prior_reply_note}
 {audience_note}
 
-Ground everything you say about an attachment in what is actually in the file, never in what the conversation implies it contains -- the attachment notes above are matched by a keyword heuristic, so what you were handed is often not what is being asked about. Check before you describe it, and say plainly when it is not the thing, or when you could not read it at all. If the new message contains a link, read it with WebFetch before answering about it.
+Ground everything you say about an attachment in what is actually in the file, never in what the conversation implies it contains -- the attachment notes above are matched by a keyword heuristic, so what you were handed is often not what is being asked about. Check before you describe it, and say plainly when it is not the thing, or when you could not read it at all. If the new message contains a link, read it with WebFetch before answering about it. When a fact you would state can be checked or clarified online -- an office's hours, a rule, a form, an address -- WebSearch and WebFetch are yours to use for it.
 
 {tools_note}
 {project_note}
@@ -376,6 +378,28 @@ GROUP_NOTE = (
     "This is a group: everyone in it reads what you write. Say nothing about "
     "one member that they would not want the others to read, and nothing "
     "about {owner}'s private business."
+)
+# CLASSIFY_PROMPT's {ask_note}, and only ever filled for `wadraft answer`
+# (see answer_message). It turns the turn around in two ways: the judgment
+# the prompt asks for -- is a reply worth writing at all -- has already been
+# made by the person who went looking for this message, and the message is
+# not the one that just arrived, which every other instruction in that prompt
+# assumes it is.
+ANSWER_NOTE = (
+    "{owner} picked this message out of the conversation themselves and asked "
+    "you to reply to it, so whether a reply is worth writing is already "
+    "decided -- write one. It is not the newest message: everything after it "
+    "in the history above has already happened, so answer it as the older "
+    "message it is, do not open as though they had just written, and do not "
+    "say again anything that has been said since.{instruction} Output SKIP "
+    "only if replying would mean stating something you have not checked or "
+    "cannot know -- not merely because the message looks too small to answer."
+)
+# The second half of it, when the owner said what the reply should do.
+ANSWER_INSTRUCTION = (
+    " {owner} also says what the reply should do, and that outranks your own "
+    "reading of the message: do what it asks, and nothing it does not ask "
+    "for. In {owner}'s words: \"{instruction}\""
 )
 
 
@@ -560,6 +584,102 @@ def fetch_linked_history(roster, chat, before_ts, limit):
                      for row in _fetch_history(other.jid, before_ts, limit))
     pairs.sort(key=lambda pair: str(pair[0][3]))
     return pairs[-limit:]
+
+
+# How far back `wadraft answer` looks for the message a needle names. Well
+# past the history a prompt is given (HISTORY_LIMIT): the point of naming a
+# message by hand is that it is no longer the newest one, and the one worth
+# digging out is usually the one that has been sitting unanswered.
+MATCH_LIMIT = 300
+
+# ...and the same reach expressed in days, because a count is the wrong unit
+# for "the one sitting unanswered": in a chat that says two hundred things a
+# day, 300 messages is a day and a half, and the thing being looked for was
+# said on Tuesday. The two are a floor and not a choice -- the window read is
+# whichever of them reaches further back -- so a quiet chat keeps the 300 it
+# always had and a loud one stops hiding last week behind yesterday.
+MATCH_DAYS = 10
+
+# A ceiling on that, because ten days of a busy group is thousands of rows and
+# each media row costs a cached-description lookup. Hit, it means the newest
+# MATCH_SCAN_CAP rather than the whole window, which is said out loud rather
+# than silently narrowing the search.
+MATCH_SCAN_CAP = 2000
+
+
+def window_limit(roster, chat, days=MATCH_DAYS, limit=MATCH_LIMIT, since=None):
+    """How many messages to fetch to cover a stretch of this person's thread.
+
+    The stretch is `days` back from now, or `since` for a timestamp somebody
+    else is holding -- a lane's watermark, normally -- which wins when given.
+
+    Counted across their linked identities, the same set fetch_linked_history
+    merges, so a window is not eaten by the identity they happen to be writing
+    from today. Returns (limit, capped): `limit` never below the count floor
+    and never above MATCH_SCAN_CAP, and `capped` saying the window was wider
+    than the cap so a caller can admit it rather than quietly truncating.
+    """
+    cutoff = str(since or "")
+    if not cutoff:
+        if not days:
+            return limit, False
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(days=days)).strftime("%Y-%m-%d")
+    want = sum(count_history_since(c.jid, cutoff)
+               for c in roster.identity_chats(chat))
+    return min(max(limit, want), MATCH_SCAN_CAP), want > MATCH_SCAN_CAP
+
+
+def find_messages(roster, chat, needle, limit=MATCH_LIMIT, days=MATCH_DAYS):
+    """The messages of this conversation that contain `needle`, oldest first.
+
+    How `wadraft answer` identifies one message. A needle rather than an id,
+    because an id is not something anybody reads off a phone: it is matched
+    case-insensitively, with runs of whitespace flattened on both sides, so a
+    phrase typed in a hurry still matches one that was wrapped in the chat.
+
+    Matched against the cached description of an attachment as well as the
+    text -- which is what lets a voice note be named by the words it was
+    transcribed with, since its own row carries no text at all.
+
+    Replies this watcher wrote are skipped: the owner is choosing something to
+    answer, and our own messages are not that. The owner's own are kept --
+    following up on a line you wrote yourself is as real a reason to write as
+    answering theirs.
+
+    The stretch searched is MATCH_DAYS of days or MATCH_LIMIT of messages,
+    whichever reaches further back (window_limit) -- `days=0` for the count
+    alone.
+    """
+    want = " ".join((needle or "").split()).lower()
+    if not want:
+        return []
+    limit, _capped = window_limit(roster, chat, days, limit)
+    # One read of the description cache for the whole window, not one per
+    # media row: at these sizes the per-row read is the cost of the search.
+    descs = media_descriptions()
+    found = []
+    for row, origin in fetch_linked_history(roster, chat, "9999-12-31", limit):
+        msg_id, _sender, content, ts, is_from_me, media_type, filename = row
+        text = (content or "").strip()
+        if is_ai_message(text):
+            continue
+        spoken = transcript_text(descs.get(msg_id, "")) if media_type else ""
+        hay = " ".join(f"{text} {spoken or ''} {filename or ''}".split()).lower()
+        if want not in hay:
+            continue
+        found.append({
+            "id": msg_id,
+            "ts": str(ts),
+            "chat": origin,
+            "from": message_speaker(roster, origin, msg_id, is_from_me),
+            "is_from_me": bool(is_from_me),
+            "media_type": media_type or "",
+            "text": text,
+            "spoken": spoken or "",
+            "excerpt": (text or spoken or f"({media_type or 'no text'})")[:300],
+        })
+    return found
 
 
 def format_history(roster, chat, pairs, own_replies=()):
@@ -1082,7 +1202,8 @@ def watcher_progress(label, watched=True):
 
 def classify_and_answer(chat, who, audience, content, history, media_note,
                         past_media_note, quoted_note, resume_id=None,
-                        space=None, edit_note="", prior_reply_note=""):
+                        space=None, edit_note="", prior_reply_note="",
+                        ask_note="", progress=True):
     """The reply this message deserves, or None for one not worth sending.
 
     `edit_note`/`prior_reply_note` are only ever non-empty for an edited
@@ -1091,6 +1212,11 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     reply on record, the note steering the model toward judging whether the
     edit is a meaningful change rather than re-litigating whether to reply
     at all. Both default to "" for an ordinary new message.
+
+    `ask_note` is the paragraph carried by a reply the owner asked for by hand
+    (ANSWER_NOTE), and `progress` is off for that one: the command they typed
+    prints its own result straight back to them, and a line per tool call into
+    the same chat would be the turn talking over its own answer.
 
     Returns (answer, session, model): the text (CLASSIFY_FAILED when the call
     itself failed), the session the turn ran in for the next one to resume,
@@ -1197,6 +1323,7 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         markup_note=WHATSAPP_MARKUP, voice_note=VOICE_RULES,
         scope_note=SCOPE_RULES,
         purpose_note=PURPOSE_RULES.format(owner=OWNER, who=who),
+        ask_note=ask_note,
     )
     # A resumed session already holds the briefing, the notes, the tool
     # instructions and the history, so the follow-up says only what is new.
@@ -1208,7 +1335,8 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
 
     # Somewhere for the turn to narrate itself while it runs -- None when
     # this chat answers unattended. See watcher_progress.
-    on_tool = watcher_progress(chat.label, watched=not autopilot)
+    on_tool = watcher_progress(chat.label, watched=not autopilot) \
+        if progress else None
 
     def run(resume):
         # A pinned chat writes one directory more than its workspace: the
@@ -1397,8 +1525,17 @@ def compose_owner_message(roster, chat, text, language=""):
     return out, "", ""
 
 
-AMEND_PROMPT = """You wrote the draft below, as a reply on behalf of {owner} in a WhatsApp conversation with {audience}. {owner} has read it and written a remark about it. Rewrite the draft so the remark is answered, and change nothing the remark does not ask you to change.
+# Said to the amending turn only when the message is already in the chat.
+# Without it the rewrite comes back as a correction of itself -- an apology
+# and then the right words -- which is exactly what editing in place exists
+# to avoid, and it would read as a second message in a chat that is about to
+# show only one.
+AMEND_SENT_NOTE = """
+This message has already been sent and they can already see it, so it also appears at the end of the history below. It is not being replaced by a new message: WhatsApp puts your rewrite in place of it, and the chat will show your rewrite alone, marked as edited. So write the whole message as it should have read in the first place. Do not apologise for the version they saw, do not refer to it, and do not add a line correcting it.
+"""
 
+AMEND_PROMPT = """You wrote the draft below, as a reply on behalf of {owner} in a WhatsApp conversation with {audience}. {owner} has read it and written a remark about it. Rewrite the draft so the remark is answered, and change nothing the remark does not ask you to change.
+{sent_note}
 {chat_note}
 {brief_note}
 Recent history of this conversation (oldest first):
@@ -1430,7 +1567,7 @@ Output ONLY the rewritten message, nothing else -- the whole message, not a diff
 If the remark is a question to you rather than a change to make, or the draft already does what it asks, output KEEP followed by one short line answering it. Do not output a rewrite you believe is identical to the draft: say KEEP instead."""
 
 
-def amend_draft(roster, chat, draft, comment):
+def amend_draft(roster, chat, draft, comment, sent=False):
     """Put the owner's remark about a waiting draft back to the chat's agent.
 
     The desk used to fix a draft by overwriting its text, which meant the
@@ -1444,6 +1581,11 @@ def amend_draft(roster, chat, draft, comment):
     session believes its draft was the last thing it said, and a rewriting
     turn folded into that transcript would leave it answering the next
     message as a follow-up to words it never sent.
+
+    With sent=True the draft is a message that is already in the chat and
+    the rewrite will replace it in place, which the turn has to be told, or
+    it writes a correction of its own words instead of a replacement for
+    them.
 
     Returns (text, note, error). Exactly one of text (a rewrite to store) and
     note (the agent declining to rewrite, with its one line) is set when the
@@ -1460,6 +1602,7 @@ def amend_draft(roster, chat, draft, comment):
     prompt = AMEND_PROMPT.format(
         owner=OWNER, audience=audience, draft=draft.get("text", ""),
         comment=comment, trigger_note=trigger_note,
+        sent_note=AMEND_SENT_NOTE if sent else "",
         chat_note=f"About this conversation: {chat.notes}" if chat.notes else "",
         brief_note=chat_brief.brief_note(brief_key(chat)),
         history=format_history(roster, chat, pairs),
@@ -1494,6 +1637,89 @@ def amend_draft(roster, chat, draft, comment):
     if out.upper().startswith("KEEP"):
         return None, out[4:].lstrip(" :-").strip() or "it says the draft stands", ""
     return out, "", ""
+
+
+def answer_message(roster, chat, target, instruction="", space=None):
+    """Draft a reply to one message the owner picked out, now.
+
+    The third way something gets written into a watched chat. The queue
+    answers what arrives; `wadraft say` sends the owner's own words; this is
+    the chat's own agent writing a reply to a message that is no longer the
+    newest one, because the owner asked for it. A question asked two weeks
+    ago and never answered is otherwise out of reach: the watcher's cursor is
+    long past it, `redraft` only reaches what a waiting draft held back, and
+    `say` means writing the answer yourself.
+
+    The turn is the ordinary drafting turn -- the same briefing, history,
+    tools, persona and pinned project (classify_and_answer) -- with two
+    paragraphs added: that the owner chose this message and a reply is
+    therefore wanted, and, if they said what it should do, their instruction
+    outranking the model's own reading of the message (ANSWER_NOTE).
+
+    Stateless, like amend_draft and compose_owner_message: this chat's live
+    session is neither resumed nor replaced. That session believes the last
+    thing it saw was the newest message, and folding a turn about an older one
+    into its transcript would leave it answering the next one as a follow-up
+    to this.
+
+    Autopilot makes no difference: this is a draft either way. The owner asked
+    for one by typing the command, and a chat that answers unattended is
+    exactly the one where a message dug out of last month should not go back
+    into it unread.
+
+    Returns (record, model, error, offered) -- the queued draft, the model
+    that wrote it, the one line to say when there is no draft, and any file it
+    made, which is offered rather than attached as everywhere else.
+    """
+    audience = chat.label if chat.kind == "dm" else f"the group \"{chat.label}\""
+    origin = target.get("chat") or chat
+    who = target.get("from") or origin.label
+    display = target.get("text") or target.get("excerpt") \
+        or "(no caption -- just an attached file)"
+    media_note = build_media_note(
+        origin.jid, target["id"], target.get("media_type"),
+        language=chat.language(language_samples(chat))
+        if target.get("media_type") == "audio" else None)
+    pairs = fetch_linked_history(roster, chat, "9999-12-31", HISTORY_LIMIT)
+    space = space or workspace_for(roster, chat)
+    said = " ".join((instruction or "").split())
+    ask_note = ANSWER_NOTE.format(
+        owner=OWNER,
+        instruction=ANSWER_INSTRUCTION.format(owner=OWNER, instruction=said)
+        if said else "")
+    answer, _session, model = classify_and_answer(
+        chat, who, audience, display, format_history(roster, chat, pairs),
+        media_note, "", "", resume_id=None, space=space,
+        ask_note=ask_note, progress=False)
+    if answer is CLASSIFY_FAILED:
+        return None, "", "the drafting call failed -- the watcher log says why", []
+    if not answer:
+        return None, model, ("its agent read the message and had nothing to add "
+                             "-- `wadraft say` writes it yourself"), []
+    answer, attach_path, attach_gif, offered = settle_offers(chat, answer, space)
+    answer = friends.strip_ai_tag(answer)
+    if not answer and not attach_path:
+        return None, model, ("the reply was nothing but a file line -- the file "
+                             "is offered, `wadraft offers`"), offered
+    lang = chat.language(language_samples(
+        chat, extra=[answer, target.get("text") or ""]))
+    # Quoted whatever should_quote would say, and for the reason that rule is
+    # about: this answers a message the owner had to go looking for, so by now
+    # it is well up the thread and an unquoted reply attaches itself to
+    # whatever was said last. Only a message in this chat can be quoted -- the
+    # bridge cannot quote one that lives in the other identity's thread.
+    quote = target["id"] if origin.jid == chat.jid else None
+    record = drafts.add(chat.jid, chat.label, answer, prefix=friends.prefix_for(lang),
+                        attachment=attach_path, gif=attach_gif, reply_to=quote,
+                        lang=lang, stateless=True,
+                        trigger={"id": target["id"], "ts": target.get("ts", ""),
+                                 "from": who,
+                                 "excerpt": target.get("excerpt", ""),
+                                 "asked": said or "asked for by hand"})
+    log(f"Drafted {record['id']} for {chat.label} [{lang}] -- asked for, "
+        f"answering [{target['id']}] of {target.get('ts', '?')}"
+        + (f" ({said})" if said else "") + f": {answer[:150]}")
+    return record, model, "", offered
 
 
 def invalidate_session(roster, chat):
@@ -1772,29 +1998,34 @@ def handle_message(roster, chat, row, cursor, spoken=""):
                     spoken, answer, model, space)
 
 
-def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
-                    spoken, answer, model, space):
-    """Turn a classified answer into a draft, or an autopilot send.
+def settle_offers(chat, answer, space):
+    """Take the file lines out of a reply, and offer what they point at.
 
-    Factored out of handle_message so process_edited_messages can reach the
-    same "new answer, nothing on record yet" path for an edited message that
-    was never answered the first time -- without re-deciding any of the
-    file-offer or draft-vs-autopilot rules a second time.
+    A file this agent made is offered, never sent -- unless this chat carries
+    the "attach" grant, in which case an ATTACH: line goes out with the reply
+    exactly the way family_ai_watcher's own chat does. Ungranted, both the
+    ATTACH: line and any FILE: line are written down for the owner to release
+    with `wadraft attach`, and the reply goes as text. See file_offers.py.
+
+    Where a line points is checked here rather than trusted, grant or no
+    grant. The line is the agent's own text, and anybody who can post in this
+    chat can try to talk it into naming a file that belongs to another
+    conversation, so a path from outside this watch's workspace and its own
+    media is dropped and the owner is told it was tried -- sent or merely
+    offered makes no difference to that check.
+
+    Returns (answer, attach_path, attach_gif, offered): the reply with the
+    lines removed, the file to send with it if this chat may send one, and
+    the offers written down for the owner. An answer that comes back empty
+    with no attachment was nothing but file lines, which is the caller's to
+    report -- the offers are real and have to be said out loud either way.
+
+    Shared by the watcher's own drafting (dispatch_answer) and a reply the
+    owner asked for by hand (answer_message), because an unhandled FILE: line
+    is not a cosmetic difference between the two paths: it would go into the
+    conversation as a local path nobody else can open.
     """
     attach_path, attach_gif, answer = extract_attachment(answer, log)
-    # A file this agent made is offered, never sent -- unless this chat
-    # carries the "attach" grant, in which case an ATTACH: line goes out
-    # with the reply exactly the way family_ai_watcher's own chat does.
-    # Ungranted, both the ATTACH: line and any FILE: line are written down
-    # for the owner to release with `wadraft attach`, and the reply goes
-    # out as text. See file_offers.py.
-    #
-    # Where it points is checked here rather than trusted, grant or no
-    # grant. The line is the agent's own text, and anybody who can post in
-    # this chat can try to talk it into naming a file that belongs to
-    # another conversation, so a path from outside this watch's workspace
-    # and its own media is dropped and the owner is told it was tried --
-    # sent or merely offered makes no difference to that check.
     offered, refused = [], []
     roots = space.offer_roots
     if attach_path:
@@ -1806,8 +2037,8 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                                              chat.jid, chat.label))
             attach_path, attach_gif = None, False
         # else: granted, and inside this watch's own workspace/media -- keep
-        # attach_path/attach_gif as they stand, so the draft-vs-autopilot
-        # branch below sends the file with the reply instead of offering it.
+        # attach_path/attach_gif as they stand, so the caller sends the file
+        # with the reply instead of offering it.
     answer, from_text, refused_text = file_offers.record_offers(
         answer, f"chat:{chat.label}", chat.jid, chat.label, roots=roots)
     offered += from_text
@@ -1821,6 +2052,20 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
         notify_refused(chat.label, refused)
     if attach_path:
         log(f"Attaching {attach_path} to the reply for {chat.label} (granted)")
+    return answer, attach_path, attach_gif, offered
+
+
+def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
+                    spoken, answer, model, space):
+    """Turn a classified answer into a draft, or an autopilot send.
+
+    Factored out of handle_message so process_edited_messages can reach the
+    same "new answer, nothing on record yet" path for an edited message that
+    was never answered the first time -- without re-deciding any of the
+    file-offer or draft-vs-autopilot rules a second time.
+    """
+    answer, attach_path, attach_gif, offered = settle_offers(
+        chat, answer, space)
     if not answer and not attach_path:
         # A reply that was only a file line, offered rather than sent: there
         # is nothing to send, but the offer is real and the owner has to

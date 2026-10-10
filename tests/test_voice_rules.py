@@ -117,6 +117,17 @@ class PurposeRuleText(unittest.TestCase):
     def test_no_long_dashes_either(self):
         self.assertNotIn("\u2014", PURPOSE_RULES)
 
+    def test_no_signature_and_no_pretended_record(self):
+        # Drafts signed off with the owner's name, and told people a date
+        # was "written in the calendar" by a turn with no way to write one.
+        rendered = PURPOSE_RULES.format(owner="Owner", who="Anna")
+        self.assertIn("Do not sign the message", rendered)
+        self.assertIn("unless a tool you ran this turn actually did it",
+                      rendered)
+
+    def test_friend_turns_may_search_the_web(self):
+        self.assertIn("WebSearch", friend_ai_watcher.allowed_tools().split())
+
     def test_both_reply_prompts_have_a_purpose_slot(self):
         prompts = {
             "family reply": family_ai_watcher.CLASSIFY_PROMPT,

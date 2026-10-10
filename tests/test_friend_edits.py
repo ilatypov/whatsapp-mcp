@@ -65,6 +65,7 @@ class ClassifyPromptEditNoteTests(unittest.TestCase):
                 edit_note='(This message was edited -- it originally said: "hey")\n',
                 prior_reply_note="", markup_note="", voice_note="", scope_note="",
                 purpose_note="",
+                ask_note="",
                 persona_note="You are a helper.",
             )
         except KeyError as e:
@@ -82,6 +83,7 @@ class ClassifyPromptEditNoteTests(unittest.TestCase):
                 project_note="",
                 edit_note="", prior_reply_note="", markup_note="",
                 voice_note="", scope_note="", purpose_note="",
+                ask_note="",
                 persona_note="You are a helper.",
             )
         except KeyError as e:

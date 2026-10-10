@@ -16,6 +16,7 @@ One JSON file, a list of records, newest last:
     attachment  a local file the reply would carry, for review
     reply_to    the message id to quote-reply, when quoting makes sense
     trigger     what was said that produced this, for the owner's glance
+    stateless   written outside the chat's live session, by hand
     status      pending | sent | dropped
 
 Sent and dropped records stay for a while rather than being deleted, so
@@ -116,8 +117,14 @@ def get(draft_id, path=None):
 
 
 def add(chat_jid, chat_label, text, prefix="", attachment=None, gif=False,
-        reply_to=None, trigger=None, lang="", path=None):
-    """Queue a draft and return the stored record (with its new id)."""
+        reply_to=None, trigger=None, lang="", path=None, stateless=False):
+    """Queue a draft and return the stored record (with its new id).
+
+    `stateless` marks a draft written outside the chat's live session -- one
+    the owner asked for by hand. That session never saw it, so whoever sends
+    it has to drop the session rather than leave a resumed turn writing as
+    though nothing had gone out.
+    """
     target = Path(path) if path else drafts_path()
     with _locked(target):
         data = _read(target)
@@ -133,6 +140,7 @@ def add(chat_jid, chat_label, text, prefix="", attachment=None, gif=False,
             "gif": bool(gif),
             "reply_to": reply_to,
             "trigger": trigger or {},
+            "stateless": bool(stateless),
             "created": _now(),
             "status": PENDING,
         }

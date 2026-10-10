@@ -247,6 +247,14 @@ PURPOSE_RULES = (
     "doing this in order to be needed. Say {owner} will come back to them "
     "only when the answer is genuinely {owner}'s to give: something only "
     "{owner} knows, owns, or has to decide. "
+    "Do not sign the message: no closing name, no initials, no signature "
+    "block, since a chat shows who wrote it and a signature only belongs in "
+    "a letter quoted inside one. And do not claim that anything was "
+    "recorded, noted, filed, saved or put in a calendar or a case file, by "
+    "{owner} or by you, unless a tool you ran this turn actually did it: "
+    "keeping the record of this matter is {owner}'s own work, done outside "
+    "this chat, and a reply that says it was done when it was not is a "
+    "promise nobody kept. "
 )
 
 ATTACH_INSTRUCTIONS = (
@@ -1647,6 +1655,31 @@ def _save_media_cache(cache):
         json.dump(cache, f)
 
 
+def media_description(message_id):
+    """What a file was already described as, or "".
+
+    The same cache describe_media fills, read without filling it. A search
+    over a chat's history (friend_ai_watcher.find_messages) wants the words a
+    voice note was transcribed with when it arrived -- its own row in the
+    database has no text in it at all -- and must not start transcribing a
+    hundred old recordings to answer a search.
+    """
+    desc = _load_media_cache().get(message_id)
+    return (desc or "").strip() if isinstance(desc, str) else ""
+
+
+def media_descriptions():
+    """The whole cache at once, for a search that would otherwise ask per row.
+
+    media_description re-reads the file on every call, which is nothing for
+    one message and hundreds of megabytes of parsing for a window of a few
+    thousand -- the shape find_messages took on once its reach became days
+    rather than a count.
+    """
+    return {k: v.strip() for k, v in _load_media_cache().items()
+            if isinstance(v, str)}
+
+
 WHISPER_VOCAB_FILE = os.path.join(PROJECT_DIR, "whisper-vocab.txt")
 WHISPER_VOCAB_BASENAME = ".whisper-vocab"
 _whisper_vocab_cache = {}
@@ -1732,6 +1765,30 @@ def transcribe_audio(path, log_path, timeout=120, language=None, vocab=None):
 # rather than in a prompt for a model: one glyph, so the words start as close
 # to the left edge as the recording's own bubble does.
 VOICE_MARK = "\U0001f3a4"
+
+
+# Tag on what voipmail_router.py posts: a voicemail or SMS relayed from the
+# phone line, which is in a chat but was not said by anyone in it. Its voice
+# note goes out quoting the tagged text, so a watcher can tell the recording
+# is a relay too, from the quote alone.
+RELAY_PREFIX = "[voicemail] "
+
+
+def is_relayed_audio(chat_jid, media_type, quoted_message_id):
+    """True when this voice note is the recording of a relayed voicemail."""
+    if media_type != "audio" or not quoted_message_id:
+        return False
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            row = conn.execute(
+                "select content from messages where id=? and chat_jid=?",
+                (quoted_message_id, chat_jid)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return bool(row and (row[0] or "").startswith(RELAY_PREFIX))
 
 
 def transcript_text(desc):
@@ -2194,6 +2251,24 @@ def fetch_history(chat_jid, before_ts, limit):
     rows = cur.fetchall()
     con.close()
     return list(reversed(rows))
+
+
+def count_history_since(chat_jid, since):
+    """How many messages of chat_jid are newer than `since`.
+
+    What lets a time window be read as a count: fetch_history takes a limit,
+    so a caller that wants "everything in the last ten days" has to know how
+    many rows that is before asking. Counting is cheap where fetching the
+    rows to count them is not -- a busy chat's ten days is thousands of rows
+    and most callers want to cap it.
+    """
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("select count(*) from messages where chat_jid=? and timestamp>=?",
+                (chat_jid, str(since)))
+    n = cur.fetchone()[0]
+    con.close()
+    return int(n or 0)
 
 
 def search_history(chat_jid, query, limit=20):

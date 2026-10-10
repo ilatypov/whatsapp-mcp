@@ -69,8 +69,9 @@ class ReadTests(unittest.TestCase):
             "stranger@lid": friends.FriendChat("stranger@lid", label="Other"),
         }, path=Path(os.devnull))
 
-    def read(self, target, limit=30, days=None):
-        args = unittest.mock.Mock(target=target, limit=limit, days=days, since="")
+    def read(self, target, limit=30, days=None, since=""):
+        args = unittest.mock.Mock(target=target, limit=limit, days=days,
+                                  since=since)
         out = io.StringIO()
         with redirect_stdout(out):
             wadraft.cmd_read(args, self.roster)
@@ -93,6 +94,20 @@ class ReadTests(unittest.TestCase):
         out = self.read("Zed", days=7)
         self.assertIn("my answer there", out)
         self.assertNotIn("old chat, long ago", out)
+
+    def test_a_window_is_the_window_and_not_a_count_of_messages(self):
+        # Asked for everything since a watermark and given -n 2: the two are
+        # printed, but the line says how many there are, where before the
+        # other two were simply never fetched and nothing said so.
+        out = self.read("Zed", limit=2, since=stamp(50))
+        self.assertIn("since", out)
+        self.assertIn("3 in the window", out)
+        self.assertIn("-n 3", out)
+        self.assertIn("and she replied here", out)
+
+    def test_nothing_is_added_when_the_count_already_covers_it(self):
+        out = self.read("Zed", since=stamp(50))
+        self.assertNotIn("in the window", out)
 
     def test_unlinked_chat_has_no_merge_note(self):
         out = self.read("Other")

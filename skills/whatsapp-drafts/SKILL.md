@@ -68,10 +68,12 @@ wadraft help [<command>]
 wadraft chats [--notes]
 wadraft drafts [--chat <name>] [--all]
 wadraft show <id>
-wadraft amend <what is wrong with it>
+wadraft amend [<id>] <what is wrong with it>
+wadraft fix <name> <the corrected message>
 wadraft send [<id>] [--reply|--no-reply] [--no-file]
 wadraft drop <id> [reason]
 wadraft say <name> <text> [--quote] [--attach F] [--gif] [--draft] [--raw]
+wadraft answer <name> <needle> [-p <what the reply should do>] [--pick N] [-n 300] [--days 10] [--send]
 wadraft offers [<name>|<lane>] [--last] [--all]
 wadraft attach <id> <offer|path> [--gif] [--none]
 wadraft held [<name>]
@@ -126,6 +128,48 @@ immediately -- say so rather than reporting a draft that is not there yet.
 So when the user has read a draft and wants a different one, the question to
 settle first is which message the reply should answer: the same one (`amend`
 it), or a newer one (`redraft`).
+
+## A reply to one older message, because the user asked for it
+
+`redraft` only reaches what a waiting draft held back. A question the watcher
+judged not worth answering, or one that predates the watch, is behind its
+cursor for good -- and `say` means writing the answer yourself, in their
+language. `wadraft answer` is the third way: the chat's own agent drafts a
+reply to one message, named by some of its own words.
+
+```
+wadraft answer Anna about the keys
+wadraft answer Anna visa -p say it arrived and we can meet Friday
+wadraft answer Anna visa --pick 2
+wadraft answer Anna about the keys --send
+```
+
+The needle is matched against the text of the conversation and against what a
+voice note was transcribed as, over the last 10 days or the last 300 messages,
+whichever reaches further back (`--days`, `-n`): a count alone buries last
+Tuesday behind a day and a half of a busy chat, and days alone would throw
+away the reach a quiet one already had. Raise either to search further. A
+needle that matches several prints them numbered and drafts nothing: read that list
+out and let the user choose rather than picking the one you think they meant,
+because the wrong choice answers a question nobody asked. `-p` takes the rest
+of the line -- the user's own instruction for the reply, which the turn is
+told outranks its own reading of the message.
+
+What comes back is an ordinary draft in the same queue, quoting the message it
+answers, and the one-draft-per-chat rule holds, so a chat with one waiting is
+refused until it is sent or dropped. Two things worth saying out loud: it runs
+the full drafting turn there and then, with that chat's tools and pinned
+project, so it can take a minute; and it queues a draft even in a chat that is
+on autopilot. Read it back in full and wait for the user's word, as for any
+other draft.
+
+`--send` is the exception, and it is the user's to ask for: the reply goes out
+the moment it is written, unreviewed, still quoting the message it answers.
+Never add it on your own initiative -- a draft the user has not read is the
+whole reason this queue exists -- but when they say to answer somebody and
+send it, that is one command rather than two. The record is kept either way,
+so what went out is in `wadraft show` and `wadraft amend <id>` still replaces
+it in the chat for about fifteen minutes.
 
 ## What a newly watched chat knows
 
@@ -200,6 +244,18 @@ change, the agent answers it and leaves the draft alone.
 
 `send` with no id means the same draft. Both refuse to guess when more than
 one is waiting: they print the queue and ask which. Pass the id then.
+
+A remark that arrives after the draft has gone is still an `amend`: the same
+rewrite goes into the chat in place of the sent message, using WhatsApp's
+edit, which it allows the sender for about fifteen minutes. So "that was too
+blunt" a minute after sending needs no different command, and the chat ends
+up showing one message rather than a message and a correction. With nothing
+waiting, a bare `amend` means the message just sent; name the id when more
+than one is still inside the window. Past the window, or on a voice note,
+or after they deleted it, the command says so and `say` is the way to send a
+correction of its own. `fix <name> <text>` is the same edit with the words
+written by hand rather than by the chat's agent, and is the only way to
+reach a message no draft was recorded for.
 
 When the user dictates the exact words they want instead, that is not an
 amend -- `drop` the draft and `say` the message, or `send <id> --text` if

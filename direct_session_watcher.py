@@ -82,6 +82,8 @@ from wa_watcher_common import (
     TRANSIT_INSTRUCTIONS,
     RAIL_INSTRUCTIONS,
     VOICE_MARK,
+    RELAY_PREFIX,
+    is_relayed_audio,
     VOICE_RULES,
     home_env,
     ride_home_note,
@@ -123,7 +125,7 @@ REPLY_PREFIX = "[claude] "
 # auth alert lands here too, as "[auth] ..."; taken for a message, it is a
 # turn that fails auth, which raises another alert -- on 2026-10-09 that ran
 # every 20s until the watcher was stopped.
-OWN_PREFIXES = (REPLY_PREFIX, "[auth] ")
+OWN_PREFIXES = (REPLY_PREFIX, "[auth] ", RELAY_PREFIX)
 CLAUDE_TIMEOUT = 900
 # Which model answers here. Unset, the CLI's own default (~/.claude/settings.json)
 # decides, which is what this watcher did before the variable existed -- so the
@@ -1516,6 +1518,9 @@ def collect_interjections(key, state, lane_table, answered):
         msg_id, content, _ts, _is_from_me, media_type, filename, _quoted = row
         if msg_id in answered:
             continue
+        if is_relayed_audio(CHAT_JID, media_type, _quoted):
+            # Left for the main loop, which echoes it without a turn.
+            continue
         text = (content or "").strip()
         # Our own progress notes are messages in this chat too, and feeding
         # one back would be a loop.
@@ -1704,6 +1709,15 @@ def main():
                     # for another lane -- sits in front of this one and is
                     # still run first.
                     answered.discard(msg_id)
+                    state["last_timestamp"] = ts
+                    save_state(state)
+                    continue
+
+                if is_relayed_audio(CHAT_JID, media_type, quoted_message_id):
+                    # A voicemail recording voipmail_router.py posted here,
+                    # not something said to this session: echo its words
+                    # like any voice note, but run no turn on it.
+                    echo_transcript(msg_id, media_type, filename, "")
                     state["last_timestamp"] = ts
                     save_state(state)
                     continue
