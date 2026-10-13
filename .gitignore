@@ -53,3 +53,4 @@ personas/*.md
 
 # Backups of state files, made by hand before an edit.
 *.bak
+*.bak-*
