@@ -274,5 +274,73 @@ class SliceTests(unittest.TestCase):
         self.assertLessEqual(len(prompt), 200 + 1 + len("ODSP, CUAET"))
 
 
+LANG_CHECK = """
+import json, sys
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+import whisper_transcribe as w
+sr = w.SAMPLE_RATE
+
+class Inner:
+    is_multilingual = True
+    def detect_language(self, enc):
+        return [[("<|pt|>", 0.5), ("<|ru|>", 0.3), ("<|en|>", 0.2)]]
+r = w.Restricted(Inner(), ["en", "ru"])
+restricted = r.detect_language(None)[0]
+
+# Ten-second stretches of speech with a one-second pause after each; the
+# fake detector reads each stretch's language off a table by start time.
+speech = [{"start": i * 11 * sr, "end": (i * 11 + 10) * sr} for i in range(5)]
+said = {0: ("en", 0.9), 11: ("ru", 0.95), 22: ("en", 0.6), 33: ("ru", 0.9),
+        44: ("en", 0.99)}
+w.get_speech_timestamps = lambda audio, opts, sampling_rate: speech
+class Model:
+    # Stretches are detected in order, so the n-th call is the n-th one.
+    calls = 0
+    def detect_language(self, audio, language_detection_segments):
+        lang, p = said[sorted(said)[Model.calls]]
+        Model.calls += 1
+        return lang, p, []
+audio = np.zeros(55 * sr, dtype=np.float32)
+runs = w.language_runs(Model(), audio, "en")
+print(json.dumps({"restricted": restricted,
+                  "runs": [[a / sr, b / sr, l] for a, b, l in runs]}))
+"""
+
+
+@unittest.skipUnless(VENV.exists(), "the whisper venv is not installed here")
+class LanguageSwitchTests(unittest.TestCase):
+    """A recording that moves between languages (--langs)."""
+
+    @classmethod
+    def setUpClass(cls):
+        r = subprocess.run([str(VENV), "-c", LANG_CHECK, str(ROOT)],
+                           capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "WHISPER_SCOPED": "1"})
+        assert r.returncode == 0, r.stderr[-800:]
+        cls.out = json.loads(r.stdout)
+
+    def test_only_the_named_languages_are_left_and_they_sum_to_one(self):
+        got = dict(self.out["restricted"])
+        self.assertEqual(set(got), {"<|ru|>", "<|en|>"})
+        self.assertAlmostEqual(sum(got.values()), 1.0)
+        self.assertAlmostEqual(got["<|ru|>"], 0.6)
+
+    def test_a_confident_change_switches_at_the_pause_before_it(self):
+        runs = self.out["runs"]
+        self.assertEqual([lang for _a, _b, lang in runs], ["en", "ru", "en"])
+        # ru starts mid-pause between 10s and 11s; the 22s stretch is only
+        # 0.6 sure of en, so ru holds until 44s, mid-pause at 43.5s.
+        self.assertEqual(runs[1][0], 10.5)
+        self.assertEqual(runs[2][0], 43.5)
+
+    def test_the_runs_cover_the_recording_without_gaps(self):
+        runs = self.out["runs"]
+        self.assertEqual(runs[0][0], 0)
+        self.assertEqual(runs[-1][1], 55)
+        for (_a, b, _l), (c, _d, _m) in zip(runs, runs[1:]):
+            self.assertEqual(b, c)
+
+
 if __name__ == "__main__":
     unittest.main()

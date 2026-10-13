@@ -75,6 +75,7 @@ if __name__ == "__main__":
 import numpy as np  # noqa: E402
 from faster_whisper import WhisperModel, decode_audio  # noqa: E402
 from faster_whisper.tokenizer import _LANGUAGE_CODES  # noqa: E402
+from faster_whisper.vad import VadOptions, get_speech_timestamps  # noqa: E402
 
 MODEL = "base"
 # A detected language this sure overrides the hint it disagrees with.
@@ -120,6 +121,87 @@ def slice_bounds(audio, sr=SAMPLE_RATE):
     return bounds
 
 
+# A recording in more than one language (--langs en,ru: a call that moves
+# between them) gets two chances to switch. At a pause: the speech between
+# pauses (Silero VAD, bundled with faster-whisper) is grouped into stretches
+# of at least SWITCH_MIN_SPEECH seconds, each stretch's language is detected,
+# and a confident (>= SWITCH_PROB) change starts a new run at that pause --
+# a short "da" or "okay" is too little to judge and never switches anything.
+# And every 30s window: each run is transcribed with whisper's multilingual
+# mode, which re-detects at each window, for a switch with no pause before
+# it. Either way the choice is confined to the languages named, since a
+# noisy window otherwise wanders off to Portuguese or Latin.
+PAUSE_MS = 500
+# get_speech_timestamps pads a copy of the whole array and Silero batches
+# another, so on a 69-minute call the VAD alone wanted ~550MB on top of the
+# decoded audio and the model, and the 800MB scope killed it. It runs over
+# pieces this long instead; a speech chunk cut at a piece boundary only
+# shows up as one more pause there.
+VAD_PIECE = 300
+SWITCH_MIN_SPEECH = 8
+SWITCH_PROB = 0.8
+
+
+class Restricted:
+    """The model's language detector, confined to `langs`.
+
+    faster-whisper asks the CTranslate2 model for language probabilities
+    both in detect_language and, in multilingual mode, at every window; this
+    stands in for that model, keeps only the named languages and
+    renormalizes, and passes everything else through."""
+
+    def __init__(self, inner, langs):
+        self._inner = inner
+        self._tokens = {f"<|{lang}|>" for lang in langs}
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def detect_language(self, *args, **kwargs):
+        out = []
+        for result in self._inner.detect_language(*args, **kwargs):
+            kept = [(t, p) for t, p in result if t in self._tokens]
+            total = sum(p for _t, p in kept)
+            out.append([(t, p / total) for t, p in kept] if total else result)
+        return out
+
+
+def language_runs(model, audio, first, sr=SAMPLE_RATE):
+    """[(start, end, language)] covering `audio`, changing only at pauses."""
+    opts = VadOptions(min_silence_duration_ms=PAUSE_MS)
+    speech = []
+    for at in range(0, len(audio), VAD_PIECE * sr):
+        for chunk in get_speech_timestamps(
+                audio[at:at + VAD_PIECE * sr], opts, sampling_rate=sr):
+            speech.append({"start": at + chunk["start"],
+                           "end": at + chunk["end"]})
+    stretches, cur = [], None
+    for chunk in speech:
+        if cur is None:
+            cur = [chunk["start"], chunk["end"], 0]
+        cur[1] = chunk["end"]
+        cur[2] += chunk["end"] - chunk["start"]
+        if cur[2] >= SWITCH_MIN_SPEECH * sr:
+            stretches.append(cur)
+            cur = None
+    if cur is not None:
+        stretches.append(cur)
+    runs, language = [[0, len(audio), first]], first
+    for i, (start, end, _spoken) in enumerate(stretches):
+        detected, prob, _all = model.detect_language(
+            audio=audio[start:end], language_detection_segments=1)
+        if detected != language and prob >= SWITCH_PROB:
+            # Cut in the middle of the pause before this stretch.
+            cut = (stretches[i - 1][1] + start) // 2 if i else 0
+            if cut > runs[-1][0]:
+                runs[-1][1] = cut
+                runs.append([cut, len(audio), detected])
+            else:
+                runs[-1][2] = detected
+            language = detected
+    return [tuple(r) for r in runs]
+
+
 def slice_prompt(vocab, previous):
     """The text whisper is told came before this slice.
 
@@ -135,6 +217,9 @@ def main():
     ap.add_argument("path")
     ap.add_argument("--lang", default="",
                     help="language the chat is held in, as a hint")
+    ap.add_argument("--langs", default="",
+                    help="comma-separated languages the recording may "
+                         "switch between, e.g. en,ru")
     ap.add_argument("--prompt", default="",
                     help="names and jargon the recording is likely to use")
     args = ap.parse_args()
@@ -142,7 +227,14 @@ def main():
     hint = args.lang.strip().lower() or None
     if hint and hint not in _LANGUAGE_CODES:
         hint = None
+    langs = [c for c in (x.strip().lower() for x in args.langs.split(","))
+             if c in _LANGUAGE_CODES]
+    if hint and langs and hint not in langs:
+        langs.append(hint)
+    mixed = len(langs) >= 2
     model = WhisperModel(MODEL, device="cpu", compute_type="int8")
+    if mixed:
+        model.model = Restricted(model.model, langs)
     # Decoded once, for detection and every slice alike.
     audio = decode_audio(args.path, sampling_rate=SAMPLE_RATE)
 
@@ -159,18 +251,35 @@ def main():
             print(json.dumps({"detect_failed": str(e)[:200]}), file=sys.stderr)
 
     vocab = args.prompt.strip()
-    bounds = slice_bounds(audio)
-    segments, info, previous = [], None, ""
-    for start, end in bounds:
+    if mixed:
+        if language is None:
+            language, _p, _all = model.detect_language(
+                audio=audio, language_detection_segments=DETECT_SEGMENTS)
+        runs = language_runs(model, audio, language)
+    else:
+        runs = [(0, len(audio), language)]
+    bounds = [(start + a, start + b, lang)
+              for start, end, lang in runs
+              for a, b in slice_bounds(audio[start:end])]
+    segments, info, previous, said = [], None, "", {}
+    settled, before = None, None
+    for start, end, lang in bounds:
+        # The first slice settles the language for the rest, the way one
+        # call over the whole file did: a later slice that opens with a name
+        # must not re-guess it. A mixed recording names its own per run.
+        lang = lang or settled
+        if before is not None and lang != before:
+            # The last words in the other language would pull the first
+            # window back toward it.
+            previous = ""
         part, part_info = model.transcribe(
-            audio[start:end], language=language,
+            audio[start:end], language=lang, multilingual=mixed,
             initial_prompt=slice_prompt(vocab, previous))
         part = list(part)
-        if info is None:
-            # The first slice settles the language for the rest, the way
-            # one call over the whole file did: a later slice that opens
-            # with a name must not re-guess it.
-            info, language = part_info, part_info.language
+        info = info or part_info
+        settled = settled or part_info.language
+        before = lang or part_info.language
+        said[before] = said.get(before, 0) + round((end - start) / SAMPLE_RATE)
         segments += part
         previous = " ".join(seg.text.strip() for seg in part) or previous
     # A segment per line: whisper cuts at pauses, so the lines are short
@@ -191,6 +300,7 @@ def main():
         "prompt_words": len(args.prompt.split(",")) if args.prompt.strip() else 0,
         "segments": len(segments),
         "slices": len(bounds),
+        "seconds_by_language": said,
         "duration": round(len(audio) / SAMPLE_RATE, 1),
     }
     if segments:
