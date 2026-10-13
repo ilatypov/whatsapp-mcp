@@ -68,6 +68,7 @@ import lane_notes
 import lane_runner
 import lanes
 import model_guard
+import context_savings
 import usage_budget
 from wa_watcher_common import (
     PROJECT_DIR,
@@ -506,7 +507,9 @@ def prefix_help(lane_table, roster=None):
     page = ("```\n" + block + "\n```\n"
             "A message with no prefix goes to whichever of these answered "
             "last. The modelless three print their own examples: "
-            "\"w: help\", \"r: help\" and \"x: help\".")
+            "\"w: help\", \"r: help\" and \"x: help\". \":clear\" drops "
+            "this chat's carried history and says what that saves; "
+            "\":clear?\" only says.")
     people = lane_people(lane_table, roster)
     if people:
         pad = max(len(name) for name, _ in people) + 1
@@ -988,6 +991,31 @@ def format_history_for_prompt(history):
     )
 
 
+def clear_history(state, preview=False):
+    """":clear" -- drop the carried history and say what that saves.
+
+    The figures come first, from the history about to go (context_savings);
+    an estimate that fails costs the figures and never the clear itself.
+    ":clear?" stops after the figures.
+    """
+    history = state.get("history") or []
+    carried = format_history_for_prompt(history) + (state.get("summary") or "")
+    try:
+        figures = context_savings.project(
+            carried, history, state.get("turn_count", 0), SUMMARY_TURNS,
+            direct_dir=str(lanes.transcript_dir(PROJECT_DIR)))
+        text = context_savings.render(figures, cleared=not preview)
+    except Exception as e:                            # noqa: BLE001
+        log(f"Clear: no estimate: {e}")
+        text = (f"{'Would clear' if preview else 'Cleared'} {len(history)} "
+                f"turns; the saving could not be estimated ({e}).")
+    if not preview:
+        state["history"] = []
+        state["summary"] = None
+        state["turn_count"] = 0
+    return text
+
+
 def summarize_session(state):
     """Build a carry-forward summary straight from the lightweight text-only
     history (state["history"]) via a fresh one-off `claude -p` call -- no
@@ -1382,7 +1410,7 @@ def route(content, state, lane_table, ts=None):
     is a prefix, not a guess.
     """
     key, body = lanes.split_prefix(content or "", lane_table)
-    if key == lanes.HELP_PREFIX:
+    if key in (lanes.HELP_PREFIX, lanes.CLEAR_PREFIX):
         # Asking what the prefixes are is not addressing any of them, so the
         # sticky lane is left exactly as it was and the answer is not marked
         # as a lane's output either (see the main loop).
@@ -1764,6 +1792,20 @@ def main():
                         log(f"New message [{msg_id}] -> prefix help")
                         state["last_timestamp"] = ts
                         save_state(state)
+                        continue
+                    if key == lanes.CLEAR_PREFIX:
+                        # No turn, so nothing here is spent on the model;
+                        # like ":help" it leaves the sticky lane alone.
+                        preview = body in lanes.CLEAR_PREVIEW_WORDS
+                        text = clear_history(state, preview=preview)
+                        state["last_timestamp"] = ts
+                        save_state(state)
+                        try:
+                            send_reply(text, reply_to_message_id=msg_id)
+                        except Exception as e:
+                            log(f"Failed to send clear report: {e}")
+                        log(f"New message [{msg_id}] -> clear "
+                            f"(preview={preview}): {text[:200]}")
                         continue
                     if with_mcp and lane is not None:
                         # A lane's resident was started strict and cannot

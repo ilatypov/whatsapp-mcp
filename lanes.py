@@ -78,6 +78,12 @@ BUILTIN_PREFIXES = (DIRECT_PREFIX, WADRAFT_PREFIX, RIDE_PREFIX, RAW_PREFIX)
 # match, so ":)" and ": see below" stay prose.
 HELP_PREFIX = "?"
 HELP_WORDS = ("", "help", "h", "?", "prefix", "prefixes", "lane", "lanes")
+# ":clear" drops the direct history and says what that saves; ":clear?"
+# says the same without dropping anything. Same shape as ":help", and for
+# the same reason: no letter to remember.
+CLEAR_PREFIX = "clear"
+CLEAR_WORDS = ("clear", "reset")
+CLEAR_PREVIEW_WORDS = ("clear?", "reset?", "savings")
 
 # Where Claude Code keeps a session's transcript: one directory per working
 # directory, with the path's separators flattened to dashes.
@@ -226,6 +232,8 @@ def split_prefix(text, lanes):
     key = head.strip().lower()
     if not key:
         word = rest.strip().lower().lstrip("-")
+        if word in CLEAR_WORDS + CLEAR_PREVIEW_WORDS:
+            return CLEAR_PREFIX, word
         return (HELP_PREFIX, word) if word in HELP_WORDS else (None, text)
     if key in BUILTIN_PREFIXES or key in lanes:
         return key, rest.strip()
