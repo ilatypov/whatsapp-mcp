@@ -72,14 +72,62 @@ def own_scope():
 if __name__ == "__main__":
     own_scope()
 
+import numpy as np  # noqa: E402
 from faster_whisper import WhisperModel, decode_audio  # noqa: E402
-from faster_whisper.tokenizer import _LANGUAGE_CODES
+from faster_whisper.tokenizer import _LANGUAGE_CODES  # noqa: E402
 
 MODEL = "base"
 # A detected language this sure overrides the hint it disagrees with.
 OVERRIDE_PROB = 0.85
 # Whisper windows (30s each) the language is detected from.
 DETECT_SEGMENTS = 2
+
+# transcribe() turns the whole array it is given into a log-mel spectrogram
+# before decoding a word, and that spectrogram (complex STFT, then magnitudes)
+# is the allocation that grows with the recording: a 22-minute call peaked
+# near 700MB, an hour would not fit this machine. So a long recording goes in
+# slices of about SLICE_SECONDS, each cut at the quietest moment within
+# SLICE_SEARCH seconds of the nominal boundary so no word is split, and the
+# peak is the model plus the decoded audio plus one slice's features however
+# long the file is. A remainder under SLICE_MIN joins the slice before it.
+SAMPLE_RATE = 16000
+SLICE_SECONDS = 300
+SLICE_SEARCH = 15
+SLICE_MIN = 60
+# Loudness is measured in frames this long when looking for the quiet cut.
+QUIET_FRAME = 0.1
+# How much of the previous slice's text is carried as the next one's prompt,
+# so a name spelled one way before a cut is spelled the same way after it.
+CARRY_CHARS = 200
+
+
+def slice_bounds(audio, sr=SAMPLE_RATE):
+    """(start, end) sample ranges covering `audio`, cut at quiet moments."""
+    n = len(audio)
+    step, search = SLICE_SECONDS * sr, SLICE_SEARCH * sr
+    frame = int(QUIET_FRAME * sr)
+    bounds, start = [], 0
+    while n - start > step + SLICE_MIN * sr:
+        lo, hi = start + step - search, start + step + search
+        window = audio[lo:hi]
+        frames = len(window) // frame
+        rms = np.sqrt(np.mean(
+            window[:frames * frame].reshape(frames, frame) ** 2, axis=1))
+        cut = lo + int(np.argmin(rms)) * frame + frame // 2
+        bounds.append((start, cut))
+        start = cut
+    bounds.append((start, n))
+    return bounds
+
+
+def slice_prompt(vocab, previous):
+    """The text whisper is told came before this slice.
+
+    The tail of what was just said, then the vocabulary: whisper keeps the
+    end of a prompt that is too long, so the vocabulary goes last, where a
+    long carry cannot push it out."""
+    carry = " ".join(previous.split())[-CARRY_CHARS:]
+    return " ".join(p for p in (carry, vocab) if p) or None
 
 
 def main():
@@ -95,12 +143,14 @@ def main():
     if hint and hint not in _LANGUAGE_CODES:
         hint = None
     model = WhisperModel(MODEL, device="cpu", compute_type="int8")
+    # Decoded once, for detection and every slice alike.
+    audio = decode_audio(args.path, sampling_rate=SAMPLE_RATE)
 
     language, detected, probability = hint, None, None
     if hint:
         try:
             detected, probability, _all = model.detect_language(
-                audio=decode_audio(args.path),
+                audio=audio,
                 language_detection_segments=DETECT_SEGMENTS,
             )
             if detected != hint and probability >= OVERRIDE_PROB:
@@ -108,9 +158,21 @@ def main():
         except Exception as e:
             print(json.dumps({"detect_failed": str(e)[:200]}), file=sys.stderr)
 
-    segments, info = model.transcribe(args.path, language=language,
-                                      initial_prompt=args.prompt.strip() or None)
-    segments = list(segments)
+    vocab = args.prompt.strip()
+    bounds = slice_bounds(audio)
+    segments, info, previous = [], None, ""
+    for start, end in bounds:
+        part, part_info = model.transcribe(
+            audio[start:end], language=language,
+            initial_prompt=slice_prompt(vocab, previous))
+        part = list(part)
+        if info is None:
+            # The first slice settles the language for the rest, the way
+            # one call over the whole file did: a later slice that opens
+            # with a name must not re-guess it.
+            info, language = part_info, part_info.language
+        segments += part
+        previous = " ".join(seg.text.strip() for seg in part) or previous
     # A segment per line: whisper cuts at pauses, so the lines are short
     # phrases that an echo can quote one by one (see quote_lines).
     text = "\n".join(seg.text.strip() for seg in segments
@@ -128,7 +190,8 @@ def main():
                         if info.language_probability else None),
         "prompt_words": len(args.prompt.split(",")) if args.prompt.strip() else 0,
         "segments": len(segments),
-        "duration": round(info.duration, 1),
+        "slices": len(bounds),
+        "duration": round(len(audio) / SAMPLE_RATE, 1),
     }
     if segments:
         diag["avg_logprob"] = round(

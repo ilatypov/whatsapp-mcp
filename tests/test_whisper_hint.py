@@ -223,5 +223,56 @@ class HelperTests(unittest.TestCase):
         self.assertIsNone(self.run_helper("--lang", "zzz")["hint"])
 
 
+SLICE_CHECK = """
+import json, sys
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+import whisper_transcribe as w
+sr = w.SAMPLE_RATE
+rng = np.random.default_rng(0)
+audio = rng.normal(0, 0.3, 700 * sr).astype(np.float32)
+for gap in (290, 595):
+    audio[gap * sr:(gap + 1) * sr] = 0
+short = rng.normal(0, 0.3, 340 * sr).astype(np.float32)
+print(json.dumps({"long": [[a / sr, b / sr] for a, b in w.slice_bounds(audio)],
+                  "short": len(w.slice_bounds(short)),
+                  "prompt": w.slice_prompt("ODSP, CUAET", "x " * 300)}))
+"""
+
+
+@unittest.skipUnless(VENV.exists(), "the whisper venv is not installed here")
+class SliceTests(unittest.TestCase):
+    """Where a long recording is cut (whisper_transcribe.slice_bounds)."""
+
+    @classmethod
+    def setUpClass(cls):
+        r = subprocess.run([str(VENV), "-c", SLICE_CHECK, str(ROOT)],
+                           capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "WHISPER_SCOPED": "1"})
+        assert r.returncode == 0, r.stderr[-500:]
+        cls.out = json.loads(r.stdout)
+
+    def test_a_cut_lands_in_the_quiet_near_the_boundary(self):
+        cuts = [b for _a, b in self.out["long"][:-1]]
+        self.assertEqual(len(cuts), 2)
+        self.assertTrue(290 <= cuts[0] <= 291, cuts)
+        self.assertTrue(595 <= cuts[1] <= 596, cuts)
+
+    def test_the_slices_cover_the_recording_without_gaps(self):
+        long = self.out["long"]
+        self.assertEqual(long[0][0], 0)
+        self.assertEqual(long[-1][1], 700)
+        for (_a, b), (c, _d) in zip(long, long[1:]):
+            self.assertEqual(b, c)
+
+    def test_a_short_remainder_joins_the_slice_before_it(self):
+        self.assertEqual(self.out["short"], 1)
+
+    def test_the_vocabulary_survives_a_long_carry(self):
+        prompt = self.out["prompt"]
+        self.assertTrue(prompt.endswith("ODSP, CUAET"), prompt)
+        self.assertLessEqual(len(prompt), 200 + 1 + len("ODSP, CUAET"))
+
+
 if __name__ == "__main__":
     unittest.main()
