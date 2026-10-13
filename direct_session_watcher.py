@@ -59,6 +59,7 @@ import select
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 import auth_alert
@@ -509,7 +510,8 @@ def prefix_help(lane_table, roster=None):
             "last. The modelless three print their own examples: "
             "\"w: help\", \"r: help\" and \"x: help\". \":clear\" drops "
             "this chat's carried history and says what that saves; "
-            "\":clear?\" only says.")
+            "\":clear?\" (or \":clean?\") only says, and with a project lane "
+            "last used, says what /clear would save in that lane's session.")
     people = lane_people(lane_table, roster)
     if people:
         pad = max(len(name) for name, _ in people) + 1
@@ -1014,6 +1016,40 @@ def clear_history(state, preview=False):
         state["summary"] = None
         state["turn_count"] = 0
     return text
+
+
+# The Claude Code estimator (~/spells/bin/clean_savings.py): a lane is a
+# resident Claude Code session, so what /clear would save there is the same
+# question the ":clean?" prompt hook answers in a terminal.
+CLEAN_SAVINGS = os.path.expanduser(
+    os.environ.get("WHATSAPP_CLEAN_SAVINGS", "~/spells/bin/clean_savings.py"))
+
+
+def lane_clean_report(lane):
+    """":clear?" with a project lane sticky: what /clear would save in that
+    lane's session, from clean_savings.py, fed the account's last window
+    readings (usage_budget) in the shape the status line hands it."""
+    limits = {"rate_limits": {}}
+    for key, _secs in usage_budget.WINDOWS:
+        r = usage_budget.window_reading(key)
+        if r["utilization_raw"] is not None and r["resets_at"]:
+            limits["rate_limits"][key] = {
+                "used_percentage": r["utilization_raw"] * 100,
+                "resets_at": r["resets_at"]}
+    if not lane.started:
+        return f"{lane.tag} has no session yet, so nothing to clear."
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(limits, f)
+            f.flush()
+            result = subprocess.run(
+                [sys.executable, CLEAN_SAVINGS, "--transcript",
+                 str(lane.transcript), "--limits", f.name],
+                capture_output=True, text=True, timeout=60)
+        text = result.stdout.strip() or result.stderr.strip()[-300:]
+    except Exception as e:                            # noqa: BLE001
+        text = f"no estimate ({e})"
+    return f"{lane.tag} {text}"
 
 
 def summarize_session(state):
@@ -1797,7 +1833,11 @@ def main():
                         # No turn, so nothing here is spent on the model;
                         # like ":help" it leaves the sticky lane alone.
                         preview = body in lanes.CLEAR_PREVIEW_WORDS
-                        text = clear_history(state, preview=preview)
+                        sticky = lane_table.get(state.get("last_lane"))
+                        if preview and sticky is not None:
+                            text = lane_clean_report(sticky)
+                        else:
+                            text = clear_history(state, preview=preview)
                         state["last_timestamp"] = ts
                         save_state(state)
                         try:
