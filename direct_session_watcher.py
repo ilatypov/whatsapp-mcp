@@ -680,7 +680,7 @@ LANE_TAG_RULE = (
 # mail and Drive have local commands -- but it has to be told where the
 # replacements are, since the tools it would reach for are simply absent
 # from its list.
-def no_mcp_rule(where):
+def no_mcp_rule(where, skills_loaded=True):
     return (
     "No MCP servers are loaded " + where + " -- not the whatsapp one, and "
     "none of the claude.ai connectors (Gmail, Drive, Calendar, Wolfram and "
@@ -696,8 +696,10 @@ def no_mcp_rule(where):
     "mail-show, mail-send, mail-reply); see the mail-search skill. Google "
     "Drive is ~/spells/bin/gdrive_sync.py, which has search, download, sync "
     "and delete subcommands and its own OAuth credential; see the "
-    "gdrive-sync skill. Skills are still loaded normally, so anything one "
-    "of them describes is available to you. If a task genuinely needs a "
+    "gdrive-sync skill. "
+    + ("Skills are still loaded normally, so anything one of them "
+       "describes is available to you. " if skills_loaded else "")
+    + "If a task genuinely needs a "
     "connector with no local equivalent -- Calendar is the real one -- say "
     "so in your reply rather than improvising around it. "
     )
@@ -709,7 +711,7 @@ LANE_NO_MCP_RULE = no_mcp_rule("in this lane")
 # name. A connector is worth having back now and then -- Calendar, Wolfram,
 # Courtroom5 have no local stand-in -- and the cost of loading them is paid
 # per turn, so it is the user's to spend when they want it.
-DIRECT_NO_MCP_RULE = no_mcp_rule("on this turn") + (
+DIRECT_NO_MCP_RULE = no_mcp_rule("on this turn", skills_loaded=False) + (
     "The user can get them back for a single turn by prefixing a message "
     "with \"" + MCP_ESCAPE_PREFIX + ":\" -- so if a task genuinely needs a "
     "connector, say which one and say that prefix, rather than working "
@@ -866,6 +868,49 @@ OPTIMISTIC_CLI_RULE = (
     "before overwriting it. "
 )
 
+# A direct turn runs with --disable-slash-commands. The skill listing is
+# ~20k chars (~5k tokens), and Claude Code puts it in a system message after
+# the first user message -- after the carried history and the new message --
+# so no turn can reuse the last one's cached copy and every turn writes it
+# again. Most of it is coding and desktop skills a WhatsApp chat never uses.
+# The ones it does use are named here instead: this prompt is part of the
+# cached system prefix, so the pointers cost next to nothing per turn, and a
+# skill file is still an ordinary file the turn can read.
+_USER_SKILLS = os.path.expanduser("~/.claude/skills")
+DIRECT_SKILLS = (
+    ("whatsapp-drafts", os.path.join(PROJECT_DIR, "skills", "whatsapp-drafts"),
+     "the friend watcher's draft queue, reading and replying in other chats"),
+    ("file-handoff", os.path.join(PROJECT_DIR, "skills", "file-handoff"),
+     "a reply that carries a file, or a file someone sent"),
+    ("photo-edit", os.path.join(PROJECT_DIR, "skills", "photo-edit"),
+     "cropping, annotating or blurring a picture before it is sent"),
+    ("email-language", os.path.join(_USER_SKILLS, "email-language"),
+     "writing any email or message on the user's behalf"),
+    ("mail-search", os.path.join(_USER_SKILLS, "mail-search"),
+     "finding, reading, sending or replying to mail"),
+    ("mail-store", os.path.join(_USER_SKILLS, "mail-store"),
+     "mail sync, the archive, OCR of faxes"),
+    ("mail-trim", os.path.join(_USER_SKILLS, "mail-trim"),
+     "deleting mail from a server -- never without its gate"),
+    ("local-transit", os.path.join(_USER_SKILLS, "local-transit"),
+     "buses, trains, the ION, VIA Rail, ride links"),
+    ("gdrive-sync", os.path.join(_USER_SKILLS, "gdrive-sync"),
+     "Google Drive search, download, sync"),
+    ("clean-savings", os.path.join(_USER_SKILLS, "clean-savings"),
+     "what /clear would save in a session"),
+    ("gedcom-pdf", os.path.join(_USER_SKILLS, "gedcom-pdf"),
+     "family tree PDFs from a GEDCOM file"),
+    ("rodovid-fetch", os.path.join(_USER_SKILLS, "rodovid-fetch"),
+     "pages from ru.rodovid.org"),
+)
+DIRECT_SKILLS_RULE = (
+    "Skills are not loaded on this turn, so the Skill tool will not find "
+    "them. When a task matches one of these, read its SKILL.md first and "
+    "follow it as you would a loaded skill:\n"
+    + "".join(f"- {name}: {path}/SKILL.md -- {when}\n"
+              for name, path, when in DIRECT_SKILLS)
+)
+
 
 def direct_system_prompt(with_mcp=False):
     """The direct lane's prompt. Only the MCP paragraph differs: the turn
@@ -873,7 +918,7 @@ def direct_system_prompt(with_mcp=False):
     replacements are."""
     return SYSTEM_PROMPT_BASE + "\n" + (
         DIRECT_WITH_MCP_RULE if with_mcp else DIRECT_NO_MCP_RULE) + DRAFTS_RULE \
-        + ASK_A_FRIEND_RULE + OPTIMISTIC_CLI_RULE
+        + ASK_A_FRIEND_RULE + OPTIMISTIC_CLI_RULE + DIRECT_SKILLS_RULE
 
 
 def lane_system_prompt(lane):
@@ -1109,6 +1154,9 @@ def run_claude(message, state, allow_sudo_this_turn, on_progress,
         "--permission-mode", "bypassPermissions",
         "--output-format", "stream-json",
         "--verbose",
+        # The skill listing is rewritten to cache on every turn; the ones
+        # this chat uses are pointed at in DIRECT_SKILLS_RULE instead.
+        "--disable-slash-commands",
     ] + model_args()
     if not with_mcp:
         # No MCP unless this turn asked for it: the whatsapp server and the
