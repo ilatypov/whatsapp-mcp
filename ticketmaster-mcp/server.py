@@ -3,7 +3,7 @@
 
 Replaces the claude.ai "Ticketmaster" connector, which rejects this client
 during the MCP initialize handshake ("client not permitted", JSON-RPC -32600)
-and therefore exposes no tools at all to Claude Code / the family watcher.
+and therefore exposes no tools at all to Claude Code / the watchers.
 
 All real work lives in tm_lookup.py so the same logic is usable as a plain
 CLI (cheaper than a tool round-trip when a shell is already open).

@@ -1,6 +1,6 @@
 # ticketmaster-mcp
 
-Local MCP server giving the family watcher real Ticketmaster event data.
+Local MCP server giving the watchers real Ticketmaster event data.
 
 ## Why this exists
 

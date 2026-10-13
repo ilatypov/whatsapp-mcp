@@ -1,7 +1,6 @@
 """The friend roster: which chats the friend watcher watches, how it answers
 them, and what language it signs its replies in.
 
-The family watcher drives one hardcoded group (a JID out of the environment).
 Friends are not one chat: they are a handful of 1:1s and a couple of groups
 that come and go, each wanting a different amount of autonomy -- some worth
 answering automatically, most worth drafting first and showing to the owner.
@@ -22,8 +21,7 @@ runs exactly as it always did.
 A chat may also carry `grants`, `persona` and `group_auto` -- capability
 names, a persona file, and a flag for a group answering itself. All three
 are optional and validated at load time (see load_roster). They exist so a
-chat can be handed the family watcher's abilities one roster entry at a
-time, without this module changing shape again when that lands.
+chat can be handed extra abilities one roster entry at a time.
 `group_auto` is read by may_autopilot below; `grants` and `persona` are read
 by friend_ai_watcher.classify_and_answer, which widens a chat's tools and
 prompt to match.
@@ -127,7 +125,7 @@ LANG_NAMES = {
 }
 
 # Every tag any watcher in this repo signs with -- this one in any language,
-# the family bot's "[ai] ", the self-chat's "[claude] ", and a lane's tag
+# the self-chat's "[claude] ", and a lane's tag
 # stacked after it. The watcher skips a message matching this instead of
 # answering it, which is the whole reason replies can be recorded in the
 # message store at all (see whatsapp-bridge/main.go's /api/send handler)

@@ -83,7 +83,7 @@ class BudgetTests(unittest.TestCase):
         self.assertIn("backstop", why)
 
     def test_an_unkeyed_caller_is_not_gated_at_all(self):
-        # The family watcher and anything predating the budget pass no key;
+        # Anything predating the budget pass no key;
         # they keep the behaviour they had.
         usage_budget.note_windows(windows(0.99, 0.99), path=self.path)
         self.spend("chat@x", 50.0)

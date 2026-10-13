@@ -827,18 +827,14 @@ RAIL_INSTRUCTIONS = (
 # loudly at load time (friends.load_roster) instead of silently widening or
 # narrowing a chat's access.
 #
-# Every entry but "attach" is exactly what family_ai_watcher.py grants today
-# over and above what friend_ai_watcher.py already grants every chat --
-# copied from there rather than re-derived, so this table names the same
-# tools the family bot has been running with. Read by
+# Every entry but "attach" is a tool set over and above what
+# friend_ai_watcher.py already grants every chat. Read by
 # friend_ai_watcher.allowed_tools (via tools_for_grants) and classify_and_answer
 # (via grant_notes below) to widen a granted chat's turn to match.
 LOOKUP_SCRIPT = os.path.join(PROJECT_DIR, "lookup_messages.py")
 GRANT_TOOLS = {
     # Read, search and create/update/respond on Google Calendar via the
-    # account's MCP connector -- family_ai_watcher.CALENDAR_TOOLS verbatim.
-    # delete_event is left out there deliberately; same reasoning applies
-    # to any chat this is ever granted to.
+    # account's MCP connector. delete_event is left out deliberately.
     "calendar": [
         "mcp__claude_ai_Google_Calendar__list_calendars",
         "mcp__claude_ai_Google_Calendar__list_events",
@@ -849,8 +845,7 @@ GRANT_TOOLS = {
         "mcp__claude_ai_Google_Calendar__update_event",
         "mcp__claude_ai_Google_Calendar__respond_to_event",
     ],
-    # Event lookup via the local ticketmaster MCP server --
-    # family_ai_watcher.TICKETMASTER_TOOLS verbatim.
+    # Event lookup via the local ticketmaster MCP server.
     "ticketmaster": [
         "mcp__ticketmaster__search_events",
         "mcp__ticketmaster__event_details",
@@ -860,8 +855,7 @@ GRANT_TOOLS = {
     # it by one word instead of the watcher importing MAIL_TOOLS directly.
     "mail": list(MAIL_TOOLS),
     # Searching a chat's own history further back than a watcher's poll
-    # window, via lookup_messages.py -- family_ai_watcher.ALLOWED_TOOLS'
-    # `Bash(python3 {LOOKUP_SCRIPT} *)` grant, named "history" here.
+    # window, via lookup_messages.py.
     "history": [f"Bash(python3 {LOOKUP_SCRIPT} *)"],
     # No tool string at all: a policy flag, not a grant of anything a model
     # can call. It means this chat may send a file straight with ATTACH:
@@ -904,13 +898,9 @@ def tools_for_grants(names):
 # whose `grants` includes "calendar" needs the calendar paragraph in its
 # prompt as well as the calendar tools in its --allowedTools.
 #
-# Every paragraph here is copied verbatim from family_ai_watcher.CLASSIFY_PROMPT,
-# which already carries all four -- copied rather than re-derived so the
-# wording a friend chat reads is proven wording the family bot has been
-# running with, not a fresh paraphrase that drifts from it over time. Each
-# keeps whatever placeholder the family prompt filled it with ({owner},
-# {mail_instructions}, {lookup_script}); grant_notes below fills them from
-# whatever the caller hands it.
+# Each paragraph keeps its placeholders ({owner}, {mail_instructions},
+# {lookup_script}); grant_notes below fills them from whatever the caller
+# hands it.
 #
 # "attach" is deliberately not a key here: it is a policy flag rather than a
 # capability with tools of its own (see GRANT_TOOLS above), and the prompt
@@ -1015,8 +1005,7 @@ def grant_notes(names, **fields):
 #
 # Gitignored except for its own *.example.md files, the same convention as
 # friends.json/friends.example.json and whisper-vocab.txt/.example.txt: a
-# persona can name real people (see personas/fam.example.md, and the real
-# personas/fam.md this landing extracts from family_ai_watcher.py), so the
+# persona can name real people (see personas/fam.example.md), so the
 # real file must never reach a commit.
 #
 # Read by friend_ai_watcher.classify_and_answer, which uses a chat's
@@ -1072,7 +1061,7 @@ def load_persona(name):
 #
 # Both watchers answer from the same house, so WHATSAPP_HOME_ADDRESS and
 # WHATSAPP_HOME_STOP are the canonical pair; a watcher whose chat lives
-# somewhere else passes a prefix and sets its own (WHATSAPP_FAMILY_HOME_*),
+# somewhere else passes a prefix and sets its own (WHATSAPP_FRIENDS_HOME_*),
 # which wins where it is set. All of it is optional: unset, both tools still
 # answer every question that names its own places, and only "home" stops
 # resolving -- so the notes below come back empty and the prompt simply
@@ -1938,8 +1927,7 @@ def initial_watermarks(chat_jid):
     same "don't answer the backlog" rule every watcher here follows for
     plain new messages, applied to the two other cursors a chat can have.
 
-    Shared by load_state below (the single-chat watchers, family and the
-    self-chat) and friend_ai_watcher.chat_state (many chats, one cursor
+    Shared by load_state below (the self-chat watcher) and friend_ai_watcher.chat_state (many chats, one cursor
     each), so every watcher seeds a chat's watermarks the same way.
 
     edited_ts/deleted_ts silently fall back to last_ts on a DB that

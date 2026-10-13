@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Read-only CLI for looking up messages in the family group chat on demand,
 instead of always paying for a big fixed history window in every prompt --
-backs a scoped Bash grant given to family_ai_watcher.py's `claude -p` calls.
+backs the "history" grant (wa_watcher_common.GRANT_TOOLS).
 
 Security-critical: CHAT_JID is hardcoded to the family group chat and this
 script does NOT accept a chat/JID argument from the caller. That's the
-boundary that stops the family bot's Bash-scoped tool from ever being usable
+boundary that stops a Bash-scoped grant of it from ever being usable
 to read the user's private direct-session chat or any other chat. Do not make
 this configurable.
 
@@ -23,8 +23,8 @@ CHAT_JID = require_chat_jid("WHATSAPP_FAMILY_CHAT_JID")
 REPLY_PREFIX = "[ai] "
 
 # How the owner's own messages are labelled in the output. Their name is real
-# personal data, so it comes from the environment exactly as it does in
-# family_ai_watcher.py, not from this tracked source. Optional: unset, the
+# personal data, so it comes from the environment, not from this tracked
+# source. Optional: unset, the
 # label just says "the chat owner".
 OWNER = os.environ.get("WHATSAPP_FAMILY_OWNER", "").split("/")[0].strip() or "the chat owner"
 

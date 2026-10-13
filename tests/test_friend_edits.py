@@ -314,8 +314,7 @@ class ProcessDeletedMessagesTests(unittest.TestCase):
 class FirstSightSnapshotTests(unittest.TestCase):
     """The other half of the edit poll: poll_chat has to record what a
     message said the first time it saw it, or process_edited_messages has
-    nothing to compare a later edit against and skips every edit forever
-    (family_ai_watcher does the same snapshot in its own loop)."""
+    nothing to compare a later edit against and skips every edit forever."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

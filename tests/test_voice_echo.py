@@ -25,7 +25,6 @@ os.environ.setdefault("WHATSAPP_DIRECT_CHAT_JID", "test@s.whatsapp.net")
 os.environ.setdefault("WHATSAPP_FAMILY_CHAT_JID", "test@g.us")
 
 import direct_session_watcher as watcher  # noqa: E402
-import family_ai_watcher as family  # noqa: E402
 import wa_watcher_common  # noqa: E402
 
 
@@ -329,89 +328,6 @@ class TranscriptTextTest(unittest.TestCase):
         self.assertIsNone(f(""))
         self.assertIsNone(f(None))
         self.assertIsNone(f('transcript: ""'))
-
-
-class FamilyEchoTest(unittest.TestCase):
-    """The same echo in the family group, where a transcript saves everyone
-    playing the recording to learn one sentence."""
-
-    def setUp(self):
-        family._echoed.clear()
-        family._echo_ids.clear()
-
-    def echo(self, desc='transcript: "we are on the 7:40"', msg_id="m1",
-             sent=None, already=False, claimed=True):
-        sent = sent if sent is not None else Sent()
-        with unittest.mock.patch.object(family, "transcript_already_echoed",
-                                        lambda jid, mid: already), \
-                unittest.mock.patch.object(family, "claim_transcript_echo",
-                                           lambda jid, mid: claimed), \
-                unittest.mock.patch.object(family, "download_media",
-                                        lambda *a: {"success": True,
-                                                    "path": "/tmp/n.ogg"}), \
-                unittest.mock.patch.object(family, "describe_media",
-                                           lambda *a, **k: desc), \
-                unittest.mock.patch.object(family, "send_reply", sent), \
-                unittest.mock.patch.object(family, "chat_language",
-                                           lambda: "en"), \
-                unittest.mock.patch.object(family, "log", lambda *a: None):
-            words = family.echo_transcript(msg_id, "audio")
-        return words, sent
-
-    def test_the_words_go_into_the_group_quoting_the_note(self):
-        words, sent = self.echo()
-        self.assertEqual(words, "we are on the 7:40")
-        self.assertEqual(sent.calls, [('\U0001f3a4 "we are on the 7:40"', "m1")])
-
-    def test_a_note_is_echoed_once_however_often_it_is_read(self):
-        self.echo()
-        _words, sent = self.echo()
-        self.assertEqual(sent.calls, [])
-
-    def test_an_edit_does_not_rewrite_the_transcript(self):
-        # The echo quotes the recording, so the bridge has it on record as
-        # answering that message. An edit must find the answer, not this.
-        class Sender(Sent):
-            def __call__(self, text, **kw):
-                super().__call__(text, **kw)
-                return {"success": True, "message_id": "echo"}
-
-        self.echo(sent=Sender())
-        with unittest.mock.patch.object(family,
-                                        "fetch_ai_replies_for_question",
-                                        lambda jid, q: ["echo", "answer"]):
-            self.assertEqual(family.prior_reply("m1"), "answer")
-
-    def test_a_note_with_nothing_but_an_echo_has_no_prior_answer(self):
-        class Sender(Sent):
-            def __call__(self, text, **kw):
-                super().__call__(text, **kw)
-                return {"success": True, "message_id": "echo"}
-
-        self.echo(sent=Sender())
-        with unittest.mock.patch.object(family,
-                                        "fetch_ai_replies_for_question",
-                                        lambda jid, q: ["echo"]):
-            self.assertIsNone(family.prior_reply("m1"))
-
-    def test_the_echo_can_be_turned_off(self):
-        def boom(*a, **k):
-            raise AssertionError("transcribed with the echo off")
-        with unittest.mock.patch.object(family, "TRANSCRIPTS", False), \
-                unittest.mock.patch.object(family, "download_media", boom):
-            self.assertEqual(family.echo_transcript("m1", "audio"), "")
-
-    def test_the_words_already_under_the_note_are_not_said_again(self):
-        # Another watcher, or this one before a restart, has said them.
-        words, sent = self.echo(already=True)
-        self.assertEqual(sent.calls, [])
-        self.assertEqual(words, "we are on the 7:40")
-
-    def test_a_photo_is_not_a_voice_note(self):
-        def boom(*a, **k):
-            raise AssertionError("downloaded a photo for the transcript echo")
-        with unittest.mock.patch.object(family, "download_media", boom):
-            self.assertEqual(family.echo_transcript("m1", "image"), "")
 
 
 class AlreadyEchoedTest(unittest.TestCase):

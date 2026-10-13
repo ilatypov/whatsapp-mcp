@@ -21,7 +21,6 @@ os.environ.setdefault("WHATSAPP_FAMILY_CHAT_JID", "fam@g.us")
 
 import lanes                      # noqa: E402
 import direct_session_watcher     # noqa: E402
-import family_ai_watcher          # noqa: E402
 import friend_ai_watcher          # noqa: E402
 from wa_watcher_common import PURPOSE_RULES, SCOPE_RULES, VOICE_RULES  # noqa: E402
 
@@ -52,7 +51,6 @@ class DirectAndLanes(unittest.TestCase):
 class WatcherPrompts(unittest.TestCase):
     def prompts(self):
         return {
-            "family reply": family_ai_watcher.CLASSIFY_PROMPT,
             "friend reply": friend_ai_watcher.CLASSIFY_PROMPT,
             "friend compose": friend_ai_watcher.COMPOSE_PROMPT,
             "friend amend": friend_ai_watcher.AMEND_PROMPT,
@@ -83,7 +81,6 @@ class ScopeRuleText(unittest.TestCase):
 
     def test_every_chat_prompt_has_a_scope_slot(self):
         prompts = {
-            "family reply": family_ai_watcher.CLASSIFY_PROMPT,
             "friend reply": friend_ai_watcher.CLASSIFY_PROMPT,
             "friend compose": friend_ai_watcher.COMPOSE_PROMPT,
             "friend amend": friend_ai_watcher.AMEND_PROMPT,
@@ -130,7 +127,6 @@ class PurposeRuleText(unittest.TestCase):
 
     def test_both_reply_prompts_have_a_purpose_slot(self):
         prompts = {
-            "family reply": family_ai_watcher.CLASSIFY_PROMPT,
             "friend reply": friend_ai_watcher.CLASSIFY_PROMPT,
         }
         for name, tmpl in prompts.items():

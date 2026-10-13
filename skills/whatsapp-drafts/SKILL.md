@@ -35,16 +35,13 @@ the owner's own chat keeps the `[claude] [voice] ` tag instead, so the
 self-chat watcher skips it. `WHATSAPP_FRIENDS_TRANSCRIPTS=0` turns the echo
 off.
 
-The other two watchers do the same with the notes spoken at them. A note
+The direct watcher does the same with the notes spoken at it. A note
 dictated at the self-chat is echoed under the tag of the lane it was routed
 to (`[o] 🎤 "…"`, nothing for the direct lane), so what a project heard sits
 in the same thread as what it answered and a misheard word is visible next to
-the answer it produced; `WHATSAPP_DIRECT_TRANSCRIPTS=0` turns that off. A note
-in the family group is echoed there the same way, which saves every member
-playing one recording to learn one sentence; `WHATSAPP_FAMILY_TRANSCRIPTS=0`
-turns that off. Both are made ahead of the turn, so a note whose turn dies,
-whose lane is held, or that is never answered at all still leaves its words
-in the chat.
+the answer it produced; `WHATSAPP_DIRECT_TRANSCRIPTS=0` turns that off. It
+is made ahead of the turn, so a note whose turn dies, whose lane is held, or
+that is never answered at all still leaves its words in the chat.
 
 Everything is driven by one command. Always call it by the path below,
 leading `~` and all — the shell expands it, and a relative path is
@@ -464,11 +461,8 @@ no restart.
 A roster entry can also hold `grants` (capability names such as `calendar`,
 `ticketmaster`, `mail`, `history`, `attach` — see `wa_watcher_common.
 GRANT_TOOLS`) and `persona` (a name in `personas/`, without the `.md`). Both
-are optional and neither does anything yet: the friend watcher does not read
-them or grant extra tools from them. They exist so the roster file can carry
-the family watcher's abilities chat by chat once a later change wires them
-up — until then they are inert, and `wadraft chats` only prints a line for
-one that is set. The third field of that group, `group_auto`, is live: see
+are optional: the friend watcher widens that chat's tools and prompt to
+match, and `wadraft chats` prints a line for one that is set. The third field of that group, `group_auto`, is live: see
 Autopilot above.
 
 ## Pinned to a project

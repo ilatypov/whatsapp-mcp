@@ -1526,7 +1526,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 		// same table, so a reply landing in it would be read back as if the
 		// user had typed it. What keeps that from happening is the tag every
 		// watcher prefixes its replies with ("[claude] " for the direct
-		// session, "[ai] " for the family watcher, plus a lane's own tag) --
+		// session, "[ai] " for the friend watcher, plus a lane's own tag) --
 		// each one already skips rows whose content starts with its prefix,
 		// so a stored reply is seen and discarded rather than answered. The
 		// tag is load-bearing for that reason: in a self-chat is_from_me is 1

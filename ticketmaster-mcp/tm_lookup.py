@@ -3,7 +3,7 @@
 
 Exists because the claude.ai Ticketmaster *connector* refuses this client
 ("client not permitted", rejected during the MCP initialize handshake), so
-the family watcher had no way to answer concert questions with real data.
+the watchers had no way to answer concert questions with real data.
 
 Deliberately API-backed rather than scraping www.ticketmaster.ca: that site
 returns HTTP 403 to headless browsers and serves an anti-bot challenge

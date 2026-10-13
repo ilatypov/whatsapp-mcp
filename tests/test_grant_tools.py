@@ -7,9 +7,7 @@ Plain unittest, no third-party dependency. Run with:
 from the repo root.
 
 This landing wires nothing to it -- no watcher reads GRANT_TOOLS yet -- so
-what is pinned here is the table itself: the tool strings match what
-family_ai_watcher.py already grants over and above the friend watcher, the
-mapping dedupes and stays ordered, an unknown name is refused rather than
+what is pinned here is the table itself: the mapping dedupes and stays ordered, an unknown name is refused rather than
 silently dropped, and "attach" is a real, known capability that happens to
 grant no tool.
 """
@@ -21,26 +19,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import family_ai_watcher  # noqa: E402
 import wa_watcher_common as common  # noqa: E402
 
 
 class GrantTableTests(unittest.TestCase):
-    def test_calendar_matches_family_watcher_verbatim(self):
-        self.assertEqual(common.GRANT_TOOLS["calendar"],
-                          family_ai_watcher.CALENDAR_TOOLS)
-
-    def test_ticketmaster_matches_family_watcher_verbatim(self):
-        self.assertEqual(common.GRANT_TOOLS["ticketmaster"],
-                          family_ai_watcher.TICKETMASTER_TOOLS)
-
     def test_mail_matches_the_shared_mail_tools(self):
         self.assertEqual(common.GRANT_TOOLS["mail"], common.MAIL_TOOLS)
 
-    def test_history_matches_family_watchers_lookup_grant(self):
+    def test_history_grants_the_lookup_script(self):
         self.assertEqual(
             common.GRANT_TOOLS["history"],
-            [f"Bash(python3 {family_ai_watcher.LOOKUP_SCRIPT} *)"])
+            [f"Bash(python3 {common.LOOKUP_SCRIPT} *)"])
 
     def test_attach_is_a_known_capability_with_no_tool(self):
         # "attach" must be *in* the table (a real capability) even though it

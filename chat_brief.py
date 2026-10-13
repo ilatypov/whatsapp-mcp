@@ -91,9 +91,8 @@ CLAUDE_TIMEOUT = 900
 # briefed by one and drafted by another.
 CLAUDE_MODEL = os.environ.get("WHATSAPP_FRIENDS_MODEL", "").strip() or "sonnet"
 
-# The shape a briefing is written in, shared with the family watcher's rolling
-# summary (family_ai_watcher.SUMMARIZE_PROMPT quotes it) so both memories are
-# read, pruned and carried forward by the same rules.
+# The shape a briefing is written in, so every briefing is read, pruned and
+# carried forward by the same rules.
 #
 # One fact per line, each line opening with a weight. The weight is what makes
 # a rebuild safe: prose can only be rewritten, and a rewrite of a summary is a
@@ -507,8 +506,7 @@ RECENT LOG:
 def fetch_recent(chat_jid, limit, db_path=None):
     """The most recent `limit` messages in chat_jid, oldest first.
 
-    Sized by count rather than by day, like SUMMARY_WINDOW in
-    family_ai_watcher: a burst of messages amends promptly and a quiet week
+    Sized by count rather than by day: a burst of messages amends promptly and a quiet week
     does not force a call. Unlike fetch_window above, this never widens --
     an amend stays a cheap top-up, never the wide read a rebuild already
     owns.

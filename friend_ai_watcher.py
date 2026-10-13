@@ -3,7 +3,7 @@
 and writes replies for them -- as drafts the owner reviews from the self-chat,
 or, for a 1:1 explicitly put on autopilot, sent straight through.
 
-It is the family watcher's sibling, and deliberately narrower in three ways.
+It is deliberately narrow in three ways.
 
   Many chats, not one. The roster is reloaded every poll, so adding a chat or
   flipping its mode from the self-chat takes effect on the next pass without
@@ -118,13 +118,11 @@ LANG_SAMPLE_LIMIT = 40  # messages read back to decide what language a chat is i
 MAX_TURN_ATTEMPTS = 3
 CLAUDE_TIMEOUT = 600
 # Bound on how many message snapshots one chat keeps around to diff edits
-# against (remember_seen_content) -- same limit and reasoning as
-# family_ai_watcher.SEEN_CONTENT_LIMIT, kept per chat here rather than
-# global since each chat's cursor already holds its own state.
+# against (remember_seen_content), kept per chat
+# since each chat's cursor already holds its own state.
 SEEN_CONTENT_LIMIT = 500
 # Bound on how many of a chat's own drafted/sent replies are remembered
-# (record_own_reply) -- same limit and reasoning as
-# family_ai_watcher.OWN_REPLY_LIMIT.
+# (record_own_reply).
 OWN_REPLY_LIMIT = 30
 
 # Resuming a chat's own session instead of rebuilding its prompt.
@@ -225,9 +223,8 @@ def allowed_tools(work_dir=None, grants=(), project=False):
     `grants` is a chat's own `grants` list (friends.FriendChat.grants) --
     empty for a plain chat, so a chat carrying no grants gets exactly what
     this returned before grants existed at all. A name grants adds is
-    resolved through wa_watcher_common.tools_for_grants, the same table
-    family_ai_watcher's own tool grants are named out of, so a friend chat
-    handed "calendar" gets the same tool strings the family bot always has.
+    resolved through wa_watcher_common.tools_for_grants, so a friend chat
+    handed "calendar" gets exactly the tool strings that table names.
 
     `project` is true for a chat pinned to a lane (friends.FriendChat.lane),
     and adds the two tools that make a directory of files usable at all:
@@ -466,8 +463,7 @@ def remember_seen_content(cursor, msg_id, content):
     """Snapshot a message's content as first seen, so that if it is edited
     later (after the DB has already overwritten the row's content in place)
     process_edited_messages can still show the model an old-vs-new diff.
-    Bounded to SEEN_CONTENT_LIMIT per chat, oldest dropped first -- same
-    reasoning as family_ai_watcher.remember_seen_content."""
+    Bounded to SEEN_CONTENT_LIMIT per chat, oldest dropped first."""
     seen = cursor.setdefault("seen_content", {})
     seen[msg_id] = content or ""
     if len(seen) > SEEN_CONTENT_LIMIT:
@@ -481,7 +477,7 @@ def record_own_reply(cursor, text, trigger_id=None, reply_id=None):
     not (yet, or ever) reached messages.db: a queued draft does not exist
     there at all until it is sent, and even a sent one can lag a poll or two
     behind the bridge's own write. Bounded to OWN_REPLY_LIMIT, oldest
-    dropped first -- same shape as family_ai_watcher.record_own_reply.
+    dropped first.
 
     `trigger_id` is the message this answers -- the one thing both a queued
     draft and a sent reply always have, so it is what process_edited_messages
@@ -502,8 +498,7 @@ def amend_own_reply(cursor, text, trigger_id=None, reply_id=None):
     """Update the remembered text of a reply that was redrafted (a queued
     draft rewritten after its trigger was edited) or edited in place (an
     autopilot reply already sent), matched by whichever id the caller has.
-    Falls back to recording a fresh entry when no match is found -- same
-    fallback family_ai_watcher.amend_own_reply uses."""
+    Falls back to recording a fresh entry when no match is found."""
     replies = cursor.setdefault("own_replies", [])
     for reply in reversed(replies):
         if reply_id and reply.get("reply_id") == reply_id:
@@ -518,7 +513,7 @@ def amend_own_reply(cursor, text, trigger_id=None, reply_id=None):
 
 def prior_reply(chat, msg_id):
     """The message id of a reply already sent that answers msg_id, or None
-    -- never a transcript echo. Mirrors family_ai_watcher.prior_reply: an
+    -- never a transcript echo. An
     echo quotes the recording so the bridge has it on record as answering
     that message too, and an edit must not mistake the echo for the answer
     (see _echo_ids above). Only ever finds something for a reply that has
@@ -689,8 +684,8 @@ def format_history(roster, chat, pairs, own_replies=()):
     row until it is sent, and even a sent one can lag the bridge's own write
     by a poll or two, so without this fallback the model has no idea what it
     already proposed and happily proposes it again. Entries already present
-    in `pairs` (is_ai_message rows) are dropped rather than shown twice --
-    same reasoning as family_ai_watcher.format_history."""
+    in `pairs` (is_ai_message rows) are dropped rather than shown twice,
+    since a reply shown twice teaches the model it repeats itself."""
     entries = []
     stored = set()
     for row, origin in pairs:
@@ -1117,8 +1112,8 @@ TRANSCRIPTS = os.environ.get("WHATSAPP_FRIENDS_TRANSCRIPTS", "1").strip() not in
 
 # The message ids of transcript echoes sent by report_transcript below, so
 # prior_reply (used when an edited message is looked up for a reply already
-# on record) never mistakes an echo of the recording for the answer to it --
-# same reasoning as family_ai_watcher._echo_ids. Kept in memory only: it
+# on record) never mistakes an echo of the recording for the answer to it.
+# Kept in memory only: it
 # matters between a note and an edit to it, minutes apart, not across a
 # restart.
 _echo_ids = set()
@@ -1238,8 +1233,8 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     # only ever be OFFERED with FILE: for the owner to attach by hand --
     # this chat may be answering unattended, and handing somebody a
     # document unreviewed is a bigger thing than a line of unreviewed text.
-    # Granted, it may send the file itself with ATTACH:, in family_ai_watcher's
-    # own wording for that (ATTACH_INSTRUCTIONS) -- see dispatch_answer for
+    # Granted, it may send the file itself with ATTACH:, in the shared
+    # wording for that (ATTACH_INSTRUCTIONS) -- see dispatch_answer for
     # the other half of this: an ATTACH: line is only honoured when the
     # chat that wrote it actually carries this grant.
     if "attach" in chat.grants:
@@ -2003,7 +1998,7 @@ def settle_offers(chat, answer, space):
 
     A file this agent made is offered, never sent -- unless this chat carries
     the "attach" grant, in which case an ATTACH: line goes out with the reply
-    exactly the way family_ai_watcher's own chat does. Ungranted, both the
+    exactly as the direct session's does. Ungranted, both the
     ATTACH: line and any FILE: line are written down for the owner to release
     with `wadraft attach`, and the reply goes as text. See file_offers.py.
 
@@ -2209,8 +2204,7 @@ def handle_edit(roster, chat, cursor, row, old_content):
         or never reached because the watcher restarted between the send and
         the edit -- is drafted or sent exactly like a fresh message
 
-    Mirrors the edit-handling half of family_ai_watcher.process_edited_
-    messages, adapted for a watcher that drafts instead of always sending.
+    Drafted rather than always sent, like everything else here.
     """
     msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
     has_text = bool(content and content.strip())
@@ -2321,8 +2315,7 @@ def process_edited_messages(state, roster, chat, cursor):
     Most edits are typo fixes or minor rewording -- CLASSIFY_PROMPT's own
     edit-handling guidance (see {edit_note}/{prior_reply_note}) is what
     turns most of those into SKIP, the same judgment an ordinary
-    uninteresting message gets. Mirrors
-    family_ai_watcher.process_edited_messages; see fetch_edited_messages in
+    uninteresting message gets. See fetch_edited_messages in
     wa_watcher_common.py for why this is a separate poll from
     fetch_new_messages -- an edit doesn't change the row's original
     timestamp, so the normal timestamp-keyed cursor never sees it.
@@ -2366,8 +2359,7 @@ def process_deleted_messages(state, chat, cursor):
     """Poll for messages in this chat deleted ("delete for everyone") since
     the last time we checked, and if we ever answered one, revoke every AI
     message on record as answering it -- an answer and, for a voice note,
-    its echoed transcript too, plural for the same reason
-    family_ai_watcher.process_deleted_messages revokes plural: a deleted
+    its echoed transcript too, plural because a deleted
     voice note has two of ours hanging off it. Also drops any draft still
     waiting on it -- a draft answering a message that no longer exists is a
     draft to a conversation that no longer has the question in it.

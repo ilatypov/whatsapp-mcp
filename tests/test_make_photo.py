@@ -237,9 +237,8 @@ class Granted(unittest.TestCase):
     def test_every_watcher_that_can_draw_can_also_retouch(self):
         """Uniformity is the point: the grant is one shared constant, so a
         watcher cannot end up with half the makers."""
-        import family_ai_watcher
         import friend_ai_watcher
-        for watcher in (family_ai_watcher, friend_ai_watcher):
+        for watcher in (friend_ai_watcher,):
             with self.subTest(watcher.__name__):
                 self.assertIn("make-photo", watcher.ALLOWED_TOOLS)
 

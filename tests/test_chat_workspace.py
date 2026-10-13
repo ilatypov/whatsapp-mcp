@@ -336,7 +336,7 @@ class TurnCase(unittest.TestCase):
 
     def test_a_turn_with_no_workspace_still_runs_unscoped(self):
         # Nothing in the friend watcher calls it that way, but the signature
-        # keeps working for the family watcher and the tests.
+        # keeps working for the tests.
         with unittest.mock.patch.object(
                 self.watcher, "run_streaming_turn",
                 return_value=(0, {"result": "SKIP", "session_id": "s"}, "", "m")) as run, \

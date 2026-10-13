@@ -22,6 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("WHATSAPP_SELF_CHAT_JID", "test@s.whatsapp.net")
+os.environ.setdefault("WHATSAPP_DIRECT_CHAT_JID", "test@s.whatsapp.net")
 
 import lanes                      # noqa: E402
 import direct_session_watcher as direct  # noqa: E402

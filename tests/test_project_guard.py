@@ -96,8 +96,7 @@ class GuardRulesCase(unittest.TestCase):
 
     def test_both_watchers_deny_the_projects(self):
         import friend_ai_watcher
-        import family_ai_watcher
-        for watcher in (friend_ai_watcher, family_ai_watcher):
+        for watcher in (friend_ai_watcher,):
             self.assertIn("Bash(sudo *)", watcher.DISALLOWED_TOOLS)
             for rule in common.guard_rules():
                 self.assertIn(rule, watcher.DISALLOWED_TOOLS)

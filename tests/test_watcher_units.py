@@ -33,10 +33,6 @@ class WatcherUnits(unittest.TestCase):
             text = (SYSTEMD / unit).read_text()
             self.assertIn("\n# retired\n", text, f"{unit} dropped without the marker")
 
-    def test_family_watcher_is_retired(self):
-        self.assertIn("family-ai.service", run())
-        self.assertNotIn("family-ai.service", run("--live"))
-
     def test_unknown_flag_is_refused(self):
         done = subprocess.run([str(SCRIPT), "--nope"], capture_output=True, text=True)
         self.assertEqual(done.returncode, 2)
