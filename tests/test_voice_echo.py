@@ -80,34 +80,36 @@ class EchoTest(unittest.TestCase):
         self.assertEqual(words, "call the office")
         self.assertEqual(len(sent.calls), 1)
         text, quoted = sent.calls[0]
-        self.assertEqual(text, '[o] \U0001f3a4 "call the office"')
+        self.assertEqual(text, '[o] \U0001f3a4\n> call the office')
         # Quoting the recording, so the words sit under the audio.
         self.assertEqual(quoted, "m1")
 
     def test_the_direct_lane_wears_no_tag_of_its_own(self):
         _words, sent = echo(tag="")
-        self.assertEqual(sent.calls[0][0], '\U0001f3a4 "call the office"')
+        self.assertEqual(sent.calls[0][0], '\U0001f3a4\n> call the office')
 
     def test_a_transcript_is_unwrapped_for_a_person_to_read(self):
         # 'transcript: "..."' is the shape a prompt wants, not a chat.
         _words, sent = echo(desc='transcript: "да, я дома"')
-        self.assertEqual(sent.calls[0][0], '[o] \U0001f3a4 "да, я дома"')
+        self.assertEqual(sent.calls[0][0], '[o] \U0001f3a4\n> да, я дома')
 
     def test_a_description_in_another_shape_is_taken_as_the_words(self):
         words, sent = echo(desc="just the words")
         self.assertEqual(words, "just the words")
         self.assertIn("just the words", sent.calls[0][0])
 
-    def test_newlines_are_collapsed_into_one_line(self):
-        _words, sent = echo(desc='transcript: "first part\n  second part"')
+    def test_each_line_is_quoted_on_its_own(self):
+        # WhatsApp draws a line starting "> " as a quote, so every line
+        # whisper wrote needs its own; spacing inside one is collapsed.
+        _words, sent = echo(desc='transcript: "first  part\n  second part\n\n"')
         self.assertEqual(sent.calls[0][0],
-                         '[o] \U0001f3a4 "first part second part"')
+                         '[o] \U0001f3a4\n> first part\n> second part')
 
     def test_a_lecture_is_cut_rather_than_pasted_whole(self):
         long = "word " * 400
         _words, sent = echo(desc=f'transcript: "{long}"')
         body = sent.calls[0][0]
-        self.assertTrue(body.endswith('…"'))
+        self.assertTrue(body.endswith('…'))
         self.assertLessEqual(len(body), watcher.TRANSCRIPT_LIMIT + 20)
 
     def test_nothing_is_echoed_when_whisper_had_nothing(self):
@@ -226,7 +228,7 @@ class InterjectionEchoTest(unittest.TestCase):
         extra, sent = self.collect([row("m1", "", media_type="audio")])
         self.assertEqual(extra, ["[a voice note]"])
         self.assertEqual(sent.calls,
-                         [('[o] \U0001f3a4 "and the exhibits"', "m1")])
+                         [('[o] \U0001f3a4\n> and the exhibits', "m1")])
 
     def test_another_lanes_voice_note_is_not_echoed_either(self):
         # Nothing about it is ours to answer, and the main loop will echo it

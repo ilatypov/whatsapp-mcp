@@ -82,8 +82,10 @@ from wa_watcher_common import (
     TRANSIT_INSTRUCTIONS,
     RAIL_INSTRUCTIONS,
     VOICE_MARK,
+    voice_echo,
     RELAY_PREFIX,
     is_relayed_audio,
+    relay_untranscribed,
     VOICE_RULES,
     home_env,
     ride_home_note,
@@ -1477,11 +1479,9 @@ def echo_transcript(msg_id, media_type, filename, tag,
     text = transcript_text(desc)
     if not text:
         return ""
-    body = " ".join(text.split())
-    if len(body) > TRANSCRIPT_LIMIT:
-        body = body[:TRANSCRIPT_LIMIT - 1] + "\u2026"
+    body = voice_echo(text, TRANSCRIPT_LIMIT)
     log(f"Transcript [{msg_id}] ({filename or 'unnamed'}) -> "
-        f"{tag.strip() or lanes.DIRECT_PREFIX}: {body[:200]}")
+        f"{tag.strip() or lanes.DIRECT_PREFIX}: {' '.join(text.split())[:200]}")
     if transcript_already_echoed(CHAT_JID, msg_id):
         # Said once already -- see transcript_already_echoed.
         return text
@@ -1494,7 +1494,7 @@ def echo_transcript(msg_id, media_type, filename, tag,
     try:
         # Quoting the recording, so the words sit under the audio they came
         # from however many lanes have spoken since.
-        send_reply(f'{tag}{VOICE_MARK} "{body}"', reply_to_message_id=msg_id)
+        send_reply(f"{tag}{body}", reply_to_message_id=msg_id)
     except Exception as e:
         log(f"Could not echo the transcript of [{msg_id}]: {e}")
     return text
@@ -1715,9 +1715,13 @@ def main():
 
                 if is_relayed_audio(CHAT_JID, media_type, quoted_message_id):
                     # A voicemail recording voipmail_router.py posted here,
-                    # not something said to this session: echo its words
-                    # like any voice note, but run no turn on it.
-                    echo_transcript(msg_id, media_type, filename, "")
+                    # not something said to this session, so it gets no
+                    # turn. Under the service's own transcript it needs no
+                    # echo either; when the mail had none, whisper's is the
+                    # only record of the words.
+                    if relay_untranscribed(CHAT_JID, media_type,
+                                           quoted_message_id):
+                        echo_transcript(msg_id, media_type, filename, "")
                     state["last_timestamp"] = ts
                     save_state(state)
                     continue

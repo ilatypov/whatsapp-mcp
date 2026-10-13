@@ -2,7 +2,9 @@
 """Route voip.ms voicemail and SMS mail from the local mail store to WhatsApp.
 
 voip.ms mails each voicemail with the recording attached as a WAV and its own
-speech-to-text in the body, and mails each SMS to the DID as a short text.
+speech-to-text in the body, mails each SMS to the DID as a short text, and
+mails a transcribed call as an HTML table of phrases, one row per phrase,
+each tagged with the digit of the speaker who said it.
 mail-sync pulls both into ~/mail; this reads what arrived since the last run
 and posts it to the chat it belongs in:
 
@@ -55,10 +57,14 @@ MAIL = Path.home() / "mail"
 sys.path.insert(0, str(MAIL))
 sys.path.insert(0, str(HERE))
 
+from wa_watcher_common import quote_lines  # noqa: E402
+
 CONFIG = Path.home() / ".config" / "voipmail" / "routes.json"
 STATE = Path.home() / ".local" / "state" / "voipmail" / "seen.json"
 WHISPER_PY = HERE / ".whisper-venv" / "bin" / "python"
-FROM_RE = r"noreply@voipinterface\.net|sms@voip\.ms"
+FROM_RE = r"noreply@voipinterface\.net|sms@voip\.ms|noreply@voip\.ms"
+# noreply@voip.ms also sends account notices; only these are messages.
+CALL_SUBJECT = "Your call transcription"
 LOOKBACK_DAYS = 14
 
 
@@ -96,6 +102,8 @@ def list_mail(days):
     for line in out.splitlines():
         f = line.split("\t")
         if len(f) >= 4 and re.fullmatch(r"[0-9a-f]{64}", f[0]):
+            if "noreply@voip.ms" in f[2] and not f[3].startswith(CALL_SUBJECT):
+                continue
             rows.append({"cid": f[0], "date": f[1], "from": f[2], "subject": f[3]})
     rows.sort(key=lambda r: r["date"])
     return rows
@@ -110,7 +118,9 @@ def parse(cid):
     body = body.split("\n--- part ", 1)[0].strip()
     msg = {"cid": cid, "subject": subject, "audio": None}
     m = re.search(r'from "([^"]*)" <([^>]*)>', subject)
-    if "voicemail" in subject.lower() and m:
+    if subject.startswith(CALL_SUBJECT):
+        msg.update(parse_call(body, subject))
+    elif "voicemail" in subject.lower() and m:
         msg["kind"] = "voicemail"
         msg["caller_name"], msg["caller"] = m.group(1), m.group(2)
         when = re.search(r"on \w+, (.+?), duration: ([\d:]+)", body)
@@ -129,6 +139,67 @@ def parse(cid):
         msg["duration"] = ""
         msg["text"] = body
     return msg
+
+
+# One row of the phrase table as mail-show flattens it: the cells run
+# together ("12:32:1312 s1я иду..."), so the fixed-width clock and the
+# " s" after the duration are what separate them. The speaker is one
+# digit, which keys the "Speakers:" list above the table.
+CALL_ROW = re.compile(r"^(\d\d:\d\d:\d\d)\s*(\d+)\s*s\s*(\d)\s*(.*)$")
+
+
+def speaker_label(name, number, mine):
+    """A label short enough to lead a line on a phone: "me" for the line
+    the call came in on, else the caller id's first word, else the last
+    four digits of the number."""
+    if mine:
+        return "me"
+    word = (name or "").split()[0] if (name or "").split() else ""
+    if word and not word.isdigit():
+        return word.capitalize()
+    digits = re.sub(r"\D", "", number or name or "")
+    return f"…{digits[-4:]}" if digits else "?"
+
+
+def parse_call(body, subject):
+    """A voip.ms call transcription -> the router's fields, with `turns`
+    as (label, words) pairs: consecutive phrases from one speaker joined,
+    since voip.ms cuts a sentence at every pause and a phone screen should
+    not spend a line, let alone a clock and a duration, on each piece."""
+    m = re.search(r"from ([\d-]+) to ([\d-]+)", subject)
+    caller, line = (m.group(1), m.group(2)) if m else ("", "")
+    speakers = {}
+    names = {}
+    head = body.split("\nTranscription", 1)[0]
+    for d, rest in re.findall(r"^(\d): (.*)$", head, re.M):
+        nm = re.match(r'"([^"]*)"\s*<([^>]*)>', rest)
+        name, num = (nm.group(1), nm.group(2)) if nm else ("", rest.strip())
+        names[d] = (name, num)
+        speakers[d] = speaker_label(name, num, same_number(num, line))
+    turns = []
+    for row in body.splitlines():
+        r = CALL_ROW.match(row.strip())
+        if not r or not r.group(4).strip():
+            continue
+        who = speakers.get(r.group(3), r.group(3))
+        if turns and turns[-1][0] == who:
+            turns[-1][1] += " " + r.group(4).strip()
+        else:
+            turns.append([who, r.group(4).strip()])
+    other = next((v for v in names.values() if not same_number(v[1], line)),
+                 ("", caller))
+    when = re.search(r"^Date:\s*(.*)$", body, re.M)
+    secs = re.search(r"^Duration:\s*(\d+)\s*s", body, re.M)
+    return {
+        "kind": "call",
+        "caller_name": other[0],
+        "caller": re.sub(r"\D", "", other[1] or caller),
+        "when": when.group(1).strip() if when else "",
+        "duration": (f"{int(secs.group(1)) // 60}:{int(secs.group(1)) % 60:02d}"
+                     if secs else ""),
+        "turns": [tuple(t) for t in turns],
+        "text": "\n".join(f"{w}: {s}" for w, s in turns),
+    }
 
 
 def same_number(a, b):
@@ -257,12 +328,24 @@ def render(msg, route, essential):
         return essential
     if route == "bulletin" and essential:
         return f"{essential}\n({msg['caller_name'] or fmt_number(msg['caller'])}, {msg['when']})"
-    label = "SMS" if msg["kind"] == "sms" else "voicemail"
+    label = {"sms": "SMS", "call": "call"}.get(msg["kind"], "voicemail")
     who = msg["caller_name"]
     num = fmt_number(msg["caller"])
     head = f"{label} from {who} {num}" if who and who != msg["caller"] else f"{label} from {num}"
     meta = ", ".join(x for x in (msg["when"], msg["duration"]) if x)
-    return f"{head}\n{meta}\n\n{msg['text'] or '(no transcription)'}"
+    if msg.get("turns"):
+        # A label per speaker turn and nothing else on the line: no
+        # columns, so nothing to break when the phone wraps it.
+        words = "\n".join(f"> *{w}:* {s}" for w, s in msg["turns"])
+    elif msg["kind"] == "sms":
+        words = msg["text"]
+    else:
+        # The service's transcript, not words anyone typed: quoted, so the
+        # client draws it as a quote block (see quote_lines).
+        words = quote_lines(msg["text"])
+    # No words, no body: the watchers take a relay with no quoted line as
+    # one whose recording still needs whispering (relay_untranscribed).
+    return f"{head}\n{meta}\n\n{words}" if words else f"{head}\n{meta}"
 
 
 def deliver(msg, route, essential, cfg, dry):

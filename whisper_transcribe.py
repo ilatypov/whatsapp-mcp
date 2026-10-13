@@ -81,7 +81,10 @@ def main():
     segments, info = model.transcribe(args.path, language=language,
                                       initial_prompt=args.prompt.strip() or None)
     segments = list(segments)
-    text = " ".join(seg.text.strip() for seg in segments).strip()
+    # A segment per line: whisper cuts at pauses, so the lines are short
+    # phrases that an echo can quote one by one (see quote_lines).
+    text = "\n".join(seg.text.strip() for seg in segments
+                     if seg.text.strip()).strip()
     print(text)
 
     spoken = sum(seg.end - seg.start for seg in segments) or 1.0

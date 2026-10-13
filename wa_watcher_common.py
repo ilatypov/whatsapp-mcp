@@ -1781,17 +1781,40 @@ def transcribe_audio(path, log_path, timeout=120, language=None, vocab=None):
 VOICE_MARK = "\U0001f3a4"
 
 
+def quote_lines(text):
+    """Each line of `text` as a WhatsApp quote ("> " at its start).
+
+    The client draws such a line as a quote block -- a bar down the left and
+    no bubble of its own -- which marks words as somebody else's, whether
+    whisper heard them or a voicemail service transcribed them. Spacing
+    inside a line is collapsed; blank lines go, since an unquoted gap would
+    end the block.
+    """
+    return "\n".join("> " + " ".join(line.split())
+                     for line in (text or "").splitlines() if line.strip())
+
+
+def voice_echo(text, limit):
+    """A voice note's transcript as it is echoed: the mark, then the words
+    quoted line by line (see quote_lines), cut to `limit` characters. The
+    mark stays on the first line because transcript_already_echoed finds an
+    earlier echo by it."""
+    body = quote_lines(text)
+    if len(body) > limit:
+        body = body[:limit - 1] + "\u2026"
+    return f"{VOICE_MARK}\n{body}"
+
+
 # Tag on what voipmail_router.py posts: a voicemail or SMS relayed from the
 # phone line, which is in a chat but was not said by anyone in it. Its voice
 # note goes out quoting the tagged text, so a watcher can tell the recording
 # is a relay too, from the quote alone.
 RELAY_PREFIX = "[voicemail] "
 
-
-def is_relayed_audio(chat_jid, media_type, quoted_message_id):
-    """True when this voice note is the recording of a relayed voicemail."""
+def _relay_text(chat_jid, media_type, quoted_message_id):
+    """The relay text a voice note quotes, or None when it is no relay."""
     if media_type != "audio" or not quoted_message_id:
-        return False
+        return None
     try:
         conn = sqlite3.connect(DB_PATH)
         try:
@@ -1801,8 +1824,28 @@ def is_relayed_audio(chat_jid, media_type, quoted_message_id):
         finally:
             conn.close()
     except sqlite3.Error:
+        return None
+    text = (row[0] or "") if row else ""
+    return text if text.startswith(RELAY_PREFIX) else None
+
+
+def is_relayed_audio(chat_jid, media_type, quoted_message_id):
+    """True when this voice note is the recording of a relayed voicemail."""
+    return _relay_text(chat_jid, media_type, quoted_message_id) is not None
+
+
+def relay_untranscribed(chat_jid, media_type, quoted_message_id):
+    """True when it is a relayed recording whose relay carries no transcript.
+
+    The router quotes whatever transcript it found or extracted, line by
+    line (see quote_lines); a relay with no quoted line had none, either
+    because the mail carried none or because it could not be pulled out,
+    so whisper's echo is the only text the recording will get.
+    """
+    text = _relay_text(chat_jid, media_type, quoted_message_id)
+    if text is None:
         return False
-    return bool(row and (row[0] or "").startswith(RELAY_PREFIX))
+    return not any(line.startswith(">") for line in text.splitlines())
 
 
 def transcript_text(desc):

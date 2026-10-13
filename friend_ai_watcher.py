@@ -61,6 +61,7 @@ from wa_watcher_common import (
     PURPOSE_RULES,
     SCOPE_RULES,
     VOICE_MARK,
+    voice_echo,
     VOICE_RULES,
     attach_env,
     authoring_instructions,
@@ -99,6 +100,8 @@ from wa_watcher_common import (
     transcript_already_echoed,
     claim_transcript_echo,
     transcript_text,
+    is_relayed_audio,
+    relay_untranscribed,
     transit_home_note,
 )
 
@@ -1137,11 +1140,9 @@ def report_transcript(chat, text, msg_id=None):
     """
     if not TRANSCRIPTS:
         return
-    body = " ".join((text or "").split())
-    if not body:
+    if not (text or "").strip():
         return
-    if len(body) > 600:
-        body = body[:599] + "\u2026"
+    body = voice_echo(text, 600)
     if NOTIFY_JID and chat.jid == NOTIFY_JID:
         # The owner's own chat, read by the direct watcher, which skips only
         # its own tag -- anything else there comes back as a typed question.
@@ -1150,7 +1151,7 @@ def report_transcript(chat, text, msg_id=None):
         # Signed in the chat's own language, like a reply, since it is now a
         # message in somebody else's conversation and not a note home.
         prefix = friends.prefix_for(
-            chat.language(language_samples(chat, extra=[body])))
+            chat.language(language_samples(chat, extra=[text])))
     if transcript_already_echoed(chat.jid, msg_id):
         # Said once already -- see transcript_already_echoed.
         return
@@ -1161,7 +1162,7 @@ def report_transcript(chat, text, msg_id=None):
             f"by another watcher -- not echoing it twice")
         return
     try:
-        sent = _send_reply(chat.jid, prefix, f'{VOICE_MARK} "{body}"',
+        sent = _send_reply(chat.jid, prefix, body,
                            reply_to_message_id=msg_id)
         if isinstance(sent, dict) and sent.get("message_id"):
             _echo_ids.add(sent["message_id"])
@@ -2401,6 +2402,14 @@ def poll_chat(state, roster, chat):
     for row in rows:
         msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
         has_text = bool(content and content.strip())
+        if is_relayed_audio(chat.jid, media_type, quoted_message_id):
+            # A voicemail recording (see voipmail_router.py): nothing to
+            # answer, and nothing to whisper when it sits under the
+            # service's own transcript. When the mail had none, whisper's
+            # echo is the only record of the words.
+            if relay_untranscribed(chat.jid, media_type, quoted_message_id):
+                echo_transcript(roster, chat, row)
+            media_type = None
         if (has_text or media_type) and not is_ai_message(content):
             log(f"New in {chat.label} [{msg_id}] (from_me={is_from_me}): "
                 f"{(content or '(media)')[:150]}")
