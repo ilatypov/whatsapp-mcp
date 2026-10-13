@@ -40,9 +40,39 @@ whisper has no fidelity score for an individual guess.
 
 import argparse
 import json
+import os
+import shutil
 import sys
 
-from faster_whisper import WhisperModel, decode_audio
+# A long recording decodes into memory whole, and whoever runs this -- the
+# watcher for a voice note, or a lane's resident from a Bash call -- would
+# otherwise share its cgroup: on 2026-10-13 two background transcriptions of
+# an hour-long hearing grew past the watcher's MemoryMax and the OOM killer
+# took the watcher with them. So the script re-runs itself in a transient
+# scope of its own, capped below the machine's 2GB, where running out of
+# memory kills the transcription and nothing else. Before the heavy imports,
+# so the hop costs the exec and not a model load.
+SCOPE_ENV = "WHISPER_SCOPED"
+SCOPE_LIMITS = ("MemoryHigh=600M", "MemoryMax=800M", "MemorySwapMax=200M")
+
+
+def own_scope():
+    if os.environ.get(SCOPE_ENV) or not os.environ.get("XDG_RUNTIME_DIR"):
+        return
+    run = shutil.which("systemd-run")
+    if not run:
+        return
+    os.environ[SCOPE_ENV] = "1"
+    cmd = [run, "--user", "--scope", "--quiet", "--collect",
+           f"--unit=whisper-{os.getpid()}"]
+    cmd += [f"--property={p}" for p in SCOPE_LIMITS]
+    os.execv(run, cmd + [sys.executable] + sys.argv)
+
+
+if __name__ == "__main__":
+    own_scope()
+
+from faster_whisper import WhisperModel, decode_audio  # noqa: E402
 from faster_whisper.tokenizer import _LANGUAGE_CODES
 
 MODEL = "base"
