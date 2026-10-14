@@ -60,6 +60,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import auth_alert
@@ -1689,6 +1690,66 @@ def lane_pending_prompt(lane, prompt):
     return f"{prompt}\n\n{block}"
 
 
+# A turn says nothing between its progress notes, and one step -- a long
+# command, a transcription, the model thinking -- can run for many minutes,
+# which reads as a hang. After this long with no note, the turn says it is
+# still going.
+HEARTBEAT_SECONDS = 180
+
+
+class Heartbeat:
+    """Sends "still working (N min)" while a turn has been quiet too long.
+
+    Every progress note goes through note(), which restarts the quiet
+    period, so a turn busy with tool calls never gets one; only a gap of
+    HEARTBEAT_SECONDS with nothing sent does. Used as a context manager
+    around the turn: the thread starts on entry and is gone on exit,
+    however the turn ends.
+    """
+
+    def __init__(self, send, every=HEARTBEAT_SECONDS, poll=5,
+                 clock=time.monotonic):
+        self.send, self.every, self.poll, self.clock = send, every, poll, clock
+        self.started = self.last = clock()
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.thread = None
+
+    def note(self, text):
+        with self.lock:
+            self.last = self.clock()
+            self.send(text)
+
+    def beat(self):
+        """Send the heartbeat if the turn has been quiet long enough."""
+        with self.lock:
+            now = self.clock()
+            if now - self.last < self.every:
+                return False
+            self.last = now
+            minutes = int((now - self.started) // 60)
+            self.send(f"still working ({minutes} min)")
+            return True
+
+    def _run(self):
+        while not self.done.wait(self.poll):
+            try:
+                self.beat()
+            except Exception as e:  # a failed send must not kill the turn
+                log(f"Heartbeat failed: {e}")
+
+    def __enter__(self):
+        self.started = self.last = self.clock()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.done.set()
+        self.thread.join(timeout=self.poll + 1)
+        return False
+
+
 def run_lane(runner, lane, message, on_progress, interjections=None):
     """One turn on a project lane, answered by its resident process.
 
@@ -1949,12 +2010,15 @@ def main():
                     allow_sudo = bool(state.get("pending_sudo_confirmation")) and content and AFFIRMATIVE_RE.match(content)
                     state["pending_sudo_confirmation"] = False
 
-                    def on_progress(note, _msg_id=msg_id, _tag=tag):
+                    def send_progress(note, _msg_id=msg_id, _tag=tag):
                         try:
                             send_reply(_tag + note)
                             log(f"  [{_msg_id}] {note}")
                         except Exception as e:
                             log(f"Failed to send progress note: {e}")
+
+                    heartbeat = Heartbeat(send_progress)
+                    on_progress = heartbeat.note
 
                     answered.add(msg_id)
                     # What the turn picked up after it started. Kept because
@@ -1973,32 +2037,33 @@ def main():
                                         f"picked up {len(extra)} more mid-turn")
                         return extra
 
-                    if key == lanes.WADRAFT_PREFIX:
-                        # Straight to the CLI: no session, no history, no
-                        # rate footer, because nothing was spent on a model.
-                        rate_note = None
-                        reply = run_wadraft(body, on_progress)
-                    elif key == lanes.RIDE_PREFIX:
-                        # Same bargain, and the same reason for no footer.
-                        rate_note = None
-                        reply = run_ride(body)
-                    elif key == lanes.RAW_PREFIX:
-                        # Same bargain again: a local tool's own output, and
-                        # no footer because no model was spent on it.
-                        rate_note = None
-                        reply = run_raw(body, on_progress)
-                    elif lane is not None:
-                        # A lane's footer is added by the runner itself,
-                        # after its session has produced the text, so none of
-                        # it reaches the session either way.
-                        rate_note = None
-                        reply = run_lane(runner, lane,
-                                         lane_pending_prompt(lane, prompt),
-                                         on_progress, interjections)
-                    else:
-                        reply, rate_note = run_claude(
-                            prompt, state, allow_sudo, on_progress,
-                            with_mcp=with_mcp, interjections=interjections)
+                    with heartbeat:
+                        if key == lanes.WADRAFT_PREFIX:
+                            # Straight to the CLI: no session, no history, no
+                            # rate footer, because nothing was spent on a model.
+                            rate_note = None
+                            reply = run_wadraft(body, on_progress)
+                        elif key == lanes.RIDE_PREFIX:
+                            # Same bargain, and the same reason for no footer.
+                            rate_note = None
+                            reply = run_ride(body)
+                        elif key == lanes.RAW_PREFIX:
+                            # Same bargain again: a local tool's own output, and
+                            # no footer because no model was spent on it.
+                            rate_note = None
+                            reply = run_raw(body, on_progress)
+                        elif lane is not None:
+                            # A lane's footer is added by the runner itself,
+                            # after its session has produced the text, so none of
+                            # it reaches the session either way.
+                            rate_note = None
+                            reply = run_lane(runner, lane,
+                                             lane_pending_prompt(lane, prompt),
+                                             on_progress, interjections)
+                        else:
+                            reply, rate_note = run_claude(
+                                prompt, state, allow_sudo, on_progress,
+                                with_mcp=with_mcp, interjections=interjections)
                     # Its own id was only in there to keep the poll from
                     # feeding the turn its own question; the cursor moves
                     # past it below, so nothing needs to remember it.
