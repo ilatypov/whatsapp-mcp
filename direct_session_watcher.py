@@ -884,6 +884,8 @@ DIRECT_SKILLS = (
      "a reply that carries a file, or a file someone sent"),
     ("photo-edit", os.path.join(PROJECT_DIR, "skills", "photo-edit"),
      "cropping, annotating or blurring a picture before it is sent"),
+    ("audio-transcribe", os.path.join(PROJECT_DIR, "skills", "audio-transcribe"),
+     "transcribing a recording or call, mixed languages, shrinking audio"),
     ("email-language", os.path.join(_USER_SKILLS, "email-language"),
      "writing any email or message on the user's behalf"),
     ("mail-search", os.path.join(_USER_SKILLS, "mail-search"),
