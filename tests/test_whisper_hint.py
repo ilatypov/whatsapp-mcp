@@ -96,6 +96,46 @@ class HintTests(unittest.TestCase):
         self.assertIsNone(self.run_with(Ran(out="   ")))
 
 
+class TimeoutTests(unittest.TestCase):
+    """Whisper is given time in proportion to the recording, not a flat cap."""
+
+    def timeout_for(self, seconds):
+        with unittest.mock.patch.object(common, "audio_seconds",
+                                        lambda path: seconds):
+            return common.whisper_timeout("/tmp/a.ogg")
+
+    def test_a_short_note_keeps_the_old_two_minutes(self):
+        self.assertEqual(self.timeout_for(48), 120)
+
+    def test_a_long_recording_gets_half_its_length_plus_a_minute(self):
+        self.assertEqual(self.timeout_for(600), 360)
+        self.assertEqual(self.timeout_for(4147), 2133)
+
+    def test_an_unmeasurable_file_gets_two_minutes(self):
+        self.assertEqual(self.timeout_for(None), 120)
+
+    def test_ffprobe_failing_reads_as_unknown(self):
+        def boom(*a, **k):
+            raise FileNotFoundError("ffprobe")
+        with unittest.mock.patch.object(common.subprocess, "run", boom):
+            self.assertIsNone(common.audio_seconds("/tmp/a.ogg"))
+
+    def test_transcribe_uses_the_estimate_unless_given_a_cap(self):
+        seen = []
+
+        def ran(argv, **kw):
+            seen.append(kw["timeout"])
+            return subprocess.CompletedProcess(argv, 0, "hi", DIAG)
+
+        with unittest.mock.patch.object(common.subprocess, "run", ran), \
+                unittest.mock.patch.object(common, "whisper_timeout",
+                                           lambda path: 900), \
+                unittest.mock.patch.object(common, "log", lambda *a: None):
+            common.transcribe_audio("/tmp/a.ogg", "/tmp/w.log")
+            common.transcribe_audio("/tmp/a.ogg", "/tmp/w.log", timeout=45)
+        self.assertEqual(seen, [900, 45])
+
+
 class DescribeMediaTests(unittest.TestCase):
     """The hint travels with the file through the shared description path."""
 
@@ -110,7 +150,7 @@ class DescribeMediaTests(unittest.TestCase):
     def test_audio_is_transcribed_in_the_language_it_was_given(self):
         seen = {}
 
-        def fake(path, log_path, timeout=120, language=None, vocab=None):
+        def fake(path, log_path, timeout=None, language=None, vocab=None):
             seen["language"] = language
             return "привет"
 

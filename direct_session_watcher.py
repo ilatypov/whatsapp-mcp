@@ -1521,7 +1521,7 @@ def which_lane_note(state, lane_table, ts):
             f"each one is.")
 
 
-def media_note(msg_id, media_type, filename, timeout=120, lane=None):
+def media_note(msg_id, media_type, filename, timeout=None, lane=None):
     """The bracketed stand-in that puts an attached file into a prompt.
 
     Downloads the file and describes it, so what reaches Claude is a
@@ -1556,7 +1556,7 @@ def media_note(msg_id, media_type, filename, timeout=120, lane=None):
 
 
 def echo_transcript(msg_id, media_type, filename, tag,
-                    lane=None, timeout=120):
+                    lane=None, timeout=None):
     """Put a voice note's words in the chat, under the lane they went to.
 
     A voice message reaches the database with empty `content`, so Whisper's

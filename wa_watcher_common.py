@@ -1732,7 +1732,38 @@ def whisper_vocab(*dirs):
     return ", ".join(words)
 
 
-def transcribe_audio(path, log_path, timeout=120, language=None, vocab=None):
+# How long whisper is given. It runs at about a third of real time on this
+# machine (a 69-minute call took 24 minutes, a 48 s note 10 s, most of that
+# loading the model), so a flat two minutes killed any note over about five
+# minutes and it came back untranscribed. The allowance is half the
+# recording's length on top of a fixed minute, never under the old flat 120.
+WHISPER_MIN_TIMEOUT = 120
+WHISPER_BASE_SECONDS = 60
+WHISPER_PER_SECOND = 0.5
+
+
+def audio_seconds(path):
+    """The recording's length in seconds, from ffprobe, or None if unknown."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=20)
+        return float(result.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def whisper_timeout(path):
+    """Seconds to let whisper run on `path` (see WHISPER_PER_SECOND)."""
+    seconds = audio_seconds(path)
+    if seconds is None:
+        return WHISPER_MIN_TIMEOUT
+    return max(WHISPER_MIN_TIMEOUT,
+               int(WHISPER_BASE_SECONDS + WHISPER_PER_SECOND * seconds))
+
+
+def transcribe_audio(path, log_path, timeout=None, language=None, vocab=None):
     """Transcribe an audio file locally with faster-whisper, running in the
     dedicated .whisper-venv (the system python doesn't have it installed).
     No LLM tokens spent and no network round-trip beyond the one-time model
@@ -1753,9 +1784,14 @@ def transcribe_audio(path, log_path, timeout=120, language=None, vocab=None):
     CUAET comes back as "quiet", ODSP as "the organ". Naming the words in
     advance fixes that and costs nothing (see whisper_vocab).
 
+    `timeout` unset means long enough for this recording (whisper_timeout);
+    a caller that cannot wait that long passes its own cap.
+
     The helper's diagnostics -- which language it settled on, how sure it
     was, how well the words scored -- go to the log, since nobody reading the
     transcript can hear the file to judge it."""
+    if timeout is None:
+        timeout = whisper_timeout(path)
     try:
         result = subprocess.run(
             [WHISPER_VENV_PYTHON, WHISPER_SCRIPT, path]
@@ -1864,7 +1900,11 @@ def transcript_text(desc):
     return text or None
 
 
-def describe_media(message_id, path, media_type, log_path, timeout=120,
+# A photo or document described by a one-shot `claude -p`.
+DESCRIBE_TIMEOUT = 120
+
+
+def describe_media(message_id, path, media_type, log_path, timeout=None,
                    model=None, budget_key=None, essential=False,
                    language=None, vocab=None):
     """Turn a downloaded media file into a text description -- audio is
@@ -1896,6 +1936,9 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
     Audio is never gated whatever the budget says. Whisper runs locally and
     spends no account tokens, so a transcript costs nothing this module
     counts.
+
+    `timeout` unset gives audio as long as its length needs
+    (whisper_timeout) and anything else DESCRIBE_TIMEOUT.
 
     `language` is the hint given to Whisper for audio -- the language the
     chat is conducted in (see transcribe_audio). `vocab` is the other hint:
@@ -1929,7 +1972,8 @@ def describe_media(message_id, path, media_type, log_path, timeout=120,
                     + (["--model", model] if model else [])),
                 # On stdin, not in argv: a prompt naming a chat's files has
                 # no business sitting in `ps` output.
-                input=prompt, capture_output=True, text=True, timeout=timeout,
+                input=prompt, capture_output=True, text=True,
+                timeout=timeout or DESCRIBE_TIMEOUT,
             )
             if result.returncode != 0:
                 log(log_path, f"Media description failed for [{message_id}]: {result.stderr.strip()[:300]}")
