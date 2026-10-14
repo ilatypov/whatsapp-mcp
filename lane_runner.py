@@ -453,6 +453,16 @@ class Resident:
                     self.log(f"[{self.lane.prefix}] rate limits: {summary}")
             elif etype == "result":
                 self.last_used = time.time()
+                if (event.get("num_turns") == 0 and last_text is None
+                        and not (event.get("result") or "").strip()):
+                    # Not this message's turn. A session resumed after its
+                    # resident was stopped with a background task running
+                    # first answers that task's queued notification, as a
+                    # turn that makes no call and ends empty; the reply to
+                    # what was just sent is the result after it.
+                    self.log(f"[{self.lane.prefix}] skipped an empty turn "
+                             f"ahead of the reply (a queued notification)")
+                    continue
                 cost = event.get("total_cost_usd")
                 if cost is not None:
                     self.log(f"[{self.lane.prefix}] turn cost: ${cost:.4f}")

@@ -126,6 +126,15 @@ while True:
             }}}), flush=True)
         print(json.dumps({"type": "result", "result": "echo: " + text}), flush=True)
         continue
+    if mode == "notified":
+        # What a resumed session does when the one before it was stopped
+        # with a background task still running: that task's notification is
+        # queued in the transcript, and it is answered first, as a turn of
+        # its own that makes no call and ends empty.
+        print(json.dumps({"type": "system", "subtype": "task_notification"}),
+              flush=True)
+        print(json.dumps({"type": "result", "subtype": "success",
+                          "result": "", "num_turns": 0}), flush=True)
     if mode == "crash":
         sys.stderr.write("fake claude fell over\n")
         sys.exit(9)
@@ -253,6 +262,12 @@ class ResidentTest(ResidentTestCase):
     def test_a_line_split_across_reads_is_reassembled(self):
         res = self.resident(mode="split")
         self.assertEqual(res.ask("hello", lambda item: None), "echo: hello")
+
+    def test_an_empty_notification_turn_is_not_taken_as_the_reply(self):
+        # The vz lane answered "sup" with "(no response)" this way, and its
+        # real reply arrived half a minute later with nobody reading.
+        res = self.resident(mode="notified")
+        self.assertEqual(res.ask("sup", lambda item: None), "echo: sup")
 
     def test_a_blocked_tool_call_is_named_in_the_reply(self):
         res = self.resident(mode="denied")
