@@ -20,9 +20,14 @@ and posts it to the chat it belongs in:
            (the children): transcript + audio to the family chat
   care     medical or care business for the people named in the config:
            transcript + audio to the care chat
+  chat     a caller listed in caller_chats: transcript + audio to the
+           chat named for that number, no model call
+  family   also, with no model call, a caller in family_callers or a
+           message whose words or caller name contain one of family_words
+           (matched at the start of a word, so inflected forms count)
   self     everything else: transcript + audio to the self-chat
 
-The first two are decided by caller id where the config names it; the rest
+own, chat, inreach and music are decided by caller id where the config names it; the rest
 by one tool-less model call, which falls back to "self" on any doubt or
 failure, so a misread costs a message in the user's own chat rather than a
 private one in somebody else's.
@@ -32,7 +37,9 @@ Who is who lives outside the repo, in ~/.config/voipmail/routes.json:
   {"care_jid": "...@lid", "care_people": ["..."],
    "family_people": ["the children"],
    "own_numbers": ["2265550100"], "music_callers": ["CONSERVATORY", "519..."],
-   "inreach_numbers": ["the Garmin gateway number the texts come from"]}
+   "inreach_numbers": ["the Garmin gateway number the texts come from"],
+   "caller_chats": {"4165550100": "...@lid"},
+   "family_callers": ["4085550100"], "family_words": ["Name", "Имя"]}
 
 The self and family chats come from WHATSAPP_DIRECT_CHAT_JID and
 WHATSAPP_FAMILY_CHAT_JID, the same .env the watchers read.
@@ -73,8 +80,9 @@ def load_config():
     cfg.setdefault("self_jid", os.environ.get("WHATSAPP_DIRECT_CHAT_JID"))
     cfg.setdefault("family_jid", os.environ.get("WHATSAPP_FAMILY_CHAT_JID"))
     for k in ("own_numbers", "music_callers", "care_people", "family_people",
-              "inreach_numbers"):
+              "inreach_numbers", "family_callers", "family_words"):
         cfg.setdefault(k, [])
+    cfg.setdefault("caller_chats", {})
     return cfg
 
 
@@ -246,10 +254,30 @@ def inreach_extract(text, from_gateway=False):
     return out
 
 
+def caller_chat(msg, cfg):
+    """The chat caller_chats names for this caller's number, or None."""
+    return next((jid for n, jid in cfg["caller_chats"].items()
+                 if same_number(msg["caller"], n)), None)
+
+
+def family_caller(msg, cfg):
+    """True if family_callers has this number, or a family_words word starts
+    a word of the caller name or the message (Azat, Азата, Азату...)."""
+    if any(same_number(msg["caller"], n) for n in cfg["family_callers"]):
+        return True
+    said = f'{msg["caller_name"]} {msg["text"]}'
+    return any(re.search(r"\b" + re.escape(w), said, re.IGNORECASE)
+               for w in cfg["family_words"])
+
+
 def classify(msg, cfg):
     """-> (route, essential). Caller id first, then one model call."""
     if any(same_number(msg["caller"], n) for n in cfg["own_numbers"]):
         return "own", ""
+    if caller_chat(msg, cfg):
+        return "chat", ""
+    if family_caller(msg, cfg):
+        return "family", ""
     gateway = any(same_number(msg["caller"], n) for n in cfg["inreach_numbers"])
     extract = (inreach_extract(msg["text"], gateway)
                if msg["kind"] == "sms" else None)
@@ -352,7 +380,8 @@ def deliver(msg, route, essential, cfg, dry):
     jid = {"own": cfg["self_jid"], "self": cfg["self_jid"],
            "music": cfg["family_jid"], "bulletin": cfg["family_jid"],
            "inreach": cfg["family_jid"], "family": cfg["family_jid"],
-           "care": cfg.get("care_jid") or cfg["self_jid"]}[route]
+           "care": cfg.get("care_jid") or cfg["self_jid"],
+           "chat": caller_chat(msg, cfg)}[route]
     text = render(msg, route, essential)
     with_audio = route not in ("bulletin", "inreach") and msg["audio"]
     if dry:

@@ -10,7 +10,9 @@ import voipmail_router as vr  # noqa: E402
 
 CFG = {"own_numbers": ["2265550100"], "music_callers": ["CONSERVATORY"],
        "care_people": [], "inreach_numbers": ["4385550199"],
-       "self_jid": "self", "family_jid": "family"}
+       "self_jid": "self", "family_jid": "family",
+       "caller_chats": {"4165550123": "friend@lid"},
+       "family_callers": ["4085550100"], "family_words": ["Azat", "Азат"]}
 
 
 def sms(text, caller="4385550199"):
@@ -49,6 +51,23 @@ class InreachTest(unittest.TestCase):
 
     def test_own_number_wins(self):
         self.assertEqual(vr.classify(sms("note", caller="+1 226 555 0100"), CFG)[0], "own")
+
+    def test_caller_chat_goes_to_its_chat(self):
+        msg = sms("привет", caller="+1 416-555-0123")
+        self.assertEqual(vr.classify(msg, CFG)[0], "chat")
+        self.assertEqual(vr.caller_chat(msg, CFG), "friend@lid")
+
+    def test_family_caller_by_number(self):
+        msg = sms("hi", caller="+1 408-555-0100")
+        self.assertEqual(vr.classify(msg, CFG)[0], "family")
+
+    def test_family_caller_by_name_in_text(self):
+        for text in ("Привет, это Азат", "azat here", "передай Азату"):
+            msg = sms(text, caller="Anonymous")
+            self.assertEqual(vr.classify(msg, CFG)[0], "family", text)
+
+    def test_family_word_needs_a_word_start(self):
+        self.assertFalse(vr.family_caller(sms("Hazat", caller="1"), CFG))
 
 
 if __name__ == "__main__":
