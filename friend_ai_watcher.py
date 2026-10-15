@@ -2492,9 +2492,8 @@ def poll_chat(state, roster, chat):
             # Snapshot what it said the first time we saw it, before anything
             # else decides its fate -- process_edited_messages compares an
             # edit against this, and a message held behind a draft or given
-            # up on can be edited too. Family does this after handling
-            # instead; here it has to be before, since not every message
-            # reaches handle_message.
+            # up on can be edited too. It has to happen before handling,
+            # since not every message reaches handle_message.
             remember_seen_content(cursor, msg_id, content)
             # Before anything else decides this message's fate: a voice note
             # is transcribed and echoed here, not in the turn that answers it.
