@@ -45,6 +45,7 @@ DB_PATH = os.path.join(MEDIA_ROOT, "messages.db")
 API_URL = "http://localhost:8080/api/send"
 EDIT_API_URL = "http://localhost:8080/api/edit"
 REVOKE_API_URL = "http://localhost:8080/api/revoke"
+REACT_API_URL = "http://localhost:8080/api/react"
 DOWNLOAD_API_URL = "http://localhost:8080/api/download"
 WEBHOOK_API_URL = "http://localhost:8080/api/webhooks"
 MEDIA_CACHE_PATH = os.path.join(PROJECT_DIR, "media_descriptions.json")
@@ -271,6 +272,25 @@ ATTACH_INSTRUCTIONS = (
     "meant to be watched. Keep plain ATTACH: for a video with sound, or one "
     "long enough that someone would want to pause it. Either way it needs "
     "an .mp4 -- an actual .gif file arrives as a single still frame."
+)
+
+# A reply line "REACT: <emoji>" puts that emoji on the message being answered
+# instead of (or as well as) saying something. Same shape as ATTACH: -- a line
+# of its own, stripped before anything is sent -- and shared by every watcher
+# and lane for the same reason: one syntax, taught once.
+REACT_RE = re.compile(
+    r"^[ \t]*REACT:[ \t]*(?P<emoji>\S*)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+
+REACTION_INSTRUCTIONS = (
+    "When all your reply would say is an acknowledgement -- ok, done, got "
+    "it, thanks, noted, you're welcome -- react to the message instead of "
+    "writing one: answer with a line by itself, 'REACT: 👍' (or ✅ for "
+    "done, ❤️ for thanks, 😂 for a joke), and nothing else. That line is "
+    "stripped out and the emoji is put on the message you are answering; "
+    "with no other text, nothing is sent at all. A REACT: line can also go "
+    "with a normal reply when both fit. A reaction alone from the other "
+    "person (a 👍 on what you said) is their acknowledgement and needs no "
+    "answer; one shown to you in the prompt is for context."
 )
 
 # Where a bot writes anything it generates to attach (a chart, a rendered
@@ -1645,6 +1665,20 @@ def revoke_message(chat_jid, message_id):
     return result
 
 
+def react_to(chat_jid, message_id, emoji):
+    """Put emoji on message_id in chat_jid through the bridge's /api/react,
+    or take our reaction off it with emoji ''. The bridge records it in the
+    reactions table with by_bridge set, which is how a watcher sensing the
+    user's reactions knows to skip its own."""
+    payload = json.dumps(
+        {"recipient": chat_jid, "message_id": message_id, "emoji": emoji}).encode()
+    req = urllib.request.Request(
+        REACT_API_URL, data=payload, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+
 def download_media(message_id, chat_jid):
     payload = json.dumps({"message_id": message_id, "chat_jid": chat_jid}).encode()
     req = urllib.request.Request(
@@ -2140,6 +2174,77 @@ def fetch_edited_messages(chat_jid, since_edited_ts):
     return rows
 
 
+def latest_reaction_rowid():
+    """The reactions table's high-water mark, so a watcher starting for the
+    first time begins after whatever is already there instead of replaying
+    every old reaction. 0 on a DB that predates the table."""
+    con = sqlite3.connect(DB_PATH)
+    try:
+        row = con.execute("select max(rowid) from reactions").fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        con.close()
+    return (row and row[0]) or 0
+
+
+def fetch_reactions(chat_jid, since_rowid):
+    """Reactions (and removals, emoji '') stored after since_rowid, oldest
+    first, in chat_jid or in every chat when chat_jid is None. Each comes as a
+    dict carrying the target message's content and is_from_me as well, since
+    what a reaction means depends on what it was put on; target_content is
+    None when the bridge never stored that message. The bridge rewrites a row
+    on every change, so its rowid always moves forward and polling by rowid
+    sees each change once. Harmless no-op ([]) before the table exists."""
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    where = "r.rowid > ?"
+    args = [since_rowid]
+    if chat_jid is not None:
+        where += " and r.chat_jid = ?"
+        args.append(chat_jid)
+    try:
+        rows = con.execute(
+            "select r.rowid as rowid, r.message_id, r.chat_jid, r.sender, "
+            "r.emoji, r.timestamp, r.is_from_me, r.by_bridge, "
+            "m.content as target_content, m.is_from_me as target_is_from_me "
+            "from reactions r left join messages m "
+            "on m.id = r.message_id and m.chat_jid = r.chat_jid "
+            f"where {where} order by r.rowid asc", args).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    return [dict(r) for r in rows]
+
+
+def reactions_on(chat_jid, message_ids):
+    """The reactions standing on these messages now, as {message_id:
+    [(sender, is_from_me, emoji), ...]} -- removals left out. For showing a
+    transcript with its reactions; {} before the table exists."""
+    ids = list(message_ids)
+    if not ids:
+        return {}
+    con = sqlite3.connect(DB_PATH)
+    out = {}
+    try:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            rows = con.execute(
+                "select message_id, sender, is_from_me, emoji from reactions "
+                f"where chat_jid=? and emoji != '' and message_id in "
+                f"({','.join('?' * len(chunk))}) order by rowid",
+                [chat_jid] + chunk).fetchall()
+            for message_id, sender, is_from_me, emoji in rows:
+                out.setdefault(message_id, []).append(
+                    (sender, bool(is_from_me), emoji))
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        con.close()
+    return out
+
+
 def fetch_deleted_messages(chat_jid, since_deleted_ts):
     """Look up messages in chat_jid that were deleted (deleted_at set) more
     recently than since_deleted_ts -- mirrors fetch_edited_messages above,
@@ -2451,3 +2556,14 @@ def extract_attachment(text, log=None):
             log(f"ATTACH-GIF: {path} is not a video -- attaching it normally")
         gif = False
     return path, gif, cleaned
+
+
+def extract_reaction(text):
+    """Split a REACT: line out of a model's reply, returning (emoji,
+    remaining_text); (None, text) when there is none. Only the first one
+    counts -- one message, one reaction -- but every REACT: line is stripped
+    so a stray second one never reaches the chat as text."""
+    m = REACT_RE.search(text or "")
+    if not m or not m.group("emoji"):
+        return None, text
+    return m.group("emoji"), REACT_RE.sub("", text).strip()

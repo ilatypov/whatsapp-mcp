@@ -81,6 +81,7 @@ from wa_watcher_common import (
     tool_reporter,
     tool_task,
     ATTACH_INSTRUCTIONS,
+    REACTION_INSTRUCTIONS,
     DB_PATH,
     TRANSIT_INSTRUCTIONS,
     RAIL_INSTRUCTIONS,
@@ -101,6 +102,10 @@ from wa_watcher_common import (
     whisper_vocab,
     download_media,
     extract_attachment,
+    extract_reaction,
+    fetch_reactions,
+    latest_reaction_rowid,
+    react_to,
     fetch_ai_replies_for_question,
     fetch_deleted_messages,
     fetch_latest_timestamp,
@@ -610,6 +615,8 @@ SYSTEM_PROMPT_BASE = (
     "normal file tools if relevant. "
     + ATTACH_INSTRUCTIONS
     + " "
+    + REACTION_INSTRUCTIONS
+    + " "
     "You can look up bus and train times for GO Transit, Grand River Transit "
     "and the ION from a local copy of their published timetables, so a "
     "departure question is a local query rather than a guess or a browser. "
@@ -845,7 +852,10 @@ ASK_A_FRIEND_RULE = (
     "at all. Their answer will not reach you this turn: it comes back later "
     "as a draft the user reads, so end the turn on having asked rather than "
     "waiting for it. `" + WADRAFT_BIN + " who <name>` is how to check the name "
-    "names a watched chat before you write to it. "
+    "names a watched chat before you write to it. Acknowledging something "
+    "one of them said needs no words: `" + WADRAFT_BIN + " react <name> "
+    "<emoji> --draft` queues a reaction on their newest message the same way "
+    "(the whatsapp-reactions skill has the rest). "
 )
 
 # Every local command here is documented -- in a skill, in this prompt, or in
@@ -881,6 +891,8 @@ _USER_SKILLS = os.path.expanduser("~/.claude/skills")
 DIRECT_SKILLS = (
     ("whatsapp-drafts", os.path.join(PROJECT_DIR, "skills", "whatsapp-drafts"),
      "the friend watcher's draft queue, reading and replying in other chats"),
+    ("whatsapp-reactions", os.path.join(PROJECT_DIR, "skills", "whatsapp-reactions"),
+     "reacting instead of replying, reaction drafts, what the user's reactions mean"),
     ("file-handoff", os.path.join(PROJECT_DIR, "skills", "file-handoff"),
      "a reply that carries a file, or a file someone sent"),
     ("photo-edit", os.path.join(PROJECT_DIR, "skills", "photo-edit"),
@@ -936,6 +948,8 @@ def lane_system_prompt(lane):
         + LANE_NO_MCP_RULE
         + LANE_SUDO_RULE
         + ATTACH_INSTRUCTIONS
+        + " "
+        + REACTION_INSTRUCTIONS
         + " "
         + LANE_GENERATED_FILE_RULE
         + ASK_A_FRIEND_RULE
@@ -1836,6 +1850,195 @@ def resolve_quoted_message(quoted_message_id):
     return note + "]\n"
 
 
+class _NothingToSend(Exception):
+    """A turn whose whole answer was a REACT: line."""
+
+
+# What the user's own reactions in this chat mean. A thumbs-up or a check on
+# the "Reply GO" question is a GO; a thumbs-up on a friend-watcher draft
+# notice sends that draft; a reaction on a reply that asked something is an
+# answer and gets a turn; anything else is an acknowledgement, carried into
+# that lane's next prompt so the model knows it landed, and costs no turn.
+GO_REACTIONS = ("\U0001f44d", "✅", "\U0001f44c")
+SEND_REACTIONS = ("\U0001f44d",)
+DONE_REACTION = "✅"
+NOTICE_SEND_RE = re.compile(r"send it with: wadraft send (\S+)")
+REACTION_EXCERPT = 300
+
+
+def apply_reaction(reply_text, msg_id, chat_jid=None):
+    """Act on a REACT: line in a reply: put the emoji on msg_id and return
+    the text that is left, which may be nothing at all."""
+    emoji, rest = extract_reaction(reply_text)
+    if emoji is None:
+        return reply_text
+    try:
+        react_to(chat_jid or CHAT_JID, msg_id, emoji)
+        log(f"Reacted {emoji} to [{msg_id}]")
+    except Exception as e:
+        log(f"Failed to react {emoji} to [{msg_id}]: {e}")
+        # The acknowledgement still has to arrive somehow.
+        return rest or emoji
+    return rest
+
+
+def strip_emoji_variation(emoji):
+    """WhatsApp sends some emoji with a trailing variation selector (and
+    skin-tone modifiers on a thumbs-up); compare on the base character."""
+    base = (emoji or "").replace("️", "")
+    return "".join(c for c in base if not "\U0001f3fb" <= c <= "\U0001f3ff")
+
+
+def reply_lane(text, lane_table):
+    """Which lane wrote one of our replies: (key, lane), from its tag."""
+    body = (text or "")[len(REPLY_PREFIX):] if (text or "").startswith(
+        REPLY_PREFIX) else (text or "")
+    for key, lane in lane_table.items():
+        if body.startswith(lane.tag + " "):
+            return key, lane
+    for key in (lanes.WADRAFT_PREFIX, lanes.RIDE_PREFIX, lanes.RAW_PREFIX):
+        if body.startswith(f"[{key}] "):
+            return key, None
+    return lanes.DIRECT_PREFIX, None
+
+
+def asks_something(text):
+    """Whether a reply ends on a question to the user: its last paragraph
+    ends with "?" or starts with "Reply ..."."""
+    paras = [p.strip() for p in strip_rate_footer(text or "").split("\n\n")
+             if p.strip()]
+    if not paras:
+        return False
+    last = paras[-1]
+    return last.rstrip("*_ ").endswith("?") or last.lower().startswith("reply ")
+
+
+def excerpt(text, limit=REACTION_EXCERPT):
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[:limit - 1] + "…"
+
+
+def take_reaction_notes(state, key):
+    """The acknowledgements carried for this lane since its last turn, as a
+    line to put in front of its next prompt -- and forgotten once taken."""
+    notes = state.get("reaction_notes", {}).pop(key, None)
+    if not notes:
+        return ""
+    return ("(Since your last reply the user reacted: "
+            + "; ".join(notes) + ")\n")
+
+
+def send_draft_by_reaction(draft_id, notice_id):
+    """A thumbs-up on a draft notice: `wadraft send <id>`, no model. Success
+    is a check mark on the notice; failure is wadraft's own words."""
+    try:
+        proc = subprocess.run([sys.executable, WADRAFT_BIN, "send", draft_id],
+                              cwd=PROJECT_DIR, capture_output=True, text=True,
+                              timeout=WADRAFT_TIMEOUT)
+        ok = proc.returncode == 0
+        out = "\n\n".join(part for part in (proc.stdout.strip(),
+                                             proc.stderr.strip()) if part)
+    except Exception as e:
+        ok, out = False, f"could not run wadraft send {draft_id}: {e}"
+    if ok:
+        try:
+            react_to(CHAT_JID, notice_id, DONE_REACTION)
+            log(f"Draft {draft_id} sent by reaction")
+            return
+        except Exception as e:
+            log(f"Draft {draft_id} sent, but the check mark failed: {e}")
+    try:
+        send_reply(f"[w] ```\n{out or '(no output)'}\n```",
+                   reply_to_message_id=notice_id)
+    except Exception as e:
+        log(f"Failed to post the wadraft send result: {e}")
+
+
+def run_reaction_turn(state, runner, key, lane, prompt, target_id,
+                      allow_sudo=False):
+    """A turn started by a reaction rather than a message: the reaction is
+    the prompt, and the answer quotes the message that was reacted to."""
+    tag = lane_tag(key, lane)
+
+    def send_progress(note):
+        try:
+            send_reply(tag + note)
+        except Exception as e:
+            log(f"Failed to send progress note: {e}")
+
+    heartbeat = Heartbeat(send_progress)
+    with heartbeat:
+        if lane is not None:
+            rate_note = None
+            reply = run_lane(runner, lane, lane_pending_prompt(lane, prompt),
+                             heartbeat.note)
+        else:
+            reply, rate_note = run_claude(prompt, state, allow_sudo,
+                                          heartbeat.note)
+    attach_path, attach_gif, reply_text = extract_attachment(reply, log)
+    reply_text = apply_reaction(reply_text, target_id)
+    if key == lanes.DIRECT_PREFIX:
+        state["pending_sudo_confirmation"] = (
+            "reply go to allow this command" in reply_text.lower())
+        state.setdefault("history", []).append(
+            {"user": prompt, "assistant": reply_text})
+        state["turn_count"] = state.get("turn_count", 0) + 1
+    if reply_text or attach_path:
+        sent_text = (f"{reply_text}\n\n{rate_note}" if rate_note
+                     else reply_text)
+        try:
+            send_reply(tag + sent_text, media_path=attach_path,
+                       gif=attach_gif, reply_to_message_id=target_id)
+        except Exception as e:
+            log(f"Failed to send reaction-turn reply: {e}")
+    log(f"[{key} reaction turn sudo_allowed={allow_sudo}] {reply_text[:200]}")
+    mark_reply_posted(state, key)
+
+
+def process_reactions(state, runner):
+    """Read the user's reactions in this chat on our own messages and act on
+    them -- see GO_REACTIONS above for what each one means. Our own
+    reactions (by_bridge) and removals are only stepped over."""
+    for r in fetch_reactions(CHAT_JID, state.get("reaction_rowid", 0)):
+        state["reaction_rowid"] = r["rowid"]
+        save_state(state)
+        target = r.get("target_content") or ""
+        if (r["by_bridge"] or not r["is_from_me"] or not r["emoji"]
+                or not target.startswith(REPLY_PREFIX)):
+            continue
+        emoji = r["emoji"]
+        base = strip_emoji_variation(emoji)
+        target_id = r["message_id"]
+        log(f"User reacted {emoji} to [{target_id}]: {target[:120]}")
+        sent = NOTICE_SEND_RE.search(target)
+        if (base in GO_REACTIONS and state.get("pending_sudo_confirmation")
+                and "reply go to allow this command" in target.lower()):
+            state["pending_sudo_confirmation"] = False
+            run_reaction_turn(state, runner, lanes.DIRECT_PREFIX, None,
+                              f"GO (reacted {emoji} to your question)",
+                              target_id, allow_sudo=True)
+        elif sent and base in SEND_REACTIONS:
+            send_draft_by_reaction(sent.group(1), target_id)
+        elif sent:
+            # Any other emoji on a draft notice means nothing to anyone.
+            pass
+        else:
+            lane_table = lanes.load_lanes()
+            key, lane = reply_lane(target, lane_table)
+            said = f'{emoji} to your message: "{excerpt(target[len(REPLY_PREFIX):])}"'
+            if key not in (lanes.WADRAFT_PREFIX, lanes.RIDE_PREFIX,
+                           lanes.RAW_PREFIX) and asks_something(target):
+                run_reaction_turn(state, runner, key, lane,
+                                  take_reaction_notes(state, key)
+                                  + f"(reacted {said})", target_id)
+            elif key not in (lanes.WADRAFT_PREFIX, lanes.RIDE_PREFIX,
+                             lanes.RAW_PREFIX):
+                state.setdefault("reaction_notes", {}).setdefault(
+                    key, []).append(said)
+                del state["reaction_notes"][key][:-5]
+        save_state(state)
+
+
 def send_startup_greeting(timeout=60, interval=3):
     """Say hello once the bridge is reachable.
 
@@ -1863,6 +2066,8 @@ def send_startup_greeting(timeout=60, interval=3):
 def main():
     state = load_state()
     state.setdefault("last_deleted_ts", state["last_timestamp"])
+    # No backlog: reactions from before the first start are history.
+    state.setdefault("reaction_rowid", latest_reaction_rowid())
     runner = lane_runner.LaneRunner(lane_system_prompt, log)
     wake_event = start_wake_listener(WAKE_PORT, LOG_PATH)
     # Ids already spoken for: fed into a lane turn that was running when they
@@ -1995,7 +2200,7 @@ def main():
                         # point is not spending one.
                         prompt = body
                     else:
-                        prompt = body
+                        prompt = take_reaction_notes(state, key) + body
                         quoted_note = resolve_quoted_message(quoted_message_id)
                         if quoted_note:
                             prompt = f"{quoted_note}{prompt}".strip()
@@ -2069,6 +2274,7 @@ def main():
                     # past it below, so nothing needs to remember it.
                     answered.discard(msg_id)
                     attach_path, attach_gif, reply_text = extract_attachment(reply, log)
+                    reply_text = apply_reaction(reply_text, msg_id)
                     offer_note = record_lane_offers(key, reply_text, attach_path, log)
 
                     if key == lanes.DIRECT_PREFIX:
@@ -2088,12 +2294,17 @@ def main():
                     sent_text = (f"{reply_text}\n\n{rate_note}"
                                  if rate_note else reply_text) + offer_note
                     try:
+                        if not (reply_text or attach_path or offer_note):
+                            # A reaction was the whole answer.
+                            raise _NothingToSend()
                         result = send_reply(
                             tag + sent_text, media_path=attach_path, gif=attach_gif,
                             reply_to_message_id=msg_id,
                         )
                         log(f"[{key} sudo_allowed={allow_sudo}] Replied: "
                             f"{reply_text[:200]} attach={attach_path} -> {result}")
+                    except _NothingToSend:
+                        log(f"[{key}] Reacted only, no text sent")
                     except Exception as e:
                         log(f"Failed to send reply: {e}")
                     mark_reply_posted(state, key)
@@ -2132,6 +2343,7 @@ def main():
                 save_state(state)
 
             process_deleted_messages(state)
+            process_reactions(state, runner)
             runner.reap_idle()
         except Exception as e:
             log(f"Watcher loop error: {e}")

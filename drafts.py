@@ -117,8 +117,12 @@ def get(draft_id, path=None):
 
 
 def add(chat_jid, chat_label, text, prefix="", attachment=None, gif=False,
-        reply_to=None, trigger=None, lang="", path=None, stateless=False):
+        reply_to=None, trigger=None, lang="", path=None, stateless=False,
+        react=None, react_to=None):
     """Queue a draft and return the stored record (with its new id).
+
+    `react`/`react_to` make it a reaction draft instead: sending it puts that
+    emoji on message `react_to` in the chat, and `text` is then empty.
 
     `stateless` marks a draft written outside the chat's live session -- one
     the owner asked for by hand. That session never saw it, so whoever sends
@@ -144,6 +148,9 @@ def add(chat_jid, chat_label, text, prefix="", attachment=None, gif=False,
             "created": _now(),
             "status": PENDING,
         }
+        if react:
+            record["react"] = react
+            record["react_to"] = react_to
         data["drafts"].append(record)
         _prune(data)
         _write(target, data)
@@ -298,6 +305,8 @@ def _prune(data):
 def summarize(record, width=160):
     """One line for a listing."""
     text = " ".join((record.get("text") or "").split())
+    if record.get("react"):
+        text = f"[react {record['react']}] {text}".rstrip()
     if len(text) > width:
         text = text[: width - 1] + "…"
     mark = {PENDING: "·", SENT: "✓", DROPPED: "✗"}.get(record.get("status"), "?")

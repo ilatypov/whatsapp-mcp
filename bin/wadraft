@@ -28,6 +28,10 @@
                                    (the text needs no quotes)
       --raw                        send those exact words, no rewriting
                                    (by default the chat's agent renders them)
+    wadraft react <name> <emoji> [<msg-id>]
+                                   react to their newest message (or that
+                                   one); "none" takes the reaction off
+      --draft                      queue it for review instead
     wadraft answer <name> <needle> draft a reply to one message of theirs,
                                    found by some of its words -- for a
                                    question that went unanswered and is now
@@ -81,7 +85,7 @@ import friends
 import lane_notes
 import lanes
 from friends import FriendChat, Person, load_roster
-from wa_watcher_common import edit_message, send_reply
+from wa_watcher_common import edit_message, fetch_message_by_id, react_to, send_reply
 
 # Whether `say` rewrites by default. On: a note typed from the phone is a
 # rough one -- typed in a hurry, often in the wrong language for the chat it
@@ -1025,6 +1029,11 @@ def cmd_show(args, roster):
     if trigger:
         print(f"in reply to {trigger.get('from', 'them')} at {trigger.get('ts', '?')}:")
         print(f"  {trigger.get('excerpt', '')}")
+    if d.get("react"):
+        print(f"a reaction: {d['react']} on their message {d.get('react_to')}")
+        if d.get("sent_at"):
+            print(f"done at {d.get('sent_at')}")
+        return
     print(f"would be sent as: {d.get('prefix', '')}<text below>"
           + ("  (quoting their message)" if d.get("reply_to") else ""))
     print("---")
@@ -1279,6 +1288,9 @@ def cmd_amend(args, roster):
         d = newest_pending("amend")
     else:
         d = newest_editable("amend")
+    if d.get("react"):
+        die(f"{d['id']} is a {d['react']} reaction, not words -- `wadraft drop "
+            f"{d['id']}` and `wadraft react {d['chat_label']} <emoji>` instead.")
     chat = roster.chats.get(d["chat_jid"])
     if not chat:
         die(f"{d['id']} is for {d['chat_label']}, which is no longer watched -- "
@@ -1333,6 +1345,9 @@ def cmd_send(args, roster):
         die(f"No draft {args.id}.")
     if d["status"] != drafts.PENDING and not args.again:
         die(f"{d['id']} is already {d['status']}. `--again` sends it anyway.")
+    if d.get("react"):
+        react_draft(d)
+        return
     if args.text:
         d = drafts.update(d["id"], text=args.text)
     chat = roster.chats.get(d["chat_jid"])
@@ -1629,6 +1644,8 @@ HELP_TEXT = """what is waiting
 writing first, and reading
   wadraft say Anna running late, sorry
   wadraft say Anna I'll call at six --raw
+  wadraft react Anna 👍
+  wadraft react Anna ❤️ --draft
   wadraft answer Anna about the keys
   wadraft answer Anna visa -p say it
     arrived and we can meet Friday
@@ -1685,6 +1702,51 @@ worth knowing
   runs the same line, no model.
   wadraft help <command> for one
   command's own flags."""
+
+
+# Words that take a reaction off instead of putting one on.
+UNREACT_WORDS = ("none", "-", "off", "remove")
+
+
+def cmd_react(args, roster):
+    """Put an emoji on one of their messages -- the newest of theirs in that
+    chat unless an id is given. Like `say`, it goes through a draft record,
+    so it is logged with everything else and, with --draft, reviewed first:
+    a lane agent never reacts over the owner's name unreviewed."""
+    chat = one_chat(roster, args.target)
+    emoji = "" if args.emoji.lower() in UNREACT_WORDS else args.emoji
+    target = args.message_id or last_incoming_id(roster, chat)
+    if not target:
+        die(f"Nothing of theirs to react to in {chat.label}.")
+    row = fetch_message_by_id(chat.jid, target)
+    if args.message_id and not row:
+        die(f"No message {target} in {chat.label}.")
+    excerpt = " ".join(((row and row[2]) or "").split())[:280]
+    record = drafts.add(chat.jid, chat.label, "", react=emoji or "none",
+                        react_to=target,
+                        trigger={"id": target, "from": chat.label,
+                                 "excerpt": excerpt})
+    if args.draft:
+        print(f"Queued {record['id']}: {emoji or 'no'} reaction for "
+              f"{chat.label} on \"{excerpt[:80]}\" -- "
+              f"`wadraft send {record['id']}` sends it.")
+        return
+    react_draft(record)
+
+
+def react_draft(d):
+    """Perform a reaction draft and close its record."""
+    emoji = "" if d["react"] in UNREACT_WORDS else d["react"]
+    try:
+        result = react_to(d["chat_jid"], d["react_to"], emoji)
+    except Exception as e:
+        die(f"Reaction failed: {e}\nKept as {d['id']} -- "
+            f"`wadraft send {d['id']}` retries it.")
+    if not (result or {}).get("success", True):
+        die(f"Reaction failed: {result.get('message')}\nKept as {d['id']}.")
+    drafts.mark_sent(d["id"])
+    print(f"Reacted {emoji} in {d['chat_label']}" if emoji
+          else f"Took the reaction off in {d['chat_label']}")
 
 
 def cmd_help(args, roster):
@@ -1892,6 +1954,14 @@ def build_parser():
     # id in front of it, and no id at all means the one that is waiting.
     am = sub.add_parser("amend"); am.add_argument("text", nargs="*", default=[])
     am.set_defaults(fn=cmd_amend)
+
+    rx = sub.add_parser("react"); rx.add_argument("target")
+    rx.add_argument("emoji", help='the emoji, or "none" to take it off')
+    rx.add_argument("message_id", nargs="?",
+                    help="which message (default: their newest in that chat)")
+    rx.add_argument("--draft", action="store_true",
+                    help="queue it for review instead of reacting now")
+    rx.set_defaults(fn=cmd_react)
 
     sd = sub.add_parser("send"); sd.add_argument("id", nargs="?")
     sd.add_argument("--text")

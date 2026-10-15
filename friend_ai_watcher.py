@@ -74,6 +74,11 @@ from wa_watcher_common import (
     download_media,
     edit_message,
     extract_attachment,
+    extract_reaction,
+    fetch_reactions,
+    latest_reaction_rowid,
+    react_to,
+    reactions_on,
     fetch_ai_replies_for_question,
     fetch_deleted_messages,
     fetch_edited_messages,
@@ -321,7 +326,7 @@ New message from {who}: "{content}"
 {edit_note}{media_note}{past_media_note}{quoted_note}
 LANGUAGE. Write in the language this conversation is actually held in -- match what the people in it write, including which of Russian and Ukrainian is being used, and don't switch languages to be helpful. Getting this wrong is worse than a mediocre answer: the tag your reply is signed with is chosen from its language, and somebody who chose to be written to in their own language notices immediately.
 
-Judge honestly whether a reply is worth writing at all. Write one when it genuinely helps {who}: answers a real question, supplies information they asked for, moves a plan forward, or offers support that means something in this particular relationship. Do not write one for pure logistics and acknowledgments ("ok", "thanks", "see you"), a bare forwarded link with no comment, or generic warmth that adds nothing. When there is nothing worth saying, that is the right answer -- silence costs nothing here.
+Judge honestly whether a reply is worth writing at all. Write one when it genuinely helps {who}: answers a real question, supplies information they asked for, moves a plan forward, or offers support that means something in this particular relationship. Do not write one for pure logistics and acknowledgments ("ok", "thanks", "see you"), a bare forwarded link with no comment, or generic warmth that adds nothing. When there is nothing worth saying, that is the right answer -- silence costs nothing here. When a message does deserve an acknowledgement but words would only be chatter -- a thank-you, a "done", good news -- output a line by itself, 'REACT: 👍' (or ❤️, 😂, 🙏 as fits), and nothing else: the emoji is put on their message as a WhatsApp reaction instead of a reply. A note that {who} reacted to something already said is context, not a message to answer.
 {ask_note}
 Lines in the history above marked "AI (you, already sent)" are replies you already drafted or sent in this conversation -- {who} has read them, or will once a queued one goes out, so treat them as already said. Never repeat yourself: don't restate a fact, date, price, link or piece of advice you already gave, and don't reopen with the same framing or phrasing. When the new message follows up on something you already answered, reply with only what is genuinely new, and leave the rest unsaid. If the only honest reply would restate what you already sent, output SKIP instead -- silence beats an echo. This applies to near-repeats, not just verbatim ones.
 
@@ -353,7 +358,7 @@ FOLLOWUP_PROMPT = """Another message has arrived in the same conversation. Every
 
 New message from {who}: "{content}"
 {media_note}{past_media_note}{quoted_note}
-Answer it the same way: output ONLY the reply that should be sent, or exactly SKIP if none is worth writing. Nothing else."""
+Answer it the same way: output ONLY the reply that should be sent, a 'REACT: <emoji>' line when a reaction says it better, or exactly SKIP if none is worth writing. Nothing else."""
 
 
 AUTOPILOT_NOTE = (
@@ -459,7 +464,40 @@ def chat_state(state, chat):
     cursor.setdefault("seen_content", {})
     cursor.setdefault("own_replies", [])
     cursor.setdefault("messages_since_amend", 0)
+    # Reactions are polled by the reactions table's rowid, from where the
+    # table stood when this chat (or this feature) was first seen.
+    cursor.setdefault("reaction_rowid", latest_reaction_rowid())
+    cursor.setdefault("reaction_notes", [])
     return cursor
+
+
+def process_reactions(state, chat, cursor):
+    """The other side's reactions on what was said for the owner here. None
+    of them is a turn: a thumbs-up is the end of an exchange, not the start
+    of one. Each is kept as a note for this chat's next prompt instead, so
+    the next answer knows what landed."""
+    for r in fetch_reactions(chat.jid, cursor.get("reaction_rowid", 0)):
+        cursor["reaction_rowid"] = r["rowid"]
+        if r["is_from_me"] or not r["emoji"] or not r["target_is_from_me"]:
+            continue
+        said = " ".join((r.get("target_content") or "").split())
+        if len(said) > 160:
+            said = said[:159] + "…"
+        notes = cursor.setdefault("reaction_notes", [])
+        notes.append(f'{r["emoji"]} to "{said}"')
+        del notes[:-5]
+        log(f"{chat.label}: reaction {r['emoji']} on [{r['message_id']}]")
+    save_state(state)
+
+
+def take_reaction_notes(cursor):
+    """The reactions carried since the last turn, as a prompt line."""
+    notes = cursor.pop("reaction_notes", None)
+    cursor["reaction_notes"] = []
+    if not notes:
+        return ""
+    return ("(Since the last reply they reacted: " + "; ".join(notes)
+            + " -- an acknowledgement, already seen.)\n")
 
 
 def remember_seen_content(cursor, msg_id, content):
@@ -691,6 +729,10 @@ def format_history(roster, chat, pairs, own_replies=()):
     since a reply shown twice teaches the model it repeats itself."""
     entries = []
     stored = set()
+    reactions = {}
+    for jid in {origin.jid for _row, origin in pairs}:
+        reactions[jid] = reactions_on(
+            jid, [row[0] for row, origin in pairs if origin.jid == jid])
     for row, origin in pairs:
         _id, sender, content, ts, is_from_me, media_type, filename = row
         text = (content or "").strip()
@@ -707,7 +749,12 @@ def format_history(roster, chat, pairs, own_replies=()):
         # Only mark the lines from elsewhere: in the common one-chat case the
         # marker would be noise on every single line.
         where = "" if origin.jid == chat.jid else f" (in the {origin.label} chat)"
-        entries.append((str(ts), f"{ts} {speaker}{where}: {text}"))
+        # The reactions standing on it, so a thumbs-up reads as the answer
+        # it was rather than as silence.
+        marks = "".join(
+            f" [{speaker_name(roster, origin, who, mine)} reacted {emoji}]"
+            for who, mine, emoji in reactions.get(origin.jid, {}).get(_id, ()))
+        entries.append((str(ts), f"{ts} {speaker}{where}: {text}{marks}"))
     oldest_ts = str(pairs[0][0][3]) if pairs else None
     for reply in own_replies:
         ts, text = str(reply.get("ts") or ""), friends.strip_ai_tag(reply.get("text") or "")
@@ -1925,6 +1972,8 @@ def notify_owner(record, reason="", model=""):
     trigger = " ".join((record.get("trigger", {}).get("excerpt") or "").split())[:160]
     head = f"draft {record['id']} for {record['chat_label']}"
     lines = [f"{head} \u00b7 {model}" if model else head]
+    if record.get("react"):
+        text = f"(a {record['react']} reaction on their message, no text)"
     if trigger:
         said = ("they said (voice)" if record.get("trigger", {}).get("voice")
                 else "they said")
@@ -1960,7 +2009,8 @@ def handle_message(roster, chat, row, cursor, spoken=""):
     repin_session(cursor, chat)
     resume_id = resumable(cursor, key, chat)
 
-    quoted_note = resolve_quoted_message(roster, chat, quoted_message_id)
+    quoted_note = (take_reaction_notes(cursor)
+                   + (resolve_quoted_message(roster, chat, quoted_message_id) or ""))
     media_note = build_media_note(
         chat.jid, msg_id, media_type,
         language=chat.language(language_samples(chat)) if media_type == "audio" else None)
@@ -2051,6 +2101,25 @@ def settle_offers(chat, answer, space):
     return answer, attach_path, attach_gif, offered
 
 
+def react_or_draft(chat, msg_id, who, display, spoken, emoji, model=""):
+    """A REACT: line from the agent: on autopilot the emoji goes on their
+    message straight away; otherwise it is queued as a reaction draft, which
+    `wadraft send` performs, and the owner is told like any other draft."""
+    if chat.may_autopilot:
+        try:
+            react_to(chat.jid, msg_id, emoji)
+            log(f"Autopilot reacted {emoji} in {chat.label} to [{msg_id}]")
+            return
+        except Exception as e:
+            log(f"Autopilot reaction failed in {chat.label}: {e} -- drafting it")
+    trigger = {"id": msg_id, "from": who,
+               "excerpt": (spoken or display or "")[:300]}
+    record = drafts.add(chat.jid, chat.label, "", react=emoji,
+                        react_to=msg_id, trigger=trigger)
+    log(f"Drafted reaction {record['id']} {emoji} for {chat.label}")
+    notify_owner(record, model=model)
+
+
 def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                     spoken, answer, model, space):
     """Turn a classified answer into a draft, or an autopilot send.
@@ -2060,6 +2129,11 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
     was never answered the first time -- without re-deciding any of the
     file-offer or draft-vs-autopilot rules a second time.
     """
+    emoji, answer = extract_reaction(answer)
+    if emoji:
+        react_or_draft(chat, msg_id, who, display, spoken, emoji, model)
+        if not answer:
+            return
     answer, attach_path, attach_gif, offered = settle_offers(
         chat, answer, space)
     if not answer and not attach_path:
@@ -2270,6 +2344,8 @@ def handle_edit(roster, chat, cursor, row, old_content):
         return
 
     attach_path, _attach_gif, answer = extract_attachment(answer, log)
+    # A reaction has nothing to amend; the line is only kept out of the text.
+    _emoji, answer = extract_reaction(answer)
     tagged = answer
     answer = friends.strip_ai_tag(answer)
     if answer != tagged:
@@ -2469,6 +2545,7 @@ def poll_chat(state, roster, chat):
 
     process_edited_messages(state, roster, chat, cursor)
     process_deleted_messages(state, chat, cursor)
+    process_reactions(state, chat, cursor)
 
 
 def main():

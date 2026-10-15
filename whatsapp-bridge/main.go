@@ -106,6 +106,23 @@ func NewMessageStore() (*MessageStore, error) {
 		);
 		CREATE INDEX IF NOT EXISTS idx_ai_reply_links_question
 			ON ai_reply_links (question_id, chat_jid);
+
+		-- One row per (message, reactor): the emoji each person currently has
+		-- on a message. Written with INSERT OR REPLACE so the rowid moves on
+		-- every change, which is what watchers poll by; a removed reaction is
+		-- kept with emoji '' rather than deleted, so a poller sees the removal
+		-- too. by_bridge marks reactions this bridge sent through /api/react,
+		-- so a watcher can tell its own reactions from the user's.
+		CREATE TABLE IF NOT EXISTS reactions (
+			message_id TEXT,
+			chat_jid TEXT,
+			sender TEXT,
+			emoji TEXT,
+			timestamp TIMESTAMP,
+			is_from_me BOOLEAN,
+			by_bridge BOOLEAN DEFAULT 0,
+			PRIMARY KEY (message_id, chat_jid, sender)
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -281,6 +298,20 @@ func (store *MessageStore) GetAIReplyForQuestion(questionID, chatJID string) (re
 	return replyID, true, nil
 }
 
+// Record a reaction, or its removal (emoji ""). A reaction that arrives as a
+// message event keeps the by_bridge mark of a row the bridge itself wrote with
+// the same emoji, so an echo of our own reaction is not mistaken for the
+// user's.
+func (store *MessageStore) StoreReaction(messageID, chatJID, sender, emoji string, timestamp time.Time, isFromMe, byBridge bool) error {
+	_, err := store.db.Exec(
+		`INSERT OR REPLACE INTO reactions (message_id, chat_jid, sender, emoji, timestamp, is_from_me, by_bridge)
+		 VALUES (?, ?, ?, ?, ?, ?, ? OR COALESCE((SELECT by_bridge FROM reactions WHERE message_id = ? AND chat_jid = ? AND sender = ? AND emoji = ?), 0))`,
+		messageID, chatJID, sender, emoji, timestamp, isFromMe, byBridge,
+		messageID, chatJID, sender, emoji,
+	)
+	return err
+}
+
 // Get messages from a chat
 // Oldest stored message for a chat. This is the anchor an on-demand history
 // request has to name: the phone replies with the messages immediately before
@@ -415,6 +446,14 @@ type SendMessageRequest struct {
 type RevokeMessageRequest struct {
 	Recipient string `json:"recipient"`
 	MessageID string `json:"message_id"`
+}
+
+// ReactRequest is the body of /api/react: put emoji on message_id in the
+// recipient chat, or take our reaction off it when emoji is empty.
+type ReactRequest struct {
+	Recipient string `json:"recipient"`
+	MessageID string `json:"message_id"`
+	Emoji     string `json:"emoji"`
 }
 
 // RevokeMessageResponse represents the response for the revoke API.
@@ -937,6 +976,30 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, webhook
 	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
 	if err != nil {
 		logger.Warnf("Failed to store chat: %v", err)
+	}
+
+	// A reaction is not a message of its own: it goes in the reactions table
+	// against the message it targets, and the webhook fires so the watchers
+	// wake up and look.
+	if reaction := msg.Message.GetReactionMessage(); reaction != nil {
+		targetID := reaction.GetKey().GetID()
+		if err := messageStore.StoreReaction(targetID, chatJID, sender, reaction.GetText(), msg.Info.Timestamp, msg.Info.IsFromMe, false); err != nil {
+			logger.Warnf("Failed to store reaction %q by %s on %s: %v", reaction.GetText(), sender, targetID, err)
+			return
+		}
+		logger.Infof("Stored reaction %q by %s on message %s in chat %s", reaction.GetText(), sender, targetID, chatJID)
+		if webhookManager != nil {
+			webhookManager.Fire(WebhookMessagePayload{
+				Event:     "reaction",
+				ID:        targetID,
+				ChatJID:   chatJID,
+				Sender:    sender,
+				Content:   reaction.GetText(),
+				Timestamp: msg.Info.Timestamp.Format(time.RFC3339),
+				IsFromMe:  msg.Info.IsFromMe,
+			}, logger)
+		}
+		return
 	}
 
 	if deletedMessageID, isRevoke := extractRevokeInfo(msg.Message); isRevoke {
@@ -1648,6 +1711,79 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, webho
 
 		logger.Infof("Revoked message %s in chat %s", req.MessageID, req.Recipient)
 		json.NewEncoder(w).Encode(RevokeMessageResponse{Success: true, Message: fmt.Sprintf("Revoked message %s", req.MessageID)})
+	})
+
+	// Handler for reacting to a message. The target's author has to be named
+	// in the reaction's key, so it is looked up in the local mirror: our own
+	// messages go with an empty sender (whatsmeow's key for FromMe), a 1:1
+	// chat's with the other party, and a group's with the participant -- as
+	// a @lid JID when the LID store knows the stored user part as one.
+	http.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req ReactRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		if req.Recipient == "" || req.MessageID == "" {
+			http.Error(w, "Recipient and message_id are required", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if !client.IsConnected() {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(RevokeMessageResponse{Success: false, Message: "Not connected to WhatsApp"})
+			return
+		}
+		chatJID, err := types.ParseJID(req.Recipient)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(RevokeMessageResponse{Success: false, Message: fmt.Sprintf("Error parsing JID: %v", err)})
+			return
+		}
+		sender, _, _, _, isFromMe, found, err := messageStore.GetMessageForQuote(req.MessageID, req.Recipient)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(RevokeMessageResponse{Success: false, Message: fmt.Sprintf("Error reading message: %v", err)})
+			return
+		}
+		if !found && chatJID.Server == types.GroupServer {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(RevokeMessageResponse{Success: false, Message: "No such message in the local store, so its author is unknown"})
+			return
+		}
+		targetSender := types.EmptyJID
+		switch {
+		case found && isFromMe:
+		case chatJID.Server != types.GroupServer:
+			targetSender = chatJID.ToNonAD()
+		case strings.Contains(sender, "@"):
+			targetSender, _ = types.ParseJID(sender)
+		default:
+			targetSender = types.NewJID(sender, types.DefaultUserServer)
+			lid := types.NewJID(sender, types.HiddenUserServer)
+			if pn, err := client.Store.LIDs.GetPNForLID(context.Background(), lid); err == nil && !pn.IsEmpty() {
+				targetSender = lid
+			}
+		}
+		if _, err := client.SendMessage(context.Background(), chatJID, client.BuildReaction(chatJID, targetSender, types.MessageID(req.MessageID), req.Emoji)); err != nil {
+			logger.Warnf("Failed to react %q to %s in %s: %v", req.Emoji, req.MessageID, req.Recipient, err)
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(RevokeMessageResponse{Success: false, Message: fmt.Sprintf("Error sending reaction: %v", err)})
+			return
+		}
+		ownUser := ""
+		if client.Store.ID != nil {
+			ownUser = client.Store.ID.User
+		}
+		if err := messageStore.StoreReaction(req.MessageID, req.Recipient, ownUser, req.Emoji, time.Now().UTC(), true, true); err != nil {
+			logger.Warnf("Reacted to %s in %s but failed to record it: %v", req.MessageID, req.Recipient, err)
+		}
+		logger.Infof("Reacted %q to message %s in chat %s", req.Emoji, req.MessageID, req.Recipient)
+		json.NewEncoder(w).Encode(RevokeMessageResponse{Success: true, Message: fmt.Sprintf("Reacted %q to %s", req.Emoji, req.MessageID)})
 	})
 
 	// Handler for editing a previously sent message in place. Mirrors

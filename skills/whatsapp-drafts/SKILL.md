@@ -319,6 +319,10 @@ authorisation. `--none` takes the file back off. Open the file with Read
 before telling the user it is worth sending, exactly as with a draft's own
 attachment.
 
+## Reaction drafts
+
+Not every draft is words. When a friend chat's agent decides a message deserves only an acknowledgement, it answers with a reaction, and in a draft-mode chat that becomes a reaction draft: the notice reads "reply: (a 👍 reaction on their message, no text)", `wadraft drafts` lists it as `[react 👍]`, and `wadraft send <id>` puts the emoji on their message. The user can also send it by reacting 👍 to the notice itself in the self-chat. `wadraft react <name> <emoji> [--draft]` makes one by hand. A reaction draft cannot be amended; drop it instead. See the whatsapp-reactions skill.
+
 ## Writing first, with no draft to answer
 
 `wadraft say <name> <text>` sends a message into a watched chat that is not
