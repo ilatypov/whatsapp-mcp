@@ -911,6 +911,8 @@ DIRECT_SKILLS = (
      "buses, trains, the ION, VIA Rail, ride links"),
     ("gdrive-sync", os.path.join(_USER_SKILLS, "gdrive-sync"),
      "Google Drive search, download, sync"),
+    ("snap2pdf", os.path.join(_USER_SKILLS, "snap2pdf"),
+     "phone photos of paper pages into one straightened, searchable PDF"),
     ("clean-savings", os.path.join(_USER_SKILLS, "clean-savings"),
      "what /clear would save in a session"),
     ("gedcom-pdf", os.path.join(_USER_SKILLS, "gedcom-pdf"),
