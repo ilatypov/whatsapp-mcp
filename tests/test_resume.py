@@ -38,6 +38,11 @@ def session(cursor):
 
 class ResumeEligibilityTests(unittest.TestCase):
     def setUp(self):
+        # These are about resuming, so they run with it on whatever the
+        # local .env says.
+        patcher = unittest.mock.patch.object(w, "RESUME", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.chat = chat()
         self.key = "a@lid"
         self.cursor = {}
@@ -60,6 +65,17 @@ class ResumeEligibilityTests(unittest.TestCase):
         # The standing instructions a draft session was opened with say
         # somebody reads the reply first. On autopilot nobody does.
         self.assertIsNone(w.resumable(self.cursor, self.key, chat(mode="auto")))
+
+    def test_a_new_grant_starts_a_new_session(self):
+        # The opening prompt explains each grant; a session opened before
+        # one was given keeps saying it has no such tool.
+        granted = friends.FriendChat("a@lid", label="Anna", kind="dm",
+                                     mode="draft", grants=("history",))
+        self.assertIsNone(w.resumable(self.cursor, self.key, granted))
+
+    def test_a_session_stored_without_grants_is_not_resumed(self):
+        session(self.cursor).pop("grants")
+        self.assertIsNone(w.resumable(self.cursor, self.key, self.chat))
 
     def test_a_session_from_another_identity_is_not_reused(self):
         self.assertIsNone(w.resumable(self.cursor, "a@lid|b@s.whatsapp.net",
@@ -100,6 +116,13 @@ class Done:
 
 
 class ResumedTurnTests(unittest.TestCase):
+    def setUp(self):
+        # These are about resuming, so they run with it on whatever the
+        # local .env says.
+        patcher = unittest.mock.patch.object(w, "RESUME", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def run_turn(self, resume_id, results):
         seen = []
 

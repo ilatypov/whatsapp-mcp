@@ -66,6 +66,23 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class LocalTimeTest(unittest.TestCase):
+    """Every relayed time reads the same way, in the local zone."""
+
+    def test_sms_header_in_utc_is_converted(self):
+        self.assertEqual(v.local_time("Thu, 15 Oct 2026 19:11:47 +0000"),
+                         "Thu 15 Oct 2026 15:11")
+
+    def test_voicemail_and_call_times_are_already_local(self):
+        self.assertEqual(v.local_time("October 14, 2026 at 10:22:43 AM"),
+                         "Wed 14 Oct 2026 10:22")
+        self.assertEqual(v.local_time("09/06/26 12:32:05"),
+                         "Sun 6 Sep 2026 12:32")
+
+    def test_anything_else_passes_through(self):
+        self.assertEqual(v.local_time("today"), "today")
+
+
 class UntranscribedRelayTest(unittest.TestCase):
     """A relayed recording is whispered only when its mail had no text."""
 
@@ -85,10 +102,12 @@ class UntranscribedRelayTest(unittest.TestCase):
 
     def test_with_the_services_transcript_it_is_not_whispered(self):
         self.assertEqual(self._check(
-            "[voicemail] voicemail from 416-555-0100\nmeta\n\n> hello"),
+            v.wa_common.RELAY_PREFIX
+            + "voicemail from 416-555-0100\nmeta\n\n> hello"),
             (True, False))
 
     def test_without_one_it_is(self):
+        # A relay from before the loudspeaker tag still counts as one.
         self.assertEqual(self._check(
             "[voicemail] voicemail from 416-555-0100\n09/06/26 12:32:05, 0:14"),
             (True, True))

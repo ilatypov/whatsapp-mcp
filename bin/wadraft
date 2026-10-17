@@ -1208,31 +1208,76 @@ def cmd_fix(args, roster):
     typed, with no ironing pass -- a sentence written to fix one error is the
     last place to let a rewrite in. The prefix of the original is kept, so
     the edited message still reads as coming from the same hand.
+
+    By default it reaches the newest message of ours in the chat, the one a
+    bare `fix` has always meant. An older one is still editable while it is
+    inside the window, so this can target any of them: `--list` numbers the
+    ones still in reach, `-n N` picks the Nth back (1 is newest), and
+    `--match <text>` picks the one whose text contains that, which is often
+    quicker than counting. The selectors are only how the message is found;
+    the window is still the limit on what can be changed.
     """
     chat = one_chat(roster, args.target)
-    text = joined(args.text)
-    if not text:
-        die(f"Nothing to put in its place -- "
-            f"`wadraft fix {args.target} <the corrected message>`.")
     import sqlite3
     from wa_watcher_common import DB_PATH
     con = sqlite3.connect(DB_PATH)
     # This chat only -- an edit, like a quote, cannot reach into the other
     # thread of a linked person -- and nothing already deleted for everyone.
-    found = con.execute(
+    # Newest first, enough of them to cover the whole edit window and then some.
+    rows = con.execute(
         "select id, content, timestamp from messages where chat_jid=? "
         "and is_from_me=1 and deleted_at is null and content!='' "
-        "order by timestamp desc limit 1", (chat.jid,)).fetchone()
+        "order by timestamp desc limit 50", (chat.jid,)).fetchall()
     con.close()
-    if not found:
+    if not rows:
         die(f"Nothing of ours to fix in {chat.label}.")
-    msg_id, old, ts = found[0], found[1] or "", found[2]
-    try:
-        when = datetime.fromisoformat(str(ts)[:19]).replace(tzinfo=timezone.utc)
-        minutes = int((datetime.now(timezone.utc) - when).total_seconds()) // 60
-    except ValueError:
-        minutes = None
-    if minutes is not None and minutes >= EDIT_WINDOW_MINUTES:
+
+    def still_open(ts):
+        try:
+            when = datetime.fromisoformat(str(ts)[:19]).replace(tzinfo=timezone.utc)
+            return int((datetime.now(timezone.utc) - when).total_seconds()) // 60 < EDIT_WINDOW_MINUTES
+        except ValueError:
+            return True
+
+    if args.list:
+        print(f"Messages of ours still editable in {chat.label} "
+              f"(within {EDIT_WINDOW_MINUTES} min):")
+        shown = 0
+        for i, (mid, body, ts) in enumerate(rows, 1):
+            if not still_open(ts):
+                break
+            one = " ".join((body or "").split())
+            if len(one) > 60:
+                one = one[:57] + "..."
+            print(f"  -n {i}  ({ago(ts)} ago)  {one}")
+            shown += 1
+        if not shown:
+            print(f"  none -- the newest went {ago(rows[0][2])} ago, past the window.")
+        return
+
+    text = joined(args.text)
+    if not text:
+        die(f"Nothing to put in its place -- "
+            f"`wadraft fix {args.target} <the corrected message>`. "
+            f"`--list` shows which messages are still in reach.")
+
+    if args.match:
+        needle = args.match.lower()
+        hits = [r for r in rows if needle in (r[1] or "").lower()]
+        if not hits:
+            die(f"No message of ours in {chat.label} contains {args.match!r}. "
+                f"`wadraft fix {args.target} --list` shows the ones in reach.")
+        if len(hits) > 1:
+            die(f"{len(hits)} messages in {chat.label} contain {args.match!r} -- "
+                f"narrow it, or use `-n N` after `--list`.")
+        msg_id, old, ts = hits[0][0], hits[0][1] or "", hits[0][2]
+    else:
+        if args.n < 1 or args.n > len(rows):
+            die(f"There are {len(rows)} recent messages of ours in {chat.label}; "
+                f"-n {args.n} is out of range.")
+        msg_id, old, ts = rows[args.n - 1][0], rows[args.n - 1][1] or "", rows[args.n - 1][2]
+
+    if not still_open(ts):
         die(f"Too late -- that message went {ago(ts)} ago, and WhatsApp lets the "
             f"sender edit for about {EDIT_WINDOW_MINUTES} minutes.\n"
             f"`wadraft say {args.target} --raw <text>` sends the correction as a "
@@ -1929,6 +1974,12 @@ def build_parser():
 
     fx = sub.add_parser("fix"); fx.add_argument("target")
     fx.add_argument("text", nargs="*", default=[])
+    fx.add_argument("-n", type=int, default=1, metavar="N",
+                    help="pick the Nth message back (1 is newest, the default)")
+    fx.add_argument("--match", metavar="TEXT",
+                    help="pick the one message whose text contains this")
+    fx.add_argument("--list", action="store_true",
+                    help="list the messages still in the edit window, numbered")
     fx.set_defaults(fn=cmd_fix)
 
     of = sub.add_parser("offers")

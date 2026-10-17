@@ -1054,7 +1054,8 @@ def resumable(cursor, key, chat, now=None):
     A session is dropped rather than resumed when it has gone cold (its
     cached transcript would be replayed at full price), when it has carried
     enough turns to be worth restarting, or when something it was told at the
-    start has since changed -- the chat flipping to autopilot rewrites the
+    start has since changed -- a grant added or taken away, or the chat
+    flipping to autopilot, rewrites the
     standing instructions, and a session carrying the old ones would write a
     draft under rules that no longer apply.
     """
@@ -1064,6 +1065,13 @@ def resumable(cursor, key, chat, now=None):
     if session.get("key") != key or not session.get("id"):
         return None
     if session.get("mode") != chat.mode:
+        return None
+    # Grants work the same way: each adds a paragraph to the opening prompt
+    # (GRANT_NOTES), so a session started before a grant was given goes on
+    # believing it has no such tool -- and says so -- even though the tool is
+    # now allowed. A session stored before grants were recorded has no list
+    # and is treated as stale too.
+    if session.get("grants") != sorted(chat.grants):
         return None
     # A session is tied to the directory it was started in -- the CLI looks
     # for its transcript under that project and nowhere else -- so a chat
@@ -1093,6 +1101,7 @@ def remember_session(cursor, key, chat, session_id, resumed):
         "id": session_id,
         "mode": chat.mode,
         "lane": chat.lane,
+        "grants": sorted(chat.grants),
         "turns": carried + 1,
         "at": time.time(),
     }

@@ -87,7 +87,7 @@ from wa_watcher_common import (
     RAIL_INSTRUCTIONS,
     VOICE_MARK,
     voice_echo,
-    RELAY_PREFIX,
+    RELAY_PREFIXES,
     is_relayed_audio,
     relay_untranscribed,
     VOICE_RULES,
@@ -135,7 +135,7 @@ REPLY_PREFIX = "[claude] "
 # auth alert lands here too, as "[auth] ..."; taken for a message, it is a
 # turn that fails auth, which raises another alert -- on 2026-10-09 that ran
 # every 20s until the watcher was stopped.
-OWN_PREFIXES = (REPLY_PREFIX, "[auth] ", RELAY_PREFIX)
+OWN_PREFIXES = (REPLY_PREFIX, "[auth] ", *RELAY_PREFIXES)
 CLAUDE_TIMEOUT = 900
 # Which model answers here. Unset, the CLI's own default (~/.claude/settings.json)
 # decides, which is what this watcher did before the variable existed -- so the

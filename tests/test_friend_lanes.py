@@ -49,6 +49,11 @@ class LaneFixture(unittest.TestCase):
     """A lane map, a projects root and a roster, all under one temp dir."""
 
     def setUp(self):
+        # These are about resuming, so they run with it on whatever the
+        # local .env says.
+        patcher = unittest.mock.patch.object(w, "RESUME", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

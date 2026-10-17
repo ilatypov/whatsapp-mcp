@@ -1883,11 +1883,13 @@ def voice_echo(text, limit):
     return f"{VOICE_MARK}\n{body}"
 
 
-# Tag on what voipmail_router.py posts: a voicemail or SMS relayed from the
-# phone line, which is in a chat but was not said by anyone in it. Its voice
+# Tag on what voipmail_router.py posts: a voicemail, SMS, call transcript or
+# other alert relayed from mail, which is in a chat but was not said by anyone in it. Its voice
 # note goes out quoting the tagged text, so a watcher can tell the recording
 # is a relay too, from the quote alone.
-RELAY_PREFIX = "[voicemail] "
+RELAY_PREFIX = "\U0001F4E2 "
+# Relays posted before the loudspeaker replaced the "[voicemail] " tag.
+RELAY_PREFIXES = (RELAY_PREFIX, "[voicemail] ")
 
 def _relay_text(chat_jid, media_type, quoted_message_id):
     """The relay text a voice note quotes, or None when it is no relay."""
@@ -1904,7 +1906,7 @@ def _relay_text(chat_jid, media_type, quoted_message_id):
     except sqlite3.Error:
         return None
     text = (row[0] or "") if row else ""
-    return text if text.startswith(RELAY_PREFIX) else None
+    return text if text.startswith(RELAY_PREFIXES) else None
 
 
 def is_relayed_audio(chat_jid, media_type, quoted_message_id):

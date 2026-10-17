@@ -51,6 +51,7 @@ WHATSAPP_FAMILY_CHAT_JID, the same .env the watchers read.
 
 import argparse
 import datetime as dt
+import email.utils
 import json
 import os
 import re
@@ -64,6 +65,7 @@ MAIL = Path.home() / "mail"
 sys.path.insert(0, str(MAIL))
 sys.path.insert(0, str(HERE))
 
+import wa_watcher_common as wa_common  # noqa: E402
 from wa_watcher_common import quote_lines  # noqa: E402
 
 CONFIG = Path.home() / ".config" / "voipmail" / "routes.json"
@@ -73,6 +75,14 @@ FROM_RE = r"noreply@voipinterface\.net|sms@voip\.ms|noreply@voip\.ms"
 # noreply@voip.ms also sends account notices; only these are messages.
 CALL_SUBJECT = "Your call transcription"
 LOOKBACK_DAYS = 14
+# The zone a relayed time is shown in. voip.ms writes voicemail and call
+# times in the account's own zone, which is this one; an SMS carries only
+# the mail's Date header, in UTC.
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo(os.environ.get("VOIPMAIL_TZ", "America/Toronto"))
+except Exception:
+    LOCAL_TZ = None
 
 
 def load_config():
@@ -117,6 +127,29 @@ def list_mail(days):
     return rows
 
 
+def local_time(raw):
+    """Any of the three ways voip.ms writes a time -> "Wed 14 Oct 2026
+    10:22" in LOCAL_TZ. A time with an offset (the SMS Date header) is
+    converted; one without (voicemail, call) is already local. Anything
+    unrecognised is passed through as written."""
+    raw = (raw or "").strip()
+    t = None
+    for f in ("%B %d, %Y at %I:%M:%S %p", "%m/%d/%y %H:%M:%S"):
+        try:
+            t = dt.datetime.strptime(raw, f)
+            break
+        except ValueError:
+            pass
+    if t is None:
+        try:
+            t = email.utils.parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return raw
+    if t.tzinfo and LOCAL_TZ:
+        t = t.astimezone(LOCAL_TZ)
+    return f"{t:%a} {t.day} {t:%b %Y %H:%M}"
+
+
 def parse(cid):
     """mail-show's rendered view -> the fields a router needs."""
     text = subprocess.run([str(MAIL / "bin" / "mail-show"), cid],
@@ -132,7 +165,7 @@ def parse(cid):
         msg["kind"] = "voicemail"
         msg["caller_name"], msg["caller"] = m.group(1), m.group(2)
         when = re.search(r"on \w+, (.+?), duration: ([\d:]+)", body)
-        msg["when"] = when.group(1) if when else ""
+        msg["when"] = local_time(when.group(1)) if when else ""
         msg["duration"] = when.group(2) if when else ""
         tr = re.search(r"\nMessage:\n(.*)", body, re.S)
         msg["text"] = tr.group(1).strip() if tr else ""
@@ -143,7 +176,8 @@ def parse(cid):
         msg["kind"] = "sms"
         msg["caller_name"] = ""
         msg["caller"] = m.group(1) if m else ""
-        msg["when"] = re.search(r"^Date:\s*(.*)$", text, re.M).group(1)
+        msg["when"] = local_time(
+            re.search(r"^Date:\s*(.*)$", text, re.M).group(1))
         msg["duration"] = ""
         msg["text"] = body
     return msg
@@ -202,7 +236,7 @@ def parse_call(body, subject):
         "kind": "call",
         "caller_name": other[0],
         "caller": re.sub(r"\D", "", other[1] or caller),
-        "when": when.group(1).strip() if when else "",
+        "when": local_time(when.group(1)) if when else "",
         "duration": (f"{int(secs.group(1)) // 60}:{int(secs.group(1)) % 60:02d}"
                      if secs else ""),
         "turns": [tuple(t) for t in turns],
