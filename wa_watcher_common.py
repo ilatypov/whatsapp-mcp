@@ -411,7 +411,7 @@ def attach_env(work_dir=None, media_jids=(), base=None):
 # describes the scripts in attachment_tools/, which any watcher may use.
 ATTACH_BIN = tool_dir("WHATSAPP_ATTACH_BIN", "~/.venvs/pdf/bin")
 ATTACH_MAKERS = ("make-chart", "make-diagram", "make-pdf", "make-morph",
-                 "make-drawing", "make-photo")
+                 "make-drawing", "make-photo", "make-scan")
 # find-eyes makes nothing -- it reads a picture already inside those same two
 # directories and prints where the faces are and what shape they are, which
 # is what make-morph's own `auto` measures for itself; running it by hand is
@@ -626,6 +626,14 @@ def authoring_instructions(work_dir=None):
         f"`redact` is the one that actually hides a number or an address, "
         f"since a light blur can be read back, and `faces` finds every face "
         f"and hides all of them. Draw, then Read the result and look at it.\n"
+        f"- `{ATTACH_BIN}/make-scan <spec.json> <name>` -- phone photos of "
+        f"paper pages (a statement, a letter, a form) made into one PDF: each "
+        f"sheet cropped out of its photo, straightened, shadows lifted, put "
+        f"on a Letter page and OCR'd so the text is searchable. The spec is "
+        f"`pages`, the photos in reading order, plus optional `size` (letter, "
+        f"a4, legal) and `lang` (eng, or eng+rus). Photos rarely arrive in "
+        f"page order, so look at each before listing them, then Read a page "
+        f"of the result to check the crop.\n"
         f"- `{ATTACH_BIN}/find-eyes <image>` -- the same measuring, printed as "
         f"JSON instead of used: a box, a score, and five landmarks per face "
         f"including right_eye and left_eye (the subject's own left and right), "

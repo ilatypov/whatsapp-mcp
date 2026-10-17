@@ -1,0 +1,77 @@
+#!/bin/sh
+''''exec "${WHATSAPP_ATTACH_PYTHON:-$HOME/.venvs/pdf/bin/python}" "$0" "$@" # '''
+# Same polyglot header as the other makers: the shell execs the virtualenv
+# that has OpenCV onto this file, Python sees a string literal.
+"""make-scan <spec.json> <output-name>
+
+Turn phone photos of paper pages -- a bank statement, a letter, a form
+somebody photographed on a table -- into one PDF: each sheet cropped out of
+its photo, straightened, the shadows lifted to white paper, put on a fixed
+page size and OCR'd so the text can be searched and copied. Pages come out
+in the order listed.
+
+The work is done by snap2pdf (~/spells/bin/snap2pdf.py, or wherever
+WHATSAPP_SNAP2PDF points); this script only checks the spec, keeps every
+input inside the sandbox and picks the output path.
+
+Spec (JSON object):
+  pages   list of photos, in page order: paths under the attachment
+          directory or the bridge's media store (files somebody sent)
+  size    letter, a4 or legal                       (default letter)
+  lang    tesseract language(s), e.g. eng or eng+rus  (default eng)
+
+Put the photos in reading order before running: they are rarely sent in
+that order, and two photos taken in the same second can arrive under one
+name, so look at each one first. Then Read a page or two of the result --
+a sheet that was cropped wrong shows at a glance.
+"""
+
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from attachkit import die, help_wanted, input_path, load_spec, output_path, report  # noqa: E402
+
+SIZES = ("letter", "a4", "legal")
+MAX_PAGES = 60
+LANG_RE = re.compile(r"^[a-z_]{3,10}(\+[a-z_]{3,10})*$")
+SNAP2PDF = os.path.expanduser(
+    os.environ.get("WHATSAPP_SNAP2PDF", "~/spells/bin/snap2pdf.py"))
+
+
+def main():
+    help_wanted()
+    if len(sys.argv) != 3:
+        die("usage: make-scan <spec.json> <output-name>")
+    spec = load_spec(sys.argv[1])
+    pages = spec.get("pages")
+    if not isinstance(pages, list) or not pages:
+        die("spec needs `pages`: the photos, in page order")
+    if len(pages) > MAX_PAGES:
+        die(f"at most {MAX_PAGES} pages in one PDF")
+    if not all(isinstance(p, str) for p in pages):
+        die("`pages` must be a list of paths")
+    photos = [input_path(p, "page photo") for p in pages]
+    size = spec.get("size", "letter")
+    if size not in SIZES:
+        die("`size` must be one of " + ", ".join(SIZES))
+    lang = spec.get("lang", "eng")
+    if not isinstance(lang, str) or not LANG_RE.match(lang):
+        die("`lang` must be tesseract language codes like eng or eng+rus")
+    if not os.path.isfile(SNAP2PDF):
+        die(f"snap2pdf not found at {SNAP2PDF}")
+
+    path = output_path(sys.argv[2], "pdf")
+    done = subprocess.run(
+        [sys.executable, "-I", SNAP2PDF, *photos, "-o", path,
+         "--size", size, "--lang", lang],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if done.returncode != 0:
+        die((done.stderr or "snap2pdf failed").strip().splitlines()[-1])
+    report(path)
+
+
+if __name__ == "__main__":
+    main()

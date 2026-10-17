@@ -77,6 +77,7 @@ chat are not the person who owns the machine.
     make-drawing <spec.json> <output-name>    # a picture drawn shape by shape
     make-photo   <spec.json> <output-name>    # a picture that already exists,
                                               # retouched, annotated or redacted
+    make-scan    <spec.json> <output-name>    # photos of paper pages, one OCR'd PDF
     find-eyes    <image> [--points] [--check <name>]   # where the faces are
     mail-attach  <sha256|cid> [output-name]   # a file out of the mail archive
 
@@ -96,7 +97,7 @@ keep the venv somewhere else.
 
     python3 -m venv ~/.venvs/pdf
     ~/.venvs/pdf/bin/python -m pip install -r attachment_tools/requirements.txt
-    for s in make-chart make-diagram make-pdf make-morph make-drawing make-photo find-eyes mail-attach; do
+    for s in make-chart make-diagram make-pdf make-morph make-drawing make-photo make-scan find-eyes mail-attach; do
         ln -sf "$PWD/attachment_tools/$s" ~/.venvs/pdf/bin/$s
     done
 
