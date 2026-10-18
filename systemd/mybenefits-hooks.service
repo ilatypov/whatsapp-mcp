@@ -1,0 +1,12 @@
+[Unit]
+Description=MyBenefits hooks: news and monthly questions in the account holder's chat
+After=whatsapp-mcp.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/whatsapp-mcp
+EnvironmentFile=%h/whatsapp-mcp/.env
+# A claude token for the summarising call and wadraft's composing pass.
+# Signs in to MyBenefits only on a notification mail, after a turn's own
+# read, or once a day -- see mybenefits_hooks.py.
+ExecStart=%h/whatsapp-mcp/systemd/with-claude-token /usr/bin/python3 %h/whatsapp-mcp/mybenefits_hooks.py run

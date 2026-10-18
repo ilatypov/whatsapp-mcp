@@ -26,6 +26,17 @@ in a different place:
      out (reply_went_out): at once on autopilot, at wadraft send in a draft
      chat. A dropped draft drops what it carried (draft_dropped).
 
+Two kinds start the other way round, from a question rather than a turn's
+proposal (mybenefits_hooks.py): the monthly offer to send the person's
+GigHound paystubs to MyBenefits (MYB_INCOME) and the monthly "were you outside
+Ontario?" declaration (MYB_DECLARE). The poller that asks queues the question
+in their chat and records it here bound to that message (ask), so it counts as
+shown when that message reaches them, exactly like a proposal. Their yes (or,
+for the declaration, their "No") is taken by the same confirm, and what it
+releases goes after the reply that took it. When the answer is no to the offer
+-- other income, or they were away -- the turn declines it instead (decline),
+which closes it and tells the owner.
+
 One JSON file of records, under the same flock-and-replace discipline as the
 draft queue (drafts.py), since the watcher and wadraft both write it. Each
 send, and each failure, is also appended to LOG_PATH, one JSON line apiece,
@@ -58,6 +69,11 @@ OUTBOX_DIR = ".outbox"
 EMAIL = "email"
 MYBENEFITS = "mybenefits"
 KINDS = (EMAIL, MYBENEFITS)
+# Asked by the hooks poller, never proposed by a turn: admit refuses them.
+MYB_INCOME = "myb_income"
+MYB_DECLARE = "myb_declare"
+ASKED = (MYB_INCOME, MYB_DECLARE)
+ID_PREFIX = {EMAIL: "e", MYBENEFITS: "m", MYB_INCOME: "i", MYB_DECLARE: "a"}
 
 PROPOSED = "proposed"    # in a reply that has not reached the chat yet
 SHOWN = "shown"          # that reply went out; waiting for their yes
@@ -70,6 +86,9 @@ OPEN = (PROPOSED, SHOWN, CONFIRMED)
 # How long a shown message stays confirmable. A yes a week later is more
 # likely about something else than about this.
 CONFIRM_WINDOW = timedelta(days=3)
+# A monthly question is answered within the month's reporting days, or not
+# at all; a yes after that is a new month's business.
+ASKED_WINDOW = timedelta(days=10)
 KEEP_CLOSED = 100
 MAX_ATTACH_BYTES = 20 * 1024 * 1024
 
@@ -186,7 +205,7 @@ def log_event(record, outcome, detail="", path=None):
 # --- the turn's side: what the wrappers write -----------------------------
 
 def new_id(kind):
-    return ("e" if kind == EMAIL else "m") + secrets.token_hex(3)
+    return ID_PREFIX.get(kind, "m") + secrets.token_hex(3)
 
 
 def outbox(work_dir):
@@ -211,6 +230,38 @@ def write_confirm(work_dir, rid):
     os.makedirs(outbox(work_dir), exist_ok=True)
     with open(os.path.join(outbox(work_dir), f"confirm-{rid}"), "w") as f:
         f.write(rid + "\n")
+
+
+def write_decline(work_dir, rid, reason):
+    if not ID_RE.fullmatch(rid or ""):
+        raise Refused(f"{rid!r} is not an id this tool handed out")
+    reason = " ".join((reason or "").split())[:300]
+    if not reason:
+        raise Refused("say in a few words why it is declined")
+    os.makedirs(outbox(work_dir), exist_ok=True)
+    with open(os.path.join(outbox(work_dir), f"decline-{rid}"), "w") as f:
+        f.write(reason + "\n")
+
+
+def take_declines(work_dir):
+    """[(id, reason)] a turn declined, those files removed; take() empties
+    the rest."""
+    box = outbox(work_dir)
+    out = []
+    try:
+        names = sorted(os.listdir(box))
+    except OSError:
+        return out
+    for name in names:
+        if name.startswith("decline-"):
+            path = os.path.join(box, name)
+            try:
+                with open(path) as f:
+                    out.append((name[len("decline-"):], f.read().strip()))
+                os.unlink(path)
+            except OSError:
+                pass
+    return out
 
 
 def clear(work_dir):
@@ -367,6 +418,26 @@ def myb_command(record, body_file, execute):
     return cmd
 
 
+def income_command(record, body_file, execute):
+    """The paystub message: new, with its files filed as income."""
+    cmd = [sys.executable, mybenefits_script(), "send", "--subject", record["subject"],
+           "--body-file", body_file, "--category", "income"]
+    for a in record.get("attachments") or ():
+        cmd += ["--attach", a]
+    if not record.get("attachments"):
+        raise Refused("no paystubs were attached at the yes, so nothing can go")
+    return cmd + ["--execute" if execute else "--dry-run"]
+
+
+def declare_command(record, body_file, execute):
+    return [sys.executable, mybenefits_script(), "declare", "--not-absent",
+            "--execute" if execute else "--dry-run"]
+
+
+COMMANDS = {EMAIL: email_command, MYBENEFITS: myb_command,
+            MYB_INCOME: income_command, MYB_DECLARE: declare_command}
+
+
 def _run(cmd_for, record, execute, runner=None):
     runner = runner or subprocess.run
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
@@ -403,7 +474,8 @@ def admit(proposal, chat_jid, chat_label, watch, grants, can_send,
     """
     kind = proposal.get("kind")
     if kind not in KINDS:
-        raise Refused(f"unknown kind {kind!r}")
+        raise Refused(f"unknown kind {kind!r}" + (" -- only the hooks poller asks that"
+                                                 if kind in ASKED else ""))
     rid = proposal.get("id") or ""
     if not ID_RE.fullmatch(rid) or get(rid, path):
         rid = new_id(kind)
@@ -462,6 +534,43 @@ def admit(proposal, chat_jid, chat_label, watch, grants, can_send,
     return record
 
 
+def ask(kind, chat_jid, chat_label, watch, draft_id, path=None, **fields):
+    """Record a question the hooks poller put in the chat as draft
+    `draft_id`: PROPOSED until that draft reaches them (reply_went_out),
+    then SHOWN and open to their answer. Replaces an open one of the same
+    kind for the same person."""
+    if kind not in ASKED:
+        raise Refused(f"{kind!r} is not a question the poller asks")
+    record = dict(fields, id=new_id(kind), kind=kind, chat_jid=chat_jid,
+                  chat_label=chat_label, watch=watch, created=_now(),
+                  status=PROPOSED, shown_by=draft_id, account=MYBENEFITS,
+                  to=["MyBenefits"])
+    record.setdefault("body", "")
+    target = Path(path) if path else store_path()
+    with _locked(target):
+        data = _read(target)
+        for r in data["records"]:
+            if (r.get("watch") == watch and r.get("kind") == kind
+                    and r.get("status") in (PROPOSED, SHOWN)):
+                r.update(status=DROPPED, drop_reason=f"replaced by {record['id']}",
+                         updated=_now())
+        data["records"].append(record)
+        _write(target, data)
+    return record
+
+
+def decline(rid, watch, trigger_ts, reason, path=None):
+    """Close an asked record on the person's answer that it must not go
+    (other income, they were away); returns it for the owner's notice."""
+    r = confirm(rid, watch, trigger_ts, path)
+    if r.get("kind") not in ASKED:
+        raise Refused(f"{rid} is not a question; leave it unconfirmed instead")
+    [r] = _update(path, lambda x: x.get("id") == rid, status=DROPPED,
+                  drop_reason=f"declined: {reason}") or [r]
+    log_event(r, "declined", reason, path)
+    return r
+
+
 def confirm(rid, watch, trigger_ts, path=None, now=None):
     """Accept the person's yes for record `rid`, or raise Refused. The yes
     must answer a message sent after the record was shown to them."""
@@ -475,7 +584,8 @@ def confirm(rid, watch, trigger_ts, path=None, now=None):
     shown, said = _when(r.get("shown_at")), _when(trigger_ts)
     if not shown or not said or said <= shown:
         raise Refused(f"{rid} was shown after the message being answered")
-    if (now or datetime.now(timezone.utc)) - shown > CONFIRM_WINDOW:
+    window = ASKED_WINDOW if r.get("kind") in ASKED else CONFIRM_WINDOW
+    if (now or datetime.now(timezone.utc)) - shown > window:
         raise Refused(f"{rid} was shown too long ago; propose it again")
     return r
 
@@ -500,7 +610,7 @@ def waiting(watch, path=None):
 
 def send(record, path=None, runner=None):
     """Send one confirmed record now. Returns (ok, line for the owner)."""
-    cmd_for = email_command if record["kind"] == EMAIL else myb_command
+    cmd_for = COMMANDS[record["kind"]]
     try:
         result = _run(cmd_for, record, True, runner)
         out = (result.stdout or "") + (result.stderr or "")
@@ -600,6 +710,12 @@ def not_sent(lang="en"):
 
 def describe(record):
     """One line, for logs and the owner."""
+    if record.get("kind") == MYB_INCOME:
+        return (f"MyBenefits paystub message {record.get('id')}: {record.get('subject') or ''}"
+                + (f" ({len(record['attachments'])} file(s))" if record.get("attachments") else ""))
+    if record.get("kind") == MYB_DECLARE:
+        return (f"MyBenefits declaration {record.get('id')} for "
+                f"{record.get('period') or '?'}: nobody outside Ontario")
     if record.get("kind") == EMAIL:
         return (f"email {record.get('id')} from {record.get('from_addr') or record.get('account')} "
                 f"to {', '.join(record.get('to') or [])}: {record.get('subject') or ''}")
@@ -617,7 +733,28 @@ def pending_note(watch, tools, path=None):
         return ""
     lines = []
     for r in rows:
-        if r["status"] == SHOWN and r["kind"] in tools:
+        if r["status"] == SHOWN and r["kind"] in ASKED and r["kind"] in tools:
+            run = tools[r["kind"]]
+            if r["kind"] == MYB_INCOME:
+                lines.append(
+                    f"- {r['id']}: they were asked (at {r.get('shown_at')}) whether to send "
+                    f"their GigHound paystubs of the last 30 days from their shared Gmail to "
+                    f"MyBenefits. Only a clear yes to that is a yes: then run `{run} confirm "
+                    f"{r['id']}` and say in one line that it goes now. If they say they had "
+                    f"other income, or no, run `{run} decline {r['id']} <their reason in a "
+                    f"few words>` and tell them in one line that nothing was sent. A bare "
+                    f"\"no\" in answer to both questions at once answers the Ontario one "
+                    f"only. Otherwise leave it.")
+            else:
+                lines.append(
+                    f"- {r['id']}: they were asked (at {r.get('shown_at')}) whether they were "
+                    f"outside Ontario in {r.get('period_name') or r.get('period')}, and to "
+                    f"write \"No\" if not. If they say no (not away), run `{run} confirm "
+                    f"{r['id']}` and say in one line it is answered. If they say they were "
+                    f"away, or it is unclear, run `{run} decline {r['id']} <what they said>` "
+                    f"and tell them in one line that the owner will look at it. Otherwise "
+                    f"leave it.")
+        elif r["status"] == SHOWN and r["kind"] in tools:
             lines.append(f"- {describe(r)} -- shown to them at {r.get('shown_at')}, waiting "
                          f"for their yes. If their new message clearly says to send it as "
                          f"it is, run `{tools[r['kind']].format(account=r.get('account'))} "
@@ -625,7 +762,7 @@ def pending_note(watch, tools, path=None):
                          f"on its way; if they want it changed, propose the changed one "
                          f"instead (it replaces this); otherwise leave it.")
         elif r["status"] == PROPOSED:
-            lines.append(f"- {describe(r)} -- written, but the reply showing it has not "
+            lines.append(f"- {describe(r)} -- written, but the message showing it has not "
                          f"reached them yet, so it cannot be confirmed.")
         elif r["status"] == CONFIRMED:
             lines.append(f"- {describe(r)} -- confirmed; it goes with the reply that "

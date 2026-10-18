@@ -13,6 +13,9 @@
     chat-benefits send --reply <conversation> --body-file F
                                           propose a reply on that conversation
     chat-benefits confirm <id>            the person said yes to <id>
+    chat-benefits decline <id> REASON...  they answered no to a question <id>
+                                          the hooks poller asked (other
+                                          income, they were away)
 
 The account is whichever one ~/.config/kr/env signs ~/spells/bin/mybenefits.py
 in as (MYB_LOGIN); the "mybenefits" grant (wa_watcher_common.GRANT_TOOLS) goes
@@ -23,7 +26,12 @@ attempt or two, which kr guards with a strike file nobody here may clear.
 
 `send` only proposes, as chat-mail's email does: the watcher shows the
 person the whole message with the reply and sends it only after their yes in
-a later message (`confirm`); see chat_outbox.py.
+a later message (`confirm`); see chat_outbox.py. The monthly questions
+(paystubs, the Ontario declaration) come from mybenefits_hooks.py and are
+answered the same way, or declined.
+
+Every read is noted for that poller (mybenefits_hooks.turn_reads_path), so
+what a turn has just read and told the person about is not told again.
 """
 
 import json
@@ -140,6 +148,29 @@ def propose(args, wd=None, run=subprocess.run):
     return 0
 
 
+def note_read(sub):
+    """Best effort: a read is a hint for the poller, never a reason to fail."""
+    try:
+        import mybenefits_hooks
+        path = mybenefits_hooks.turn_reads_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        from datetime import datetime, timezone
+        with open(path, "a") as f:
+            f.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                "cmd": sub}) + "\n")
+    except Exception:
+        pass
+
+
+def decline(args, wd=None):
+    if len(args) < 2:
+        raise Refused("decline takes the id, then their reason in a few words")
+    chat_outbox.write_decline(wd or work_dir(), args[0], " ".join(args[1:]))
+    print(f"Noted: {args[0]} will not go, and the owner is told why. Tell them in "
+          f"one line that nothing was sent.")
+    return 0
+
+
 def confirm(args, wd=None):
     if len(args) != 1:
         raise Refused("confirm takes the id the proposal printed")
@@ -161,17 +192,21 @@ def main(argv=None):
             return propose(args)
         if sub == "confirm":
             return confirm(args)
+        if sub == "decline":
+            return decline(args)
         if sub == "letter":
+            note_read(sub)
             return letter(args)
         if sub in READS or sub == "messages":
             cmd = read_cmd(sub, args)
         else:
             raise Refused(f"no subcommand {sub!r} -- updates, messages, thread, "
                           f"letters, letter, applications, declarations, whoami, "
-                          f"send or confirm")
+                          f"send, confirm or decline")
     except Refused as e:
         print(f"chat-benefits: {e}", file=sys.stderr)
         return 2
+    note_read(sub)
     os.execv(sys.executable, cmd)
 
 

@@ -41,7 +41,8 @@ systemctl --user enable whatsapp-mcp.service "${WATCHERS[@]}" whatsapp-logs.serv
 # it at boot and never again, which is the opposite of what it is for. The
 # exception is voipmail.service, whose [Install] hangs it off mail-sync.service
 # so it runs after every sync, not at boot.
-systemctl --user enable whatsapp-auth-check.timer transit-gtfs.timer via-rail.timer voipmail.service
+systemctl --user enable whatsapp-auth-check.timer transit-gtfs.timer via-rail.timer \
+  mybenefits-hooks.timer voipmail.service
 # Retirement is asserted, not assumed: an earlier install may have enabled the
 # unit before it was retired, and that symlink would start it at login.
 for u in "${RETIRED[@]:-}"; do

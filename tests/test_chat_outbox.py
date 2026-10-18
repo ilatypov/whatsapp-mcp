@@ -519,7 +519,7 @@ class MyBenefitsDryRunTests(unittest.TestCase):
         body = Path(tempfile.mkdtemp()) / "body.txt"
         body.write_text("Thank you for the letter.\nPat")
         args = unittest.mock.Mock(subject=None, reply="conv1", body_file=str(body),
-                                  execute=False, force=False, verbose=False)
+                                  attach=[], execute=False, force=False, verbose=False)
         out = io.StringIO()
         with unittest.mock.patch.object(self.M, "connect", lambda **kw: m), \
                 unittest.mock.patch.object(self.M, "inbox",

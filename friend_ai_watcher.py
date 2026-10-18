@@ -2168,7 +2168,20 @@ def outbox_tools(chat):
         tools[chat_outbox.EMAIL] = f"{CHAT_MAIL} {{account}}"
     if "mybenefits" in chat.grants:
         tools[chat_outbox.MYBENEFITS] = CHAT_BENEFITS
+        for kind in chat_outbox.ASKED:
+            tools[kind] = CHAT_BENEFITS
     return tools
+
+
+class Held(str):
+    """An outbox problem the person is told about in a line of its own
+    (`key` into mybenefits_hooks.QUESTIONS, or "" for nothing), rather than
+    the plain "nothing was sent"."""
+
+    def __new__(cls, text, key=""):
+        obj = super().__new__(cls, text)
+        obj.key = key
+        return obj
 
 
 def settle_outbox(chat, space, trigger_ts):
@@ -2178,9 +2191,10 @@ def settle_outbox(chat, space, trigger_ts):
     message."""
     if not space:
         return [], [], []
+    declines = chat_outbox.take_declines(space.dir)
     proposals, confirms = chat_outbox.take(space.dir)
     admitted, confirmed, problems = [], [], []
-    if not proposals and not confirms:
+    if not proposals and not confirms and not declines:
         return admitted, confirmed, problems
     watch = brief_key(chat)
     lane = lane_for(chat)
@@ -2194,11 +2208,29 @@ def settle_outbox(chat, space, trigger_ts):
                 case_globs=chat.case_files))
         except chat_outbox.Refused as e:
             problems.append(f"proposal refused: {e}")
+    import mybenefits_hooks
     for rid in confirms[:1]:
         try:
-            confirmed.append(chat_outbox.confirm(rid, watch, trigger_ts))
+            record = chat_outbox.confirm(rid, watch, trigger_ts)
+            # The paystubs are gathered at the yes, not at the asking: the
+            # 30 days are the ones before the yes. A set that must not go
+            # is held here, before the reply, so the reply can say so.
+            if record.get("kind") in chat_outbox.ASKED:
+                record = mybenefits_hooks.take_answer(record, chat)
+            confirmed.append(record)
+        except mybenefits_hooks.Refused as e:
+            problems.append(Held(f"the paystubs ({rid}) were not sent: {e}", e.line))
         except chat_outbox.Refused as e:
             problems.append(f"confirm {rid} refused: {e}")
+    # Their no to a question (other income, they were away): closed, and the
+    # owner told; the turn has already said nothing went.
+    for rid, reason in declines[:2]:
+        try:
+            record = chat_outbox.decline(rid, watch, trigger_ts, reason)
+            problems.append(Held(f"{chat_outbox.describe(record)} not sent, on their "
+                                 f"answer: {reason}"))
+        except chat_outbox.Refused as e:
+            problems.append(f"decline {rid} refused: {e}")
     for line in problems:
         log(f"Outbox for {chat.label}: {line}")
     return admitted, confirmed, problems
@@ -2208,8 +2240,11 @@ def outbox_text(answer, admitted, problems, lang):
     """The reply with what the person must see appended: the whole of a
     proposed message, and a plain "nothing was sent" when the turn tried
     something the watcher would not take."""
+    import mybenefits_hooks
     extra = [chat_outbox.preview(r, lang) for r in admitted]
-    if problems and not admitted:
+    held = [p for p in problems if isinstance(p, Held)]
+    extra += [mybenefits_hooks.answer_line(p.key, lang) for p in held if p.key]
+    if len(held) < len(problems) and not admitted:
         extra.append(chat_outbox.not_sent(lang))
     return "\n\n".join([answer] + extra) if extra else answer
 
