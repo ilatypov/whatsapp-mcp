@@ -17,6 +17,8 @@ One JSON file, a list of records, newest last:
     reply_to    the message id to quote-reply, when quoting makes sense
     trigger     what was said that produced this, for the owner's glance
     stateless   written outside the chat's live session, by hand
+    outbox      ids of the email/MyBenefits messages it shows or carries
+                (chat_outbox.py; sent right after it, never before)
     status      pending | sent | dropped
 
 Sent and dropped records stay for a while rather than being deleted, so
@@ -310,5 +312,6 @@ def summarize(record, width=160):
     if len(text) > width:
         text = text[: width - 1] + "…"
     mark = {PENDING: "·", SENT: "✓", DROPPED: "✗"}.get(record.get("status"), "?")
-    extra = " +file" if record.get("attachment") else ""
+    extra = (" +file" if record.get("attachment") else "") + (
+        " +outbox" if record.get("outbox") else "")
     return f"{mark} {record.get('id')}  {record.get('chat_label')}{extra}: {text}"

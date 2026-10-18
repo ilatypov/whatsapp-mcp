@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""One person's MyBenefits account, for the watcher of that person's chat.
+
+    chat-benefits updates                 what the dashboard would put a dot on
+    chat-benefits messages                the message centre, newest thread first
+      --since YYYY-MM-DD  -n N  --lines N  --all
+    chat-benefits thread <conversation>   one conversation in full
+    chat-benefits letters                 the letters list, newest first
+    chat-benefits letter <id>             that letter's PDF, into the workspace
+    chat-benefits applications | declarations | whoami
+    chat-benefits send --subject S --body-file F
+                                          propose a new message to the caseworker
+    chat-benefits send --reply <conversation> --body-file F
+                                          propose a reply on that conversation
+    chat-benefits confirm <id>            the person said yes to <id>
+
+The account is whichever one ~/.config/kr/env signs ~/spells/bin/mybenefits.py
+in as (MYB_LOGIN); the "mybenefits" grant (wa_watcher_common.GRANT_TOOLS) goes
+only on the chat of the person that account is. Everything is checked rather
+than passed along: `raw` is not here, and neither is --force, which would
+spend a fresh sign-in -- and the sign-in locks the account after a failed
+attempt or two, which kr guards with a strike file nobody here may clear.
+
+`send` only proposes, as chat-mail's email does: the watcher shows the
+person the whole message with the reply and sends it only after their yes in
+a later message (`confirm`); see chat_outbox.py.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, PROJECT_DIR)
+import chat_outbox  # noqa: E402
+
+Refused = chat_outbox.Refused
+
+READS = {"updates": 0, "letters": 0, "applications": 0, "declarations": 0,
+         "whoami": 0, "thread": 1}
+MESSAGE_OPTS = {"--since": True, "-n": True, "--lines": True, "--all": False}
+
+
+def script():
+    return chat_outbox.mybenefits_script()
+
+
+def work_dir():
+    sys.path.insert(0, os.path.join(PROJECT_DIR, "attachment_tools"))
+    import attachkit
+    return attachkit.WORK_DIR
+
+
+def read_cmd(sub, args):
+    if sub == "messages":
+        out, i = [], 0
+        while i < len(args):
+            a = args[i]
+            if a not in MESSAGE_OPTS:
+                raise Refused(f"messages does not take {a!r} -- only "
+                              f"{', '.join(MESSAGE_OPTS)}")
+            out.append(a)
+            if MESSAGE_OPTS[a]:
+                i += 1
+                if i >= len(args) or args[i].startswith("-"):
+                    raise Refused(f"{a} needs a value")
+                out.append(args[i])
+            i += 1
+        return [sys.executable, script(), "messages"] + out
+    want = READS[sub]
+    if len(args) != want or any(a.startswith("-") for a in args):
+        raise Refused(f"{sub} takes {'one conversation id' if want else 'nothing'}")
+    return [sys.executable, script(), sub] + args
+
+
+def letter(args, wd=None):
+    if len(args) != 1 or args[0].startswith("-"):
+        raise Refused("letter takes one letter id, as `letters` prints it")
+    sys.path.insert(0, os.path.join(PROJECT_DIR, "attachment_tools"))
+    import attachkit
+    path = attachkit.output_path(f"mybenefits-letter-{args[0]}", "pdf")
+    rc = subprocess.call([sys.executable, script(), "letter", args[0], "-o", path])
+    if rc == 0:
+        attachkit.report(path)
+    return rc
+
+
+def thread_subject(conversation, run=subprocess.run):
+    r = run([sys.executable, script(), "--json", "thread", conversation],
+            capture_output=True, text=True, timeout=300)
+    try:
+        rows = json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        rows = None
+    if not rows:
+        raise Refused(f"could not read conversation {conversation}: "
+                      + ((r.stderr or "").strip()[-200:] or "no messages"))
+    return max(rows, key=lambda x: x.get("created") or "").get("subject") or ""
+
+
+def parse_send(args):
+    fields = {"subject": "", "conversation": "", "body": None}
+    i = 0
+    while i < len(args):
+        name, eq, value = args[i].partition("=")
+        if name not in ("--subject", "--reply", "--body-file"):
+            raise Refused(f"send does not take {args[i]!r} -- only --subject, "
+                          f"--reply and --body-file")
+        if not eq:
+            i += 1
+            if i >= len(args):
+                raise Refused(f"{name} needs a value")
+            value = args[i]
+        if name == "--body-file":
+            try:
+                with open(value, encoding="utf-8") as f:
+                    fields["body"] = f.read()
+            except OSError as e:
+                raise Refused(f"cannot read {value}: {e.strerror}")
+        else:
+            fields["subject" if name == "--subject" else "conversation"] = value
+        i += 1
+    if fields["body"] is None:
+        raise Refused("the text goes in --body-file FILE (write it into your workspace first)")
+    return fields
+
+
+def propose(args, wd=None, run=subprocess.run):
+    fields = parse_send(args)
+    proposal = dict(fields, kind=chat_outbox.MYBENEFITS)
+    chat_outbox.check_myb_fields(proposal)
+    if fields["conversation"]:
+        proposal["thread_subject"] = thread_subject(fields["conversation"], run)
+    rid = chat_outbox.write_proposal(wd or work_dir(), proposal)
+    print(f"Proposed as {rid}. Nothing is sent. The watcher puts the whole message "
+          f"at the end of your reply, so do not repeat it: say what it is and ask "
+          f"whether to send it. It goes only if they say yes in a later message "
+          f"and you then run `chat-benefits confirm {rid}`.")
+    return 0
+
+
+def confirm(args, wd=None):
+    if len(args) != 1:
+        raise Refused("confirm takes the id the proposal printed")
+    chat_outbox.write_confirm(wd or work_dir(), args[0])
+    print(f"Noted. If {args[0]} is the message they were shown, it goes out right "
+          f"after your reply; the watcher checks that first and adds a line if it "
+          f"did not take it.")
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    sub, args = argv[0], argv[1:]
+    try:
+        if sub == "send":
+            return propose(args)
+        if sub == "confirm":
+            return confirm(args)
+        if sub == "letter":
+            return letter(args)
+        if sub in READS or sub == "messages":
+            cmd = read_cmd(sub, args)
+        else:
+            raise Refused(f"no subcommand {sub!r} -- updates, messages, thread, "
+                          f"letters, letter, applications, declarations, whoami, "
+                          f"send or confirm")
+    except Refused as e:
+        print(f"chat-benefits: {e}", file=sys.stderr)
+        return 2
+    os.execv(sys.executable, cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

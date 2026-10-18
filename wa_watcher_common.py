@@ -885,6 +885,11 @@ GRANT_TOOLS = {
     # Searching a chat's own history further back than a watcher's poll
     # window, via lookup_messages.py.
     "history": [f"Bash(python3 {LOOKUP_SCRIPT} *)"],
+    # One person's MyBenefits account, read and written through
+    # bin/chat-benefits, which pins it and refuses `raw` and --force. Only
+    # ever on the chat of the person ~/.config/kr/env signs in as -- the
+    # account is not a parameter, because there is exactly one.
+    "mybenefits": [f"Bash({os.path.join(PROJECT_DIR, 'bin', 'chat-benefits')} *)"],
     # No tool string at all: a policy flag, not a grant of anything a model
     # can call. It means this chat may send a file straight with ATTACH:
     # rather than only ever offering it with FILE: for the owner to attach
@@ -904,6 +909,7 @@ GRANT_TOOLS = {
 # script refuses anything after it that would reach another box (see its
 # own help). The owner's archive is "mail" above and is not reachable this way.
 CHAT_MAIL = os.path.join(PROJECT_DIR, "bin", "chat-mail")
+CHAT_BENEFITS = os.path.join(PROJECT_DIR, "bin", "chat-benefits")
 MAILBOX_GRANT = "mailbox"
 
 
@@ -916,15 +922,58 @@ def mailbox_accounts():
     that is missing or will not load leaves nothing grantable, which makes
     every "mailbox:" grant fail loudly as unknown rather than half-work.
     """
+    module = _mail_config()
+    return tuple(module.REMOTE_ACCOUNTS) if module else ()
+
+
+def _mail_config():
     import importlib.util
     path = os.path.join(os.path.dirname(MAIL_BIN), "lib", "config.py")
     try:
         spec = importlib.util.spec_from_file_location("mail_store_config", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        return tuple(module.REMOTE_ACCOUNTS)
+        return module
     except Exception:
-        return ()
+        return None
+
+
+KR_ENV = os.path.expanduser(os.environ.get("KR_VARS") or "~/.config/kr/env")
+
+
+def mybenefits_box():
+    """The mailbox account whose address MyBenefits signs in as (MYB_LOGIN
+    in kr's own env file), or None. A "mybenefits" grant is honoured only on
+    a chat that also holds that box: the account is that person's, and the
+    grant must not wander onto anybody else's chat by a roster slip."""
+    try:
+        with open(KR_ENV) as f:
+            login = next((line.split("=", 1)[1].strip().strip("'\"")
+                          for line in f if line.startswith("MYB_LOGIN=")), "")
+    except OSError:
+        return None
+    module = _mail_config()
+    if not login or not module:
+        return None
+    for acct in module.REMOTE_ACCOUNTS:
+        try:
+            if (module.load_account(acct).get("user") or "").lower() == login.lower():
+                return acct
+        except Exception:
+            continue
+    return None
+
+
+def mailbox_can_send(acct):
+    """Whether the mail store will send from `acct`. mail-send refuses an
+    account whose Sent-folder behaviour has not been measured (bin/
+    mail-testsend), so a box like that is offered for reading only -- a turn
+    told it can send would promise an email that then never goes."""
+    module = _mail_config()
+    try:
+        return bool(module) and module.autosaves_sent(acct) is True
+    except Exception:
+        return False
 
 
 def mailbox_grant(name):
@@ -1065,9 +1114,67 @@ MAILBOX_NOTE = (
     "writes the Nth one into your workspace and prints its path. Use those "
     "and nothing else for mail -- the search output mentions bin/mail-show, "
     "which is not yours to run. This mailbox and no other: you cannot open "
-    "anyone else's mail, and you cannot send, reply to, flag or delete "
-    "anything in it, only read. Answer what they asked and quote only the "
-    "part that answers it, not a tour of everything in the box."
+    "anyone else's mail, or flag, move or delete anything in it. Answer what "
+    "they asked and quote only the part that answers it, not a tour of "
+    "everything in the box."
+)
+
+# Added to MAILBOX_NOTE for a box the mail store can send from (see
+# mailbox_can_send); the other gets MAILBOX_READ_ONLY. The confirm-then-send
+# rule is chat_outbox.py's, and is enforced there whatever this says.
+MAILBOX_SEND_NOTE = (
+    " You can also write email from this box for them, new mail or a reply "
+    "to a letter in it, but only when they ask you to. Write it in plain, "
+    "simple language in their own voice, as them, and end it with their "
+    "name followed by (AI-drafted) on the last line, which is how mail from "
+    "this box is signed. Put the text in a file in your workspace, then "
+    "`{chat_mail} {acct} email --to ADDR --subject 'SUBJECT' --body-file "
+    "FILE` for a new one (--cc ADDR and --attach FILE as needed, both "
+    "repeatable), or `{chat_mail} {acct} reply {acct}:<uid> --body-file FILE` "
+    "to answer that letter (--reply-all to keep its other recipients). A "
+    "file to attach must be theirs: one sent in this chat, one made for it, "
+    "a letter's attachment you fetched, or one of their own case files. "
+    "That only proposes it: the watcher adds the whole email to the end of "
+    "your reply for them to check, so in your reply just say what it is and "
+    "ask if it should go. It is sent only when they say yes in a later "
+    "message and you then run `{chat_mail} {acct} confirm <id>` with the id "
+    "it printed; never confirm in the same reply that proposes it, and "
+    "never send anything they did not ask for. You cannot send from any "
+    "other address."
+)
+MAILBOX_READ_ONLY = (
+    " You can only read it: email cannot be sent from this box yet, so if "
+    "they want something sent, say that {owner} will have to do it."
+)
+
+# The "mybenefits" grant's paragraph. Long because the account is the
+# person's case with the province: what may be repeated out of it, and what
+# may be sent into it, both need saying.
+MYBENEFITS_NOTE = (
+    "You can also reach their MyBenefits account, the Ontario site where "
+    "their ODSP or Ontario Works caseworker writes to them and posts "
+    "letters. `{chat_benefits} updates` says what is waiting (unread "
+    "messages, unopened letters, documents asked for, a declaration due); "
+    "`{chat_benefits} messages` lists the message centre, newest first, "
+    "with each conversation's id, and `{chat_benefits} thread <id>` prints "
+    "one conversation in full; `{chat_benefits} letters` lists the letters "
+    "and `{chat_benefits} letter <id>` fetches one as a PDF into your "
+    "workspace; `{chat_benefits} applications`, `declarations` and "
+    "`whoami` read the rest. Use those whenever their question is about "
+    "their benefits case. You can also write to their caseworker, only "
+    "when they ask: a reply on a conversation with `{chat_benefits} send "
+    "--reply <id> --body-file FILE`, or a new message with `{chat_benefits} "
+    "send --subject 'SUBJECT' --body-file FILE`. Write it in English, in "
+    "plain simple language, in their voice, signed with their name; the "
+    "subject may hold only Latin letters, digits and spaces, at most 40 "
+    "characters, and the text at most 2000. No files can go this way. That "
+    "only proposes it, exactly like an email: the watcher adds the whole "
+    "message to your reply for them to check, so just ask if it should go; "
+    "it is sent only when they say yes in a later message and you then run "
+    "`{chat_benefits} confirm <id>`. Signing in can fail and the account "
+    "locks after repeated failures, so if a command says the sign-in "
+    "failed or is not being attempted, do not try again: tell them {owner} "
+    "will look at it."
 )
 
 
@@ -1105,9 +1212,13 @@ def grant_notes(names, **fields):
         for name in GRANT_TOOLS
         if name in wanted and name in GRANT_NOTES
     ] + [
-        MAILBOX_NOTE.format(**{**fields, "acct": acct, "chat_mail": CHAT_MAIL})
+        (MAILBOX_NOTE + (MAILBOX_SEND_NOTE if mailbox_can_send(acct)
+                         else MAILBOX_READ_ONLY)).format(
+            **{"owner": "the owner", **fields, "acct": acct, "chat_mail": CHAT_MAIL})
         for acct in sorted(boxes)
-    ]
+    ] + ([MYBENEFITS_NOTE.format(**{"owner": "the owner", **fields,
+                                    "chat_benefits": CHAT_BENEFITS})]
+         if "mybenefits" in wanted else [])
     return "\n\n".join(paragraphs)
 
 

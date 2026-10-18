@@ -8,6 +8,12 @@
     chat-mail <acct> attach <acct>:<uid>  write its attachments to the workspace
       --list                              only say what it holds
       N                                   only the Nth attachment
+    chat-mail <acct> email --to ADDR --subject S --body-file F
+      [--to ADDR ...] [--cc ADDR ...] [--attach FILE ...]
+                                          propose a new email from this box
+    chat-mail <acct> reply <acct>:<uid> --body-file F [--reply-all]
+      [--attach FILE ...]                 propose a reply to that letter
+    chat-mail <acct> confirm <id>         the person said yes to <id>
 
 The account comes first and is the whole point: a chat's allowlist names
 `chat-mail <acct> *`, so a turn can only ever reach the one mailbox its chat
@@ -26,8 +32,13 @@ owner's archive), and the words go across after "--" so none of them can be
 read as an option. A word with a single leading dash stays a word: that is
 Gmail's own syntax for leaving something out.
 
-Nothing here can send, reply, flag, move or delete mail. The search and the
-fetch open the folder read-only and every fetch peeks.
+Nothing here can send mail, flag, move or delete it. The search and the
+fetch open the folder read-only and every fetch peeks. `email` and `reply`
+only propose: they check the fields and leave the proposal in the turn's
+workspace for the watcher, which shows the person the whole message with the
+reply and sends it from this box only after their yes in a later message
+(`confirm`) -- see chat_outbox.py for the whole of that rule. A proposal names
+no account of its own; the one it goes from is the one pinned here.
 """
 
 import os
@@ -41,8 +52,10 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
 
 
-class Refused(Exception):
-    pass
+sys.path.insert(0, PROJECT_DIR)
+import chat_outbox  # noqa: E402
+
+Refused = chat_outbox.Refused
 
 
 def remote_accounts():
@@ -121,6 +134,106 @@ def parse_attach(acct, args):
     return uid, list_only, index
 
 
+def can_send(acct):
+    """Whether the mail store will send from `acct`: mail-send refuses an
+    account whose Sent behaviour has not been measured."""
+    sys.path.insert(0, MAIL_ROOT)
+    from lib import config
+    return config.autosaves_sent(acct) is True
+
+
+def parse_compose(args, reply):
+    """The proposal fields of `email` or `reply`, or Refused. Only these
+    options exist; anything else starting with "--" -- an --account, a
+    --from, an --execute -- is refused rather than passed anywhere."""
+    takes = {"--body-file", "--body", "--attach"} | (
+        set() if reply else {"--to", "--cc", "--subject"})
+    flags = {"--reply-all"} if reply else set()
+    fields = {"to": [], "cc": [], "attachments": [], "body": None, "subject": ""}
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        name, eq, value = a.partition("=")
+        if name in flags and not eq:
+            fields["reply_all"] = True
+        elif name in takes:
+            if not eq:
+                i += 1
+                if i >= len(args):
+                    raise Refused(f"{name} needs a value")
+                value = args[i]
+            if name == "--to":
+                fields["to"].append(value)
+            elif name == "--cc":
+                fields["cc"].append(value)
+            elif name == "--attach":
+                fields["attachments"].append(os.path.abspath(value))
+            elif name == "--subject":
+                fields["subject"] = value
+            elif name == "--body":
+                fields["body"] = value
+            else:
+                try:
+                    with open(value, encoding="utf-8") as f:
+                        fields["body"] = f.read()
+                except OSError as e:
+                    raise Refused(f"cannot read {value}: {e.strerror}")
+        elif a.startswith("-") and len(a) > 1:
+            raise Refused(f"{'reply' if reply else 'email'} does not take {name}")
+        else:
+            rest.append(a)
+        i += 1
+    if fields["body"] is None:
+        raise Refused("the text goes in --body-file FILE (write it into your workspace first)")
+    for f in fields["attachments"]:
+        if not os.path.isfile(f):
+            raise Refused(f"{f} is not a file")
+    return fields, rest
+
+
+def propose(acct, args, reply, work_dir=None):
+    if not can_send(acct):
+        raise Refused(f"the {acct} mailbox cannot send yet -- tell them {acct} "
+                      f"can only be read for now")
+    fields, rest = parse_compose(args, reply)
+    if reply:
+        if len(rest) != 1:
+            raise Refused("reply takes one ref, the <acct>:<uid> search printed")
+        check_ref(acct, rest[0])
+        fields["ref"] = rest[0]
+        fields.pop("to"), fields.pop("cc"), fields.pop("subject")
+    elif rest:
+        raise Refused(f"email takes no bare words ({rest[0]!r}) -- quote the subject")
+    proposal = dict(fields, kind=chat_outbox.EMAIL, account=acct)
+    chat_outbox.check_email_fields(proposal)
+    if work_dir is None:
+        sys.path.insert(0, os.path.join(PROJECT_DIR, "attachment_tools"))
+        import attachkit
+        work_dir = attachkit.WORK_DIR
+    rid = chat_outbox.write_proposal(work_dir, proposal)
+    print(f"Proposed as {rid}. Nothing is sent. The watcher puts the whole email "
+          f"(from, to, subject, text, files) at the end of your reply, so do not "
+          f"repeat it: say what it is and ask whether to send it. It goes only if "
+          f"they say yes in a later message and you then run "
+          f"`chat-mail {acct} confirm {rid}`.")
+    return 0
+
+
+def confirm(acct, args, work_dir=None):
+    if len(args) != 1:
+        raise Refused("confirm takes the id the proposal printed")
+    if work_dir is None:
+        sys.path.insert(0, os.path.join(PROJECT_DIR, "attachment_tools"))
+        import attachkit
+        work_dir = attachkit.WORK_DIR
+    chat_outbox.write_confirm(work_dir, args[0])
+    print(f"Noted. If {args[0]} is the email they were shown, it goes out right "
+          f"after your reply; the watcher checks that first and adds a line if it "
+          f"did not take it.")
+    return 0
+
+
 def attachments(msg):
     return [p for p in msg.iter_attachments() if not p.is_multipart()]
 
@@ -174,8 +287,13 @@ def main(argv=None):
             cmd = show_cmd(acct, args)
         elif sub == "attach":
             return run_attach(acct, *parse_attach(acct, args))
+        elif sub in ("email", "reply"):
+            return propose(acct, args, reply=sub == "reply")
+        elif sub == "confirm":
+            return confirm(acct, args)
         else:
-            raise Refused(f"no subcommand {sub!r} -- search, show or attach")
+            raise Refused(f"no subcommand {sub!r} -- search, show, attach, "
+                          f"email, reply or confirm")
     except Refused as e:
         print(f"chat-mail: {e}", file=sys.stderr)
         return 2

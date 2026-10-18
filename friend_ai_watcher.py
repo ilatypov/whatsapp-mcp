@@ -37,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 
 import auth_alert
 import chat_brief
+import chat_outbox
 import drafts
 import file_offers
 import friends
@@ -45,6 +46,8 @@ import usage_budget
 from friends import is_ai_message, load_roster
 from wa_watcher_common import (
     PROJECT_DIR,
+    CHAT_BENEFITS,
+    CHAT_MAIL,
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
     AUTHORING_INSTRUCTIONS,
@@ -67,6 +70,7 @@ from wa_watcher_common import (
     authoring_instructions,
     authoring_tools,
     chat_attach_dir,
+    mailbox_can_send,
     count_history_since,
     describe_media,
     media_descriptions,
@@ -1397,6 +1401,14 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
         quoted_note=quoted_note,
     )
 
+    # An email or MyBenefits message already shown to this person and
+    # waiting on their yes is news to every turn, resumed or not: the yes is
+    # what the turn has to recognise. See chat_outbox.
+    waiting_note = chat_outbox.pending_note(brief_key(chat), outbox_tools(chat))
+    if waiting_note:
+        full_prompt += "\n" + waiting_note
+        followup_prompt += "\n" + waiting_note
+
     # Somewhere for the turn to narrate itself while it runs -- None when
     # this chat answers unattended. See watcher_progress.
     on_tool = watcher_progress(chat.label, watched=not autopilot) \
@@ -1422,6 +1434,10 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
             write_dirs=writable)
         if resume:
             cmd += ["--resume", resume]
+        if space:
+            # Whatever an earlier turn proposed or confirmed and nobody took
+            # in is not this turn's to inherit.
+            chat_outbox.clear(space.dir)
         try:
             # The prompt carries the chat's own words and its briefing, so it
             # goes in on stdin rather than into `ps`.
@@ -1767,6 +1783,8 @@ def answer_message(roster, chat, target, instruction="", space=None):
                              "is offered, `wadraft offers`"), offered
     lang = chat.language(language_samples(
         chat, extra=[answer, target.get("text") or ""]))
+    admitted, confirmed, problems = settle_outbox(chat, space, target.get("ts", ""))
+    answer = outbox_text(answer, admitted, problems, lang)
     # Quoted whatever should_quote would say, and for the reason that rule is
     # about: this answers a message the owner had to go looking for, so by now
     # it is well up the thread and an unquoted reply attaches itself to
@@ -1780,6 +1798,7 @@ def answer_message(roster, chat, target, instruction="", space=None):
                                  "from": who,
                                  "excerpt": target.get("excerpt", ""),
                                  "asked": said or "asked for by hand"})
+    bind_outbox(record, admitted, confirmed)
     log(f"Drafted {record['id']} for {chat.label} [{lang}] -- asked for, "
         f"answering [{target['id']}] of {target.get('ts', '?')}"
         + (f" ({said})" if said else "") + f": {answer[:150]}")
@@ -2141,6 +2160,81 @@ def react_or_draft(chat, msg_id, who, display, spoken, emoji, model=""):
     notify_owner(record, model=model)
 
 
+def outbox_tools(chat):
+    """The confirm command for each kind of message this chat may send, by
+    its grants -- what chat_outbox.pending_note tells a turn to run."""
+    tools = {}
+    if any(g.startswith("mailbox:") for g in chat.grants):
+        tools[chat_outbox.EMAIL] = f"{CHAT_MAIL} {{account}}"
+    if "mybenefits" in chat.grants:
+        tools[chat_outbox.MYBENEFITS] = CHAT_BENEFITS
+    return tools
+
+
+def settle_outbox(chat, space, trigger_ts):
+    """Take in what this turn proposed or confirmed (chat_outbox), and say
+    what came of it: (admitted, confirmed, problems). At most one of each a
+    turn: the last proposal is the one it settled on, and a yes is to one
+    message."""
+    if not space:
+        return [], [], []
+    proposals, confirms = chat_outbox.take(space.dir)
+    admitted, confirmed, problems = [], [], []
+    if not proposals and not confirms:
+        return admitted, confirmed, problems
+    watch = brief_key(chat)
+    lane = lane_for(chat)
+    if len(proposals) > 1:
+        problems.append(f"{len(proposals) - 1} earlier proposal(s) in the same turn ignored")
+    for p in proposals[-1:]:
+        try:
+            admitted.append(chat_outbox.admit(
+                p, chat.jid, chat.label, watch, chat.grants, mailbox_can_send,
+                roots=space.offer_roots, case_root=lane.dir if lane else None,
+                case_globs=chat.case_files))
+        except chat_outbox.Refused as e:
+            problems.append(f"proposal refused: {e}")
+    for rid in confirms[:1]:
+        try:
+            confirmed.append(chat_outbox.confirm(rid, watch, trigger_ts))
+        except chat_outbox.Refused as e:
+            problems.append(f"confirm {rid} refused: {e}")
+    for line in problems:
+        log(f"Outbox for {chat.label}: {line}")
+    return admitted, confirmed, problems
+
+
+def outbox_text(answer, admitted, problems, lang):
+    """The reply with what the person must see appended: the whole of a
+    proposed message, and a plain "nothing was sent" when the turn tried
+    something the watcher would not take."""
+    extra = [chat_outbox.preview(r, lang) for r in admitted]
+    if problems and not admitted:
+        extra.append(chat_outbox.not_sent(lang))
+    return "\n\n".join([answer] + extra) if extra else answer
+
+
+def bind_outbox(record, admitted, confirmed):
+    if not (admitted or confirmed):
+        return
+    chat_outbox.bind(record["id"], shown=[r["id"] for r in admitted],
+                     confirmed=[r["id"] for r in confirmed])
+    drafts.update(record["id"], outbox=[r["id"] for r in admitted + confirmed])
+
+
+def notify_outbox(chat_label, lines, problems=()):
+    """Tell the self-chat what went out from somebody's mailbox or benefits
+    account, or what a turn tried that was refused."""
+    if not (NOTIFY and NOTIFY_JID) or not (lines or problems):
+        return
+    text = "\n".join([f"{chat_label}: {line}" for line in lines]
+                     + [f"{chat_label}'s agent: {p}" for p in problems])
+    try:
+        _send_reply(NOTIFY_JID, NOTIFY_PREFIX, text)
+    except Exception as e:
+        log(f"Could not notify the self-chat about the outbox: {e}")
+
+
 def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                     spoken, answer, model, space):
     """Turn a classified answer into a draft, or an autopilot send.
@@ -2154,6 +2248,14 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
     if emoji:
         react_or_draft(chat, msg_id, who, display, spoken, emoji, model)
         if not answer:
+            # A proposal or a yes needs a written reply to show it or carry
+            # it; a bare reaction has neither, so it is let go and said so.
+            proposals, confirms = chat_outbox.take(space.dir) if space else ([], [])
+            if proposals or confirms:
+                problem = ("its reply was only a reaction, so what it proposed or "
+                           "confirmed was let go and nothing was sent")
+                log(f"Outbox for {chat.label}: {problem}")
+                notify_outbox(chat.label, [], [problem])
             return
     answer, attach_path, attach_gif, offered = settle_offers(
         chat, answer, space)
@@ -2175,6 +2277,8 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
         log(f"Dropped a tag {chat.label}'s reply signed itself with -- the sender adds it")
     lang = chat.language(language_samples(chat, extra=[answer, content or ""]))
     prefix = friends.prefix_for(lang)
+    admitted, confirmed, problems = settle_outbox(chat, space, ts)
+    answer = outbox_text(answer, admitted, problems, lang)
     quote = should_quote(chat, ts)
     # What the owner will read as "they said". A voice note has no text of
     # its own, so the words Whisper heard stand in for it -- otherwise the
@@ -2203,6 +2307,14 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                                 reply_to=msg_id if quote else None,
                                 trigger=trigger, lang=lang)
             drafts.mark_sent(record["id"], (result or {}).get("message_id"))
+            bind_outbox(record, admitted, confirmed)
+            # After the reply, never ahead of it: the email or message its
+            # yes released goes now, and what it showed counts as seen.
+            went = (chat_outbox.reply_went_out(record["id"])
+                    if admitted or confirmed else [])
+            for line in went:
+                log(f"Outbox for {chat.label}: {line}")
+            notify_outbox(chat.label, went, problems)
             notify_offers(chat.label, offered)
         except Exception as e:
             log(f"Autopilot send failed for {chat.label}: {e} -- keeping it as a draft")
@@ -2210,6 +2322,8 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                                 attachment=attach_path, gif=attach_gif,
                                 reply_to=msg_id if quote else None,
                                 trigger=trigger, lang=lang)
+            bind_outbox(record, admitted, confirmed)
+            notify_outbox(chat.label, [], problems)
             notify_owner(record, reason="(autopilot send failed -- it is a draft instead)",
                          model=model)
             notify_offers(chat.label, offered)
@@ -2219,7 +2333,9 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                         attachment=attach_path, gif=attach_gif,
                         reply_to=msg_id if quote else None,
                         trigger=trigger, lang=lang)
+    bind_outbox(record, admitted, confirmed)
     log(f"Drafted {record['id']} for {chat.label} [{lang}]: {answer[:150]}")
+    notify_outbox(chat.label, [], problems)
     notify_owner(record, model=model)
     notify_offers(chat.label, offered)
 

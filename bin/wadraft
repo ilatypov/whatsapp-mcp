@@ -77,6 +77,7 @@ UPLOAD_HANDLE = re.compile(r"^u\d+$")
 sys.path.insert(0, PROJECT_DIR)
 
 import chat_brief
+import chat_outbox
 import drafts
 import file_offers
 import friend_ai_watcher
@@ -1045,6 +1046,8 @@ def cmd_show(args, roster):
         exists = os.path.exists(d["attachment"])
         print(f"attachment: {d['attachment']}" + ("" if exists else "  (MISSING)"))
         print("  read it before approving -- ATTACH: that path to see it yourself")
+    for line in outbox_lines(d):
+        print(line)
     if d.get("sent_id"):
         print(f"sent at {d.get('sent_at')} as {d['sent_id']}")
     # What an amend replaced, so one that went the wrong way can be read
@@ -1386,6 +1389,30 @@ def cmd_amend(args, roster):
     print(f"`wadraft send {d['id']}` sends it, `wadraft amend ...` again to keep going.")
 
 
+def outbox_lines(d):
+    """What a draft shows or carries beyond its own text (chat_outbox): an
+    email or MyBenefits message the person is being asked about, or one they
+    said yes to, which goes out right after this draft does."""
+    lines = []
+    for r in (chat_outbox.for_draft(d.get("id")) if d.get("outbox") else []):
+        if r.get("carried_by") == d.get("id"):
+            head = {"confirmed": "sends right after this draft:",
+                    "sent": f"sent with it at {r.get('sent_at')} ({r.get('sent_id') or '?'}):",
+                    "failed": "FAILED to send with it:",
+                    "dropped": "dropped with it:"}.get(r.get("status"), f"{r.get('status')}:")
+            lines.append(f"carries {r['id']}, they said yes -- {head}")
+            lines.append(f"  {chat_outbox.describe(r)}")
+            if r.get("status") == "failed":
+                lines.append(f"  {(r.get('error') or '')[:300]}")
+        else:
+            lines.append(f"shows {r['id']} for their yes (not sent by this draft; "
+                         f"the text above already holds the whole of it):")
+            lines.append(f"  {chat_outbox.describe(r)}  [{r.get('status')}]")
+        if r.get("attachments"):
+            lines.append("  files: " + ", ".join(r["attachments"]))
+    return lines
+
+
 def cmd_send(args, roster):
     d = drafts.get(args.id) if args.id else newest_pending("send")
     if not d:
@@ -1430,6 +1457,10 @@ def deliver(roster, d, prefix, quote, attachment, retry_hint=False):
             + (f"\nKept as {d['id']} -- `wadraft send {d['id']}` retries it."
                if retry_hint else ""))
     drafts.mark_sent(d["id"], (result or {}).get("message_id"))
+    # After the WhatsApp message and never before it: what the person said
+    # yes to goes now, and what this draft showed them counts as seen.
+    for line in (chat_outbox.reply_went_out(d["id"]) if d.get("outbox") else []):
+        print(line)
     if attachment:
         sent = file_offers.find(attachment)
         if sent and sent["path"] == attachment:
@@ -1671,6 +1702,8 @@ def cmd_drop(args, roster):
     d = drafts.mark_dropped(args.id, reason=args.reason or "")
     if not d:
         die(f"No draft {args.id}.")
+    for r in (chat_outbox.draft_dropped(args.id) if d.get("outbox") else []):
+        print(f"also dropped {chat_outbox.describe(r)}")
     print(f"Dropped {args.id}"
           + (f" -- {args.reason}" if args.reason else "") + ".")
     _report_held(roster, d)

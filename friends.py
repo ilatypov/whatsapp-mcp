@@ -68,7 +68,7 @@ import re
 import sys
 from pathlib import Path
 
-from wa_watcher_common import known_grant
+from wa_watcher_common import known_grant, mybenefits_box
 
 DEFAULT_ROSTER_PATH = Path(__file__).resolve().parent / "friends.json"
 
@@ -404,6 +404,14 @@ def _valid_grants(jid, value):
     if unknown:
         _row_warn(jid, "grants", value, f"names unknown capability {unknown!r}")
         return []
+    if "mybenefits" in value:
+        # Somebody's benefits case, so only on the chat holding the mailbox
+        # that account signs in as -- dropped, not the whole row, otherwise.
+        box = mybenefits_box()
+        if not box or f"mailbox:{box}" not in value:
+            _row_warn(jid, "grants", value, "gives mybenefits to a chat without "
+                      "the mailbox that account signs in as; dropping mybenefits")
+            return [g for g in value if g != "mybenefits"]
     return list(value)
 
 
