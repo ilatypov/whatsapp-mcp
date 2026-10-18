@@ -26,6 +26,13 @@
     "grants and persona are optional (see wa_watcher_common.GRANT_TOOLS).",
     "grants:     capability names from GRANT_TOOLS this chat may someday",
     "            be given, e.g. [\"calendar\", \"mail\", \"attach\"].",
+    "            \"mailbox:<acct>\" is one person's own mailbox, read-only:",
+    "            a remote account in ~/mail lib/config.py, read through",
+    "            bin/chat-mail, which can open that account and no other.",
+    "            \"mail\" is the owner's own archive, a different thing.",
+    "case_files: for a pinned chat, globs (relative to the lane's",
+    "            directory) for this person's own files, e.g.",
+    "            [\"**/bohdan*\"]. The prompt points the turn there first.",
     "persona:    a file in personas/, named without its .md, e.g. \"fam\".",
     "group_auto: lets a *group* answer itself, which is otherwise refused",
     "            outright. Both this and mode:auto are needed, and nothing",
@@ -43,6 +50,16 @@
       "notes": "old university friend, writes in Ukrainian",
       "person": "Anna",
       "lane": ""
+    },
+    "000000000000003@lid": {
+      "label": "Bohdan",
+      "kind": "dm",
+      "mode": "draft",
+      "lang": "uk",
+      "person": "Bohdan",
+      "lane": "p",
+      "grants": ["mailbox:acct1"],
+      "case_files": ["**/bohdan*"]
     },
     "000000000000001@g.us": {
       "label": "Family",

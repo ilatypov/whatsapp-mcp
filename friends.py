@@ -16,7 +16,8 @@ the project's files to read and its transcripts beside the lane's own, so
 the agent answering somebody about their case is working in that case's
 project rather than guessing from the chat alone. Several chats may name
 the same lane -- two people on one case share it -- and a chat naming none
-runs exactly as it always did.
+runs exactly as it always did. A pinned chat's `case_files` names which of
+the lane's files are its own person's.
 
 A chat may also carry `grants`, `persona` and `group_auto` -- capability
 names, a persona file, and a flag for a group answering itself. All three
@@ -67,7 +68,7 @@ import re
 import sys
 from pathlib import Path
 
-from wa_watcher_common import GRANT_TOOLS
+from wa_watcher_common import known_grant
 
 DEFAULT_ROSTER_PATH = Path(__file__).resolve().parent / "friends.json"
 
@@ -205,7 +206,7 @@ class FriendChat:
 
     def __init__(self, jid, label="", kind="dm", mode="draft", lang="auto",
                  aliases=(), notes="", person="", grants=(), persona="",
-                 group_auto=False, lane=""):
+                 group_auto=False, lane="", case_files=()):
         self.jid = jid
         self.label = label or jid
         self.kind = kind if kind in KINDS else "dm"
@@ -216,7 +217,8 @@ class FriendChat:
         # The human behind the chat, when more than one chat is them --
         # see the module docstring. Empty means "this chat stands alone".
         self.person = person or ""
-        # Capability names (wa_watcher_common.GRANT_TOOLS) this chat is
+        # Capability names (wa_watcher_common.GRANT_TOOLS, or
+        # "mailbox:<acct>" for one person's own mailbox) this chat is
         # given -- validated in load_roster, not here, since a value
         # reaching this constructor directly (tests, `wadraft watch`) is
         # code's, not a roster file's, to get right. Read by
@@ -245,6 +247,14 @@ class FriendChat:
         # it into the cwd of the reply turn, the directory its transcript is
         # written to, and a paragraph in the prompt naming the project.
         self.lane = lane or ""
+        # Which of the lane's files are this chat's own person's, as globs
+        # relative to the lane directory ("notes/<name>.*"). A lane is often
+        # several people's case, and the prompt already says the others'
+        # files are off limits; this is the other half, telling the turn
+        # where its own person's are so it looks there first. Held per row
+        # rather than derived from `person`: a relative helping somebody
+        # with their case shares their `person` without sharing their file.
+        self.case_files = list(case_files or ())
 
     def __repr__(self):
         return f"<FriendChat {self.label} {self.kind}/{self.mode}>"
@@ -279,6 +289,7 @@ class FriendChat:
             "persona": self.persona,
             "group_auto": self.group_auto,
             "lane": self.lane,
+            "case_files": self.case_files,
         }
 
     def matches(self, term):
@@ -381,14 +392,15 @@ def _row_warn(jid, field, value, why):
 
 
 def _valid_grants(jid, value):
-    """`value` as a list of GRANT_TOOLS names, or [] if it is not a list or
-    names a capability GRANT_TOOLS does not know."""
+    """`value` as a list of grant names (GRANT_TOOLS keys, or
+    "mailbox:<acct>"), or [] if it is not a list or names a capability
+    wa_watcher_common does not know."""
     if value in ((), [], None):
         return []
     if not isinstance(value, list):
         _row_warn(jid, "grants", value, "is not a list")
         return []
-    unknown = [g for g in value if g not in GRANT_TOOLS]
+    unknown = [g for g in value if not known_grant(g)]
     if unknown:
         _row_warn(jid, "grants", value, f"names unknown capability {unknown!r}")
         return []
@@ -413,6 +425,20 @@ def _valid_lane(jid, value):
         _row_warn(jid, "lane", value, "is not a bare lane prefix")
         return ""
     return value
+
+
+def _valid_case_files(jid, value):
+    """`value` as a list of relative globs, or [] if it is not one. A
+    pattern that is absolute or climbs out with .. would point a turn
+    outside its own lane, so it is refused rather than followed."""
+    if value in ((), [], None):
+        return []
+    if (not isinstance(value, list)
+            or not all(isinstance(g, str) and g and not g.startswith(("/", "~"))
+                       and ".." not in g.split("/") for g in value)):
+        _row_warn(jid, "case_files", value, "is not a list of relative globs")
+        return []
+    return list(value)
 
 
 def _valid_group_auto(jid, value):
@@ -457,6 +483,7 @@ def load_roster(path=None):
             persona=_valid_persona(jid, row.get("persona", "")),
             group_auto=_valid_group_auto(jid, row.get("group_auto", False)),
             lane=_valid_lane(jid, row.get("lane", "")),
+            case_files=_valid_case_files(jid, row.get("case_files", [])),
         )
     people = {}
     for name, row in (raw.get("people") or {}).items():

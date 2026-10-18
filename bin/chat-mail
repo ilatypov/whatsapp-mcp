@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""One person's mailbox, read-only, for the watcher of that person's chat.
+
+    chat-mail <acct> search WORD...       search that mailbox on the server
+      --limit N                           at most N hits (default 20)
+    chat-mail <acct> show <acct>:<uid>    print one message in full
+      --refresh                           fetch it again instead of the cache
+    chat-mail <acct> attach <acct>:<uid>  write its attachments to the workspace
+      --list                              only say what it holds
+      N                                   only the Nth attachment
+
+The account comes first and is the whole point: a chat's allowlist names
+`chat-mail <acct> *`, so a turn can only ever reach the one mailbox its chat
+was granted (the "mailbox:<acct>" grant, wa_watcher_common.GRANT_TOOLS). Only
+a remote account qualifies -- one of the aid recipients' boxes the mail store
+searches on the server and never archives (~/mail lib/config.py). The owner's
+own archive is a different grant ("mail") and is refused here by name.
+
+Everything after the subcommand is checked rather than passed along, because
+the commands underneath take the account as an option and argparse lets the
+last one win: `search x --remote db` handed straight to mail-search would
+search somebody else's box. So search takes words and --limit and nothing
+else that starts with "--", show and attach take a ref of the pinned account
+and nothing else (mail-show also accepts a bare cid, which would open the
+owner's archive), and the words go across after "--" so none of them can be
+read as an option. A word with a single leading dash stays a word: that is
+Gmail's own syntax for leaving something out.
+
+Nothing here can send, reply, flag, move or delete mail. The search and the
+fetch open the folder read-only and every fetch peeks.
+"""
+
+import os
+import re
+import sys
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+MAIL_ROOT = os.path.realpath(os.path.expanduser(os.environ.get("MAIL_ROOT") or "~/mail"))
+
+DEFAULT_LIMIT = 20
+MAX_LIMIT = 50
+
+
+class Refused(Exception):
+    pass
+
+
+def remote_accounts():
+    sys.path.insert(0, MAIL_ROOT)
+    from lib import config
+    return config.REMOTE_ACCOUNTS
+
+
+def check_account(acct, known):
+    if acct not in known:
+        raise Refused(f"{acct!r} is not a mailbox this tool can open "
+                      f"(it reads only these: {', '.join(known)})")
+    return acct
+
+
+def check_ref(acct, ref):
+    """`ref` as a uid, if it is a remote ref of `acct` and nothing else."""
+    m = re.fullmatch(r"([a-z0-9]+):(\d+)", ref or "")
+    if not m:
+        raise Refused(f"{ref!r} is not a message ref -- use the <acct>:<uid> "
+                      f"that search printed")
+    if m.group(1) != acct:
+        raise Refused(f"{ref!r} belongs to another mailbox; this chat can "
+                      f"open only {acct}")
+    return int(m.group(2))
+
+
+def search_cmd(acct, args):
+    limit, words = DEFAULT_LIMIT, []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--limit" or a.startswith("--limit="):
+            if a == "--limit":
+                i += 1
+                value = args[i] if i < len(args) else ""
+            else:
+                value = a.split("=", 1)[1]
+            if not value.isdigit() or int(value) < 1:
+                raise Refused(f"--limit takes a positive number, not {value!r}")
+            limit = min(int(value), MAX_LIMIT)
+        elif a.startswith("--"):
+            raise Refused(f"search does not take {a} -- only words (in Gmail's "
+                          f"own syntax: from:, subject:, has:attachment, "
+                          f"newer_than:1y) and --limit")
+        else:
+            words.append(a)
+        i += 1
+    if not words:
+        raise Refused("search needs at least one word")
+    return [os.path.join(MAIL_ROOT, "bin", "mail-search"), "--remote", acct,
+            "--limit", str(limit), "--"] + words
+
+
+def show_cmd(acct, args):
+    rest = [a for a in args if a != "--refresh"]
+    if len(rest) != 1:
+        raise Refused("show takes one ref (and optionally --refresh)")
+    check_ref(acct, rest[0])
+    return ([os.path.join(MAIL_ROOT, "bin", "mail-show"), rest[0]]
+            + (["--refresh"] if "--refresh" in args else []))
+
+
+def parse_attach(acct, args):
+    """(uid, list_only, index or None) for `attach`, or Refused."""
+    list_only = "--list" in args
+    rest = [a for a in args if a != "--list"]
+    if not rest or len(rest) > 2:
+        raise Refused("attach takes one ref, then optionally a number or --list")
+    uid = check_ref(acct, rest[0])
+    index = None
+    if len(rest) == 2:
+        if not rest[1].isdigit() or int(rest[1]) < 1:
+            raise Refused(f"{rest[1]!r} is not an attachment number")
+        index = int(rest[1])
+    return uid, list_only, index
+
+
+def attachments(msg):
+    return [p for p in msg.iter_attachments() if not p.is_multipart()]
+
+
+def run_attach(acct, uid, list_only, index, fetch=None):
+    """Write the message's attachments into this chat's workspace, the
+    directory the maker scripts write to (attachkit.WORK_DIR), and print
+    each path for an ATTACH: line."""
+    import mimetypes
+    sys.path.insert(0, os.path.join(PROJECT_DIR, "attachment_tools"))
+    import attachkit
+    if fetch is None:
+        sys.path.insert(0, MAIL_ROOT)
+        from lib import remote
+        fetch = remote.fetch_message
+    msg, _path = fetch(acct, uid)
+    parts = attachments(msg)
+    if not parts:
+        print(f"{acct}:{uid} has no attachments")
+        return 0
+    if index is not None and index > len(parts):
+        raise Refused(f"{acct}:{uid} has {len(parts)} attachment(s), not {index}")
+    for n, part in enumerate(parts, 1):
+        if index is not None and n != index:
+            continue
+        data = part.get_payload(decode=True) or b""
+        name = part.get_filename() or f"attachment-{n}"
+        if list_only:
+            print(f"{n}  {len(data)}  {part.get_content_type()}  {name}")
+            continue
+        ext = os.path.splitext(name)[1].lstrip(".") or (
+            mimetypes.guess_extension(part.get_content_type()) or ".bin").lstrip(".")
+        path = attachkit.output_path(name, ext)
+        with open(path, "wb") as f:
+            f.write(data)
+        attachkit.report(path)
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) < 2 or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv[:1] in (["-h"], ["--help"]) else 2
+    acct, sub, args = argv[0], argv[1], argv[2:]
+    try:
+        check_account(acct, remote_accounts())
+        if sub == "search":
+            cmd = search_cmd(acct, args)
+        elif sub == "show":
+            cmd = show_cmd(acct, args)
+        elif sub == "attach":
+            return run_attach(acct, *parse_attach(acct, args))
+        else:
+            raise Refused(f"no subcommand {sub!r} -- search, show or attach")
+    except Refused as e:
+        print(f"chat-mail: {e}", file=sys.stderr)
+        return 2
+    os.execv(sys.executable, [sys.executable] + cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

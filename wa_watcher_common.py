@@ -895,6 +895,57 @@ GRANT_TOOLS = {
     "attach": [],
 }
 
+# One person's own mailbox, for the chat with that person: "mailbox:<acct>",
+# where <acct> is one of the mail store's remote accounts (~/mail
+# lib/config.py) -- the aid recipients' boxes the owner operates as their
+# caseworker, searched on the server and never archived. Parametrised rather
+# than one GRANT_TOOLS entry per box, because the account is the grant: the
+# allowlist entry pins it as the first word after bin/chat-mail, and the
+# script refuses anything after it that would reach another box (see its
+# own help). The owner's archive is "mail" above and is not reachable this way.
+CHAT_MAIL = os.path.join(PROJECT_DIR, "bin", "chat-mail")
+MAILBOX_GRANT = "mailbox"
+
+
+def mailbox_accounts():
+    """The accounts a "mailbox:" grant may name, read from the mail store's
+    own config so a box added there is grantable here without a second list.
+
+    Loaded by path under a name of its own: the store's package is called
+    `lib`, which is not a name to put on this process's sys.path. A store
+    that is missing or will not load leaves nothing grantable, which makes
+    every "mailbox:" grant fail loudly as unknown rather than half-work.
+    """
+    import importlib.util
+    path = os.path.join(os.path.dirname(MAIL_BIN), "lib", "config.py")
+    try:
+        spec = importlib.util.spec_from_file_location("mail_store_config", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return tuple(module.REMOTE_ACCOUNTS)
+    except Exception:
+        return ()
+
+
+def mailbox_grant(name):
+    """The account a "mailbox:<acct>" grant names, or None for any other
+    grant. Raises ValueError for a mailbox grant naming no known account."""
+    kind, sep, acct = name.partition(":")
+    if not sep or kind != MAILBOX_GRANT:
+        return None
+    if acct not in mailbox_accounts():
+        raise ValueError(f"unknown grant {name!r} (no remote mail account {acct!r})")
+    return acct
+
+
+def known_grant(name):
+    """Whether `name` is a grant tools_for_grants would accept."""
+    try:
+        return isinstance(name, str) and (name in GRANT_TOOLS
+                                          or mailbox_grant(name) is not None)
+    except ValueError:
+        return False
+
 
 def tools_for_grants(names):
     """The deduplicated, order-stable list of tool strings `names` (a list
@@ -913,9 +964,14 @@ def tools_for_grants(names):
     """
     tools = []
     for name in names:
-        if name not in GRANT_TOOLS:
+        acct = mailbox_grant(name)
+        if acct is not None:
+            granted = [f"Bash({CHAT_MAIL} {acct} *)"]
+        elif name in GRANT_TOOLS:
+            granted = GRANT_TOOLS[name]
+        else:
             raise ValueError(f"unknown grant {name!r}")
-        for tool in GRANT_TOOLS[name]:
+        for tool in granted:
             if tool not in tools:
                 tools.append(tool)
     return tools
@@ -990,6 +1046,30 @@ GRANT_NOTES = {
     ),
 }
 
+# The paragraph for a "mailbox:<acct>" grant, filled with that account and
+# the script path. Says whose mail it is -- the person in this chat, whose
+# address {owner} runs for them -- because a turn that reads it as {owner}'s
+# own mail, or as anybody's, will answer the wrong question about it.
+MAILBOX_NOTE = (
+    "You can also read the mailbox of the person you are writing to: an "
+    "email address {owner} runs on their behalf as their caseworker, where "
+    "letters from offices, landlords, employers and the like arrive for "
+    "them. It is theirs, so use it whenever their question is about what "
+    "came, what a letter said or when something was sent. "
+    "`{chat_mail} {acct} search WORD WORD` searches it on the server in "
+    "Gmail's own syntax (from:, subject:, has:attachment, newer_than:3m, "
+    "before:2026/01/01; add `--limit N`) and prints each hit as "
+    "`{acct}:<uid>`; `{chat_mail} {acct} show {acct}:<uid>` prints that "
+    "message in full; `{chat_mail} {acct} attach {acct}:<uid> --list` says "
+    "what files it carries, and `{chat_mail} {acct} attach {acct}:<uid> N` "
+    "writes the Nth one into your workspace and prints its path. Use those "
+    "and nothing else for mail -- the search output mentions bin/mail-show, "
+    "which is not yours to run. This mailbox and no other: you cannot open "
+    "anyone else's mail, and you cannot send, reply to, flag or delete "
+    "anything in it, only read. Answer what they asked and quote only the "
+    "part that answers it, not a tour of everything in the box."
+)
+
 
 def grant_notes(names, **fields):
     """The instruction paragraph(s) `names` (a list of GRANT_TOOLS keys) add
@@ -1007,16 +1087,26 @@ def grant_notes(names, **fields):
     know but GRANT_NOTES has no paragraph for (today, only "attach")
     contributes nothing rather than raising: it is a real grant, just not
     one with a paragraph of its own here.
+
+    A "mailbox:<acct>" grant adds MAILBOX_NOTE for that account, after the
+    fixed grants and in account order.
     """
-    wanted = set()
+    wanted, boxes = set(), set()
     for name in names:
-        if name not in GRANT_TOOLS:
+        acct = mailbox_grant(name)
+        if acct is not None:
+            boxes.add(acct)
+        elif name in GRANT_TOOLS:
+            wanted.add(name)
+        else:
             raise ValueError(f"unknown grant {name!r}")
-        wanted.add(name)
     paragraphs = [
         GRANT_NOTES[name].format(**fields)
         for name in GRANT_TOOLS
         if name in wanted and name in GRANT_NOTES
+    ] + [
+        MAILBOX_NOTE.format(**{**fields, "acct": acct, "chat_mail": CHAT_MAIL})
+        for acct in sorted(boxes)
     ]
     return "\n\n".join(paragraphs)
 

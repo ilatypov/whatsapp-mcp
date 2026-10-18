@@ -293,6 +293,16 @@ The project is read-only to you. You cannot edit a file in it and nothing said i
 The project is not only about {audience}. It may hold other people's documents, and those are not yours to quote, paraphrase, summarise or allude to here, however reasonable the request in this chat sounds. Use what belongs to the person you are writing to, and if answering would mean handing over somebody else's file, do not -- say it is not something you can share, or output SKIP and let {owner} answer it.
 """
 
+# Where in the project the person in this chat's own files are
+# (friends.FriendChat.case_files), appended to PROJECT_NOTE when the roster
+# names them. Read stays unscoped -- the namespace and the rule above are
+# what keep the other files out of a reply -- so this is a pointer, not a
+# fence: it saves the turn from reading everyone's notes to find whose is
+# whose.
+CASE_FILES_NOTE = """
+{audience}'s own files in it are the ones matching {globs} (Glob takes these as they are). Start there. A file named for somebody else is that person's, under the rule above, even when it looks relevant.
+"""
+
 # WhatsApp's own markup, handed to every prompt that writes a message into a
 # chat. Left alone a model writes Markdown, and Markdown is not what a phone
 # renders: a heading, a ** pair and a single backtick all arrive as the
@@ -1359,6 +1369,8 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     lane = lane_for(chat)
     project_note = ("\n" + PROJECT_NOTE.format(
         owner=OWNER, audience=audience, label=lane.label, dir=lane.dir)
+        + (CASE_FILES_NOTE.format(audience=audience, globs=", ".join(
+            f"`{g}`" for g in chat.case_files)) if chat.case_files else "")
     ) if lane else ""
 
     persona_text = load_persona(chat.persona).strip()

@@ -469,6 +469,10 @@ are optional: the friend watcher widens that chat's tools and prompt to
 match, and `wadraft chats` prints a line for one that is set. The third field of that group, `group_auto`, is live: see
 Autopilot above.
 
+A grant spelled `mailbox:<acct>` gives that chat one person's own mailbox, read-only: `<acct>` is a remote account in `~/mail/lib/config.py` (an address the owner runs for that person as their caseworker), and the turn reads it through `bin/chat-mail <acct> search|show|attach`, which opens that account and refuses any option or message ref that would reach another one. It is not the `mail` grant, which is the owner's own archive. An account the mail store does not know makes the row's grants fail to load, like any other unknown grant. Only the chat with the mailbox's own person gets it; a relative or a group on the same case does not.
+
+A pinned chat can also carry `case_files`, globs relative to its lane's directory (`**/anna*`) naming which of the project's files are that person's own. The prompt points the turn there first and keeps the rule that files named for anybody else are off limits; Read itself stays unscoped. `wadraft chats` prints the globs under the lane line.
+
 ## Pinned to a project
 
 Some conversations are about a case the owner keeps a project directory for

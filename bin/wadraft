@@ -182,6 +182,8 @@ def cmd_chats(args, roster):
             lane = lane_map.get(chat.lane)
             print(f"  lane: {chat.lane} ({lane.dir})" if lane
                   else f"  lane: {chat.lane} (no such lane -- answers unpinned)")
+            if chat.case_files:
+                print(f"  case files: {', '.join(chat.case_files)}")
         # The flag is a standing permission, and the mode above says whether
         # it is being used -- so a room granted it but left on draft prints
         # the grant rather than nothing, which is how the owner sees that one
