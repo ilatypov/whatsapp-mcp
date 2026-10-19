@@ -565,6 +565,14 @@ def decline(rid, watch, trigger_ts, reason, path=None):
     r = confirm(rid, watch, trigger_ts, path)
     if r.get("kind") not in ASKED:
         raise Refused(f"{rid} is not a question; leave it unconfirmed instead")
+    if r.get("kind") == MYB_DECLARE and not r.get("doubted"):
+        # A first "I was away" is asked again, with what a yes costs, before
+        # it closes: it may be a misread question, and it may stop the
+        # supplements. The record stays open for the second answer.
+        [r] = _update(path, lambda x: x.get("id") == rid, doubted=reason,
+                      doubted_at=_now()) or [r]
+        log_event(r, "doubted", reason, path)
+        return dict(r, doubted_now=True)
     [r] = _update(path, lambda x: x.get("id") == rid, status=DROPPED,
                   drop_reason=f"declined: {reason}") or [r]
     log_event(r, "declined", reason, path)
@@ -608,8 +616,29 @@ def waiting(watch, path=None):
     return [r for r in load(path) if r.get("watch") == watch and r.get("status") in OPEN]
 
 
-def send(record, path=None, runner=None):
-    """Send one confirmed record now. Returns (ok, line for the owner)."""
+def sent_listing(out):
+    """What mybenefits.py send said after the id: whether the message list
+    showed the message, and when it did not, the list it read instead."""
+    fields = {}
+    m = re.search(r"^listed:\s*(yes|no)\s*$", out, re.M)
+    if m:
+        fields["listed"] = m.group(1) == "yes"
+    m = re.search(r"^log:\s*(\S+)\s*$", out, re.M)
+    if m:
+        fields["send_log"] = m.group(1)
+    m = re.search(r"^folder:\s*(\[.*\])\s*$", out, re.M)
+    if m:
+        try:
+            fields["folder"] = json.loads(m.group(1))
+        except ValueError:
+            fields["folder"] = m.group(1)[:2000]
+    return fields
+
+
+def send(record, path=None, runner=None, report=None):
+    """Send one confirmed record now. Returns (ok, line for the owner).
+    `report(record, ok)`, when given, is told the outcome -- how the person
+    whose yes released it hears whether it went."""
     cmd_for = COMMANDS[record["kind"]]
     try:
         result = _run(cmd_for, record, True, runner)
@@ -619,27 +648,38 @@ def send(record, path=None, runner=None):
         ok, out = False, str(e)
     if ok:
         m = re.search(r"sent\s+(?:Message-ID:|id:)\s*(\S+)", out)
-        sent_id = m.group(1) if m else ""
+        sent_id = m.group(1) if m and m.group(1) not in ("?", "none") else ""
+        fields = dict(status=SENT, sent_at=_now(), sent_id=sent_id)
+        fields.update(sent_listing(out))
         [record] = _update(path, lambda r: r.get("id") == record["id"],
-                           status=SENT, sent_at=_now(), sent_id=sent_id) or [record]
-        log_event(record, "sent")
-        return True, f"{describe(record)} sent" + (f" ({sent_id})" if sent_id else "")
+                           **fields) or [dict(record, **fields)]
+        log_event(record, "sent", "" if sent_id or record.get("listed") is not False
+                  else "no id; the message list was recorded instead")
+        if report:
+            report(record, True)
+        return True, f"{describe(record)} sent" + (
+            f" ({sent_id})" if sent_id else
+            " (no id given, and not yet in the message list; the list is recorded)"
+            if record.get("listed") is False else "")
     detail = out.strip()[-400:]
     [record] = _update(path, lambda r: r.get("id") == record["id"],
                        status=FAILED, error=detail) or [record]
     log_event(record, "failed", detail)
+    if report:
+        report(record, False)
     return False, f"{describe(record)} FAILED: {detail or 'no output'}"
 
 
-def reply_went_out(draft_id, path=None, runner=None):
+def reply_went_out(draft_id, path=None, runner=None, report=None):
     """The reply `draft_id` reached the chat: what it showed now counts as
-    shown, and what it carried is sent. Returns lines for the owner."""
+    shown, and what it carried is sent. Returns lines for the owner;
+    `report` as for send."""
     _update(path, lambda r: r.get("shown_by") == draft_id and r.get("status") == PROPOSED,
             status=SHOWN, shown_at=_now())
     lines = []
     for r in load(path):
         if r.get("carried_by") == draft_id and r.get("status") == CONFIRMED:
-            lines.append(send(r, path, runner)[1])
+            lines.append(send(r, path, runner, report)[1])
     return lines
 
 
@@ -738,7 +778,7 @@ def pending_note(watch, tools, path=None):
             if r["kind"] == MYB_INCOME:
                 lines.append(
                     f"- {r['id']}: they were asked (at {r.get('shown_at')}) whether to send "
-                    f"their GigHound paystubs of the last 30 days from their shared Gmail to "
+                    f"their GigHound paystubs not yet filed, from their shared Gmail, to "
                     f"MyBenefits. Only a clear yes to that is a yes: then run `{run} confirm "
                     f"{r['id']}` and say in one line that it goes now. If they say they had "
                     f"other income, or no, run `{run} decline {r['id']} <their reason in a "
@@ -750,10 +790,20 @@ def pending_note(watch, tools, path=None):
                     f"- {r['id']}: they were asked (at {r.get('shown_at')}) whether they were "
                     f"outside Ontario in {r.get('period_name') or r.get('period')}, and to "
                     f"write \"No\" if not. If they say no (not away), run `{run} confirm "
-                    f"{r['id']}` and say in one line it is answered. If they say they were "
-                    f"away, or it is unclear, run `{run} decline {r['id']} <what they said>` "
-                    f"and tell them in one line that the owner will look at it. Otherwise "
-                    f"leave it.")
+                    f"{r['id']}` and say in one line it is answered. "
+                    + (f"They already said they were away (\"{r['doubted']}\") and were "
+                       f"asked again, warned that it may stop their supplements. If they "
+                       f"still say they were away, or it is unclear, run `{run} decline "
+                       f"{r['id']} <what they said>` and tell them in one line that the "
+                       f"owner will look at it. "
+                       if r.get("doubted") else
+                       f"If they say they were away, or it is unclear, do not take it yet: "
+                       f"run `{run} decline {r['id']} <what they said>` (the first one only "
+                       f"marks it) and ask them once more, in two short sentences, whether "
+                       f"they really were outside Ontario then, saying that a yes may stop "
+                       f"their supplements and that if they were not away they should just "
+                       f"write \"No\". ")
+                    + "Otherwise leave it.")
         elif r["status"] == SHOWN and r["kind"] in tools:
             lines.append(f"- {describe(r)} -- shown to them at {r.get('shown_at')}, waiting "
                          f"for their yes. If their new message clearly says to send it as "

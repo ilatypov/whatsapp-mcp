@@ -176,6 +176,23 @@ class ConfirmBeforeSendTests(StoreCase):
         ob.reply_went_out("d2")
         self.assertEqual(len(self.runner.executed()), 1)
 
+    def test_the_outcome_is_reported_both_ways(self):
+        told = []
+        r = self.show(self.admit())
+        ob.confirm(r["id"], "pat", LATER)
+        ob.bind("d2", confirmed=[r["id"]])
+        ob.reply_went_out("d2", report=lambda rec, ok: told.append((rec["id"], ok)))
+        self.assertEqual(told, [(r["id"], True)])
+
+    def test_a_send_without_an_id_keeps_the_message_list(self):
+        out = ('sent  id: none  conversation: ?\nlisted: no\n'
+               'folder: [{"id": "a1", "subject": "Old", "client": true}]\n')
+        self.assertEqual(ob.sent_listing(out),
+                         {"listed": False,
+                          "folder": [{"id": "a1", "subject": "Old", "client": True}]})
+        self.assertEqual(ob.sent_listing("sent  id: x1  conversation: c\nlisted: yes\n"),
+                         {"listed": True})
+
     def test_a_new_proposal_replaces_the_one_waiting(self):
         first = self.show(self.admit())
         second = self.admit()

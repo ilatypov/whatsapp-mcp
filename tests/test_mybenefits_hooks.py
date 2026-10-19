@@ -6,7 +6,7 @@ What is pinned: a notification mail triggers exactly one read; each new item
 is said exactly once; the monthly paystub question goes once a month, and its
 second asking is dropped once the month is reported; a waiting declaration
 asks the one-line "were you outside Ontario" question; a yes to the paystubs
-builds exactly one submission of only the last 30 days' GigHound stubs, and
+builds exactly one submission of the GigHound stubs not yet filed, and
 other income or no stubs build none; and nothing ever sends for real.
 
 Nothing here reads a real mailbox, MyBenefits, the bridge or the real queue:
@@ -28,7 +28,7 @@ import tempfile
 import unittest
 import unittest.mock
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import date, timedelta, datetime, timezone
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -55,6 +55,16 @@ def _load(name, path):
     return module
 
 
+def myb_check(subject, body, paths):
+    sys.path.insert(0, str(MYB_PATH.parent))
+    M = _load("mybenefits_check", MYB_PATH)
+    try:
+        M.check_text(subject, body)
+        M.attachments(paths, "income", None)
+    except SystemExit as e:
+        raise hooks.Refused(str(e))
+
+
 chat_benefits = _load("chat_benefits_hooks", ROOT / "bin" / "chat-benefits")
 MYB_PATH = Path(os.path.expanduser(os.environ.get("WHATSAPP_MYBENEFITS")
                                    or "~/spells/bin/mybenefits.py"))
@@ -62,6 +72,7 @@ MYB_PATH = Path(os.path.expanduser(os.environ.get("WHATSAPP_MYBENEFITS")
 # 10:00 in Toronto on the 2nd and the 8th: daytime, and past the first and
 # second reminder days.
 NOV2 = datetime(2026, 11, 2, 15, 0, tzinfo=timezone.utc)
+OCT17 = datetime(2026, 10, 17, 15, 0, tzinfo=timezone.utc)
 NOV8 = datetime(2026, 11, 8, 15, 0, tzinfo=timezone.utc)
 NIGHT = datetime(2026, 11, 2, 7, 0, tzinfo=timezone.utc)   # 02:00 in Toronto
 
@@ -114,6 +125,10 @@ class Case(unittest.TestCase):
         p = unittest.mock.patch.object(hooks.subprocess, "run", self.no_real_run)
         p.start()
         self.addCleanup(p.stop)
+        # mybenefits.py's own checks, run in-process rather than as `check`.
+        p = unittest.mock.patch.object(hooks, "check_upload", myb_check)
+        p.start()
+        self.addCleanup(p.stop)
         self.chat = friends.FriendChat("p@lid", label="Pat", person="Pat Example",
                                        mode="auto", lang="ru",
                                        grants=["mailbox:rx", "mybenefits"])
@@ -123,6 +138,7 @@ class Case(unittest.TestCase):
             people={"Pat Example": friends.Person("Pat Example", dm="p@lid")},
             path=Path(os.devnull))
         self.said = []
+        self.reported = []
         self.reads = 0
         self.mail = []
         self.snapshot = snap()
@@ -160,6 +176,7 @@ class Case(unittest.TestCase):
         return record["id"], True
 
     def run_at(self, now, **kw):
+        kw.setdefault("owed_fn", lambda *a: True)
         return hooks.run_once(self.roster, now=now, search=self.search,
                               take_snapshot=self.take,
                               summarise_fn=lambda person, text: "A note about it.",
@@ -275,6 +292,13 @@ class ReminderTests(Case):
         self.run_at(NOV8.replace(hour=18))
         self.assertEqual(len(self.income_asks()), 2)
 
+    def test_a_late_first_asking_is_not_followed_by_a_second_the_same_day(self):
+        self.run_at(OCT17.replace(day=18))
+        self.run_at(OCT17.replace(day=18, hour=18))
+        self.assertEqual(len(self.income_asks()), 1)
+        self.run_at(OCT17.replace(day=20))
+        self.assertEqual(len(self.income_asks()), 2)
+
     def test_the_second_asking_is_dropped_once_the_month_is_reported(self):
         self.run_at(NOV2)
         self.snapshot = snap(messages=[income_message("October", 2026,
@@ -312,7 +336,8 @@ class ReminderTests(Case):
             self.said.append((text, raw))
             return drafts.add(chat.jid, chat.label, text)["id"], False
         hooks.run_once(self.roster, now=NOV2, search=self.search, take_snapshot=self.take,
-                       say_fn=say, summarise_fn=lambda p, t: "x", letter_fn=lambda i: "")
+                       say_fn=say, summarise_fn=lambda p, t: "x", letter_fn=lambda i: "",
+                       owed_fn=lambda *a: True)
         [r] = [r for r in ob.load() if r["kind"] == ob.MYB_INCOME]
         self.assertEqual(r["status"], ob.PROPOSED)
         self.assertEqual(drafts.get(r["shown_by"])["outbox"], [r["id"]])
@@ -338,7 +363,7 @@ class SayTests(Case):
 
 
 class PaystubTests(Case):
-    """The yes: only the last 30 days' GigHound stubs, one submission."""
+    """The yes: every GigHound stub not yet filed, one submission."""
     QUIET_MONTH = False
 
     MAILS = {  # uid: (mailed, job, work day)
@@ -349,7 +374,7 @@ class PaystubTests(Case):
     }
 
     def stub_search(self, acct, query):
-        if query == hooks.PAYSTUB_QUERY:
+        if query.startswith(hooks.PAYSTUB_QUERY.split(" newer_than")[0]):
             return [(uid, when, "pay@gighound.com", "GigHound Pay Stub Notification")
                     for uid, (when, _j, _d) in self.MAILS.items()]
         return self.search(acct, query)
@@ -385,14 +410,108 @@ class PaystubTests(Case):
         self.assertEqual(cm.exception.line, "no_stubs")
         self.assertEqual(ob.get(r["id"])["status"], ob.DROPPED)
 
-    def test_stubs_overlapping_a_reported_month_build_nothing(self):
+    def owed(self, now=NOV2, **state_kw):
         with hooks.locked_state() as state:
-            state["reported_jobs"] = ["102"]
-        r = self.asked()
-        with self.assertRaises(hooks.Refused):
-            hooks.take_answer(r, self.chat, now=NOV2, search=self.stub_search,
-                              fetch=self.fetch)
-        self.assertNotIn("attachments", ob.get(r["id"]))
+            state.update(state_kw)
+        return hooks.owed_stubs("rx", hooks.load_state(), now, search=self.stub_search,
+                                fetch=self.fetch)
+
+    def test_stubs_filed_by_job_number_are_left_out(self):
+        self.assertEqual([s["job"] for s in self.owed(reported_jobs=["102"])], ["101", "103"])
+
+    def test_stubs_renamed_after_their_work_date_are_left_out(self):
+        # heorhii-2026-10-08-gighound.pdf: no job number, the work date only.
+        snapshot = snap(messages=[{"sender": "client", "subject": "gigs",
+                                   "created": "2026-10-10T10:00:00+00:00",
+                                   "attachments": [{"documentType": "Income Information",
+                                                    "id": {"fileName": "heorhii-2026-10-08-gighound_1.pdf"}},
+                                                   {"documentType": "Income Information",
+                                                    "id": {"fileName": "heorhii-2026-10-01-cpp-declined_2.pdf"}}]}])
+        months, jobs, loose = hooks.reported(snapshot)
+        self.assertEqual((months, jobs, loose), (set(), set(), {"2026-10-08": 1}))
+        self.assertEqual([s["job"] for s in self.owed(reported_loose=loose)], ["102", "103"])
+
+    def test_a_stub_older_than_30_days_is_not_omitted(self):
+        # Reporting began with job 100 on 25 Sep; on 20 Nov the 8 Oct stub
+        # was mailed 42 days ago and still owed.
+        got = self.owed(now=NOV2.replace(day=20), reported_jobs=["100"],
+                        reported_job_dates={"100": "2026-09-25"})
+        self.assertEqual([s["job"] for s in got], ["101", "102", "103"])
+
+    def test_nothing_before_the_first_filed_stub_is_owed(self):
+        got = self.owed(reported_jobs=["101"], reported_job_dates={"101": "2026-10-08"})
+        self.assertEqual([s["job"] for s in got], ["102", "103"])
+
+    def test_fewer_renamed_files_than_stubs_on_a_day_is_held(self):
+        mails = {**self.MAILS, 14: ("Fri, 09 Oct 2026 07:00:00 +0000", "104", "October 8, 2026")}
+        with unittest.mock.patch.object(self, "MAILS", mails), self.assertRaises(hooks.Refused):
+            self.owed(reported_loose={"2026-10-08": 1})
+
+    def test_a_job_on_its_way_is_not_sent_twice(self):
+        r = ob.confirm(self.asked()["id"], hooks.watch_of(self.chat), "2099-01-01 00:00:00+00:00")
+        r = hooks.take_answer(r, self.chat, now=NOV2.replace(hour=16),
+                              search=self.stub_search, fetch=self.fetch)
+        ob._update(None, lambda x: x["id"] == r["id"], status=ob.CONFIRMED)
+        self.assertEqual(self.owed(), [])
+
+    def test_months_in_a_run_are_named_in_the_title(self):
+        self.assertEqual(hooks.income_subject(["2026-08", "2026-09"]),
+                         "Gig work income for Aug and Sep 2026")
+        self.assertEqual(hooks.income_subject(["2025-12", "2026-01", "2026-02"]),
+                         "Gig work income for Dec 2025 to Feb 2026")
+
+    def test_half_months_are_named_by_their_days(self):
+        D = date
+        self.assertEqual(hooks.period_subject(D(2026, 10, 1), D(2026, 10, 15)),
+                         "Gig work income for October 1 to 15 2026")
+        self.assertEqual(hooks.period_subject(D(2026, 10, 16), D(2026, 10, 31)),
+                         "Gig work income for Oct 16 to 31 2026")
+        self.assertEqual(hooks.period_subject(D(2026, 9, 16), D(2026, 10, 15)),
+                         "Gig income Sep 16 to Oct 15 2026")
+        self.assertEqual(hooks.period_subject(D(2026, 9, 1), D(2026, 10, 31)),
+                         "Gig work income for Sep and Oct 2026")
+
+    def test_every_title_passes_the_subject_check(self):
+        sys.path.insert(0, str(MYB_PATH.parent))
+        M = _load("mybenefits_subject_check", MYB_PATH)
+        D = date
+        for y in (2025, 2026):
+            for mo in range(1, 13):
+                start = D(y, mo, 1)
+                for a, b in ((start, D(y, mo, 15)), (D(y, mo, 16), hooks.month_end(start)),
+                             (D(y, mo, 16), hooks.month_end(hooks.month_end(start) + timedelta(days=20)))):
+                    M.check_text(hooks.period_subject(a, b), "Attached.")
+        M.check_text(hooks.income_subject(["2025-09", "2025-10", "2025-11", "2025-12", "2026-01"]), "x")
+        # A short title still reads back as the month it covers.
+        months, _, _ = hooks.reported({"messages": [{"subject": "Gig income Sep 2026",
+                                                     "sender": "client", "attachments": []}]})
+        self.assertEqual(months, {"2026-09"})
+
+    def test_the_mid_month_yes_sends_the_first_half_and_the_next_the_rest(self):
+        with hooks.locked_state() as state:
+            state.update(reported_jobs=["100"], reported_job_dates={"100": "2026-09-25"})
+        self.run_at(OCT17)
+        [r] = [r for r in ob.load() if r["kind"] == ob.MYB_INCOME]
+        self.assertEqual(r["asked_month"], "2026-10-H1")
+        r = ob.confirm(r["id"], hooks.watch_of(self.chat), "2099-01-01 00:00:00+00:00")
+        r = hooks.take_answer(r, self.chat, now=OCT17, search=self.stub_search, fetch=self.fetch)
+        self.assertEqual(r["subject"], "Gig work income for October 1 to 15 2026")
+        self.assertEqual([s["job"] for s in r["stubs"]], ["101", "102"])
+        self.assertEqual((r["month"], r["months"]), ("2026-10-H1", []))
+        ob._update(None, lambda x: x["id"] == r["id"], status=ob.SENT)
+        # The first half sent does not count October as reported.
+        self.run_at(NOV2)
+        [r2] = [x for x in ob.load() if x["kind"] == ob.MYB_INCOME and x["id"] != r["id"]]
+        self.assertEqual(r2["asked_month"], "2026-10")
+        r2 = ob.confirm(r2["id"], hooks.watch_of(self.chat), "2099-01-01 00:00:00+00:00")
+        r2 = hooks.take_answer(r2, self.chat, now=NOV2, search=self.stub_search, fetch=self.fetch)
+        self.assertEqual(r2["subject"], "Gig work income for Oct 16 to 31 2026")
+        self.assertEqual([s["job"] for s in r2["stubs"]], ["103"])
+        self.assertEqual((r2["month"], r2["months"]), ("2026-10", []))
+
+    def test_no_question_when_nothing_is_owed(self):
+        self.run_at(NOV2, owed_fn=lambda *a: False)
+        self.assertEqual([r for r in ob.load() if r["kind"] == ob.MYB_INCOME], [])
 
     def test_more_than_ten_stubs_go_as_one_merged_pdf(self):
         mails = {100 + n: (f"Fri, {n + 5:02d} Oct 2026 06:00:00 +0000", str(500 + n),
@@ -410,6 +529,27 @@ class PaystubTests(Case):
         self.assertTrue(fields["merged"])
         self.assertEqual(len(fields["attachments"]), 1)
         self.assertEqual(len(merged[0]), 11)
+        self.assertRegex(Path(fields["attachments"][0]).name, r"^[A-Za-z0-9._-]+$")
+
+    def test_stubs_go_under_plain_names_that_read_back(self):
+        fields = hooks.prepare_income({"id": "i000001"}, "rx", hooks.load_state(),
+                                      now=NOV2, search=self.stub_search, fetch=self.fetch)
+        for p in fields["attachments"]:
+            name = Path(p).name
+            self.assertRegex(name, r"^[A-Za-z0-9._-]+$")
+            self.assertNotIn("Pat", name)
+            # As the message centre hands it back, with its "_1".
+            back = name.replace(".pdf", "_1.pdf")
+            s = next(s for s in fields["stubs"] if s["job"] in name)
+            self.assertEqual(hooks.JOB_RE.search(back).group(1), s["job"])
+            self.assertEqual(hooks.stub_date(back).isoformat(), s["work_date"])
+            self.assertTrue(hooks.is_stub_file(back))
+
+    def test_upload_names_never_collide(self):
+        a = {"job": "", "work_date": "2026-10-03"}
+        first = hooks.upload_name(a)
+        self.assertEqual(first, "gighound-2026-10-03.pdf")
+        self.assertEqual(hooks.upload_name(a, ["/x/" + first]), "gighound-2026-10-03-2.pdf")
 
 
 class AnswerTests(Case):
@@ -471,7 +611,9 @@ class AnswerTests(Case):
         fetch = lambda acct, uid: stub_mail(stubs[uid][1], stubs[uid][2])
         with unittest.mock.patch.object(hooks, "mail_search", search), \
                 unittest.mock.patch.object(hooks, "mail_fetch", fetch), \
-                unittest.mock.patch.object(hooks, "clock", lambda: NOV2.replace(hour=16)):
+                unittest.mock.patch.object(hooks, "clock", lambda: NOV2.replace(hour=16)), \
+                unittest.mock.patch.object(friends, "load_roster", lambda: self.roster), \
+                unittest.mock.patch.object(hooks, "say", self.say_report):
             self.turn("Отправляю.")
         kinds = [k for k, _ in self.calls]
         self.assertEqual(kinds, ["whatsapp", "execute"])
@@ -479,6 +621,29 @@ class AnswerTests(Case):
         self.assertIn("Gig work income for October 2026", cmd)
         self.assertEqual(sum(1 for c in cmd if c == "--attach"), 3)
         self.assertEqual(ob.get(rid)["status"], ob.SENT)
+        # And then they are told it went, in their own language.
+        [(chat, text)] = self.reported
+        self.assertEqual(chat.jid, "p@lid")
+        self.assertIn("отправлены в MyBenefits", text)
+        self.assertIn("Gig work income for October 2026", text)
+
+    def say_report(self, chat, text, raw):
+        self.reported.append((chat, text))
+        return "d99", True
+
+    def test_the_report_without_an_id_says_it_may_show_later(self):
+        rec = {"kind": ob.MYB_INCOME, "chat_jid": "p@lid", "subject": "S",
+               "attachments": ["a"], "listed": False}
+        self.reported = []
+        hooks.report_to_chat(rec, True, roster=self.roster, say_fn=self.say_report)
+        [(_, text)] = self.reported
+        self.assertIn("1 файл", text)
+        self.assertIn("чуть позже", text)
+        hooks.report_to_chat(dict(rec, listed=True), False, roster=self.roster,
+                             say_fn=self.say_report)
+        self.assertIn("Не получилось", self.reported[-1][1])
+        self.assertIsNone(hooks.report_to_chat({"kind": ob.EMAIL}, True, roster=self.roster,
+                                               say_fn=self.say_report))
 
     def test_other_income_declined_sends_nothing_and_tells_the_owner(self):
         rid = self.asked()[ob.MYB_INCOME]["id"]
@@ -488,6 +653,20 @@ class AnswerTests(Case):
         self.assertEqual([k for k, _ in self.calls], ["whatsapp"])
         self.assertEqual(ob.get(rid)["status"], ob.DROPPED)
         self.assertTrue(any("cash work" in line for line in self.owner))
+
+    def test_a_first_away_is_asked_again_and_only_the_second_closes_it(self):
+        rid = self.asked(attest=True)[ob.MYB_DECLARE]["id"]
+        chat_benefits.decline([rid, "was", "in", "Quebec"], wd=str(self.work))
+        self.turn("Вы точно были за пределами Онтарио? Это может остановить доплаты.")
+        r = ob.get(rid)
+        self.assertEqual(r["status"], ob.SHOWN)
+        self.assertEqual(r["doubted"], "was in Quebec")
+        self.assertFalse(any("Quebec" in line for line in self.owner))
+        chat_benefits.decline([rid, "yes,", "Quebec", "a", "week"], wd=str(self.work))
+        self.turn("Понял, передам Ильгизу.")
+        self.assertEqual(ob.get(rid)["status"], ob.DROPPED)
+        self.assertTrue(any("Quebec a week" in line for line in self.owner))
+        self.assertEqual([k for k, _ in self.calls], ["whatsapp", "whatsapp"])
 
     def test_no_stubs_tells_them_in_one_line(self):
         rid = self.asked()[ob.MYB_INCOME]["id"]
@@ -536,6 +715,48 @@ class MyBenefitsRequestTests(unittest.TestCase):
         self.assertEqual((a["contentType"], a["fileSize"], a["programType"]), ("pdf", "10", "ONW"))
         self.assertEqual(base64.b64decode(a["fileContentBase64"]), b"%PDF-1.4 x")
 
+    class FakeM:
+        def __init__(self, lists):
+            self.lists = list(lists)
+
+            self.paths = []
+
+        def ok(self, path, default=None):
+            self.paths.append(path)
+            if not path.startswith("2wm/messages?"):
+                return {}
+            return self.lists.pop(0) if len(self.lists) > 1 else self.lists[0]
+
+    def test_a_send_without_an_id_is_found_in_the_list_after_a_wait(self):
+        old = {"id": "o1", "from": "C", "attr3": "C", "subject": "S"}
+        new = {"id": "n1", "from": "C", "attr3": "C", "subject": "S", "conversationId": "c9"}
+        m = self.FakeM([[old], [new, old]])
+        looks = []
+        row, _ = self.M.find_sent(m, {"o1"}, None, "S", None,
+                                  waits=(0, 0), sleep=lambda s: None, looks=looks)
+        self.assertEqual(row["id"], "n1")
+        self.assertEqual([x["found"] for x in looks], [None, "n1"])
+        # Each look opens the folder as the browser does, permission first.
+        self.assertEqual(m.paths[0], self.M.PERMISSION)
+
+    def test_a_send_never_listed_returns_the_list_instead(self):
+        staff = {"id": "s1", "from": "W", "attr3": "C", "subject": "S"}
+        m = self.FakeM([[staff]])
+        row, rows = self.M.find_sent(m, set(), None, "S", None,
+                                     waits=(0, 0, 0), sleep=lambda s: None)
+        self.assertIsNone(row)
+        self.assertEqual(self.M.folder_row(rows[0])["client"], False)
+
+    def test_names_with_special_characters_are_refused(self):
+        d = Path(tempfile.mkdtemp())
+        for bad in ("GigHound Pay Stub - Job 5 - October 3, 2026.pdf", "квитанция.pdf",
+                    "a&b.pdf", "-x.pdf"):
+            (d / bad).write_bytes(b"%PDF-1.4 x")
+            with self.assertRaises(SystemExit):
+                self.M.attachments([d / bad], "income", "ONW")
+        (d / "gighound-job5-2026-10-03.pdf").write_bytes(b"%PDF-1.4 x")
+        self.M.attachments([d / "gighound-job5-2026-10-03.pdf"], "income", "ONW")
+
     def test_the_upload_forms_limits_are_kept(self):
         d = Path(tempfile.mkdtemp())
         (d / "a.doc").write_bytes(b"x")
@@ -543,6 +764,12 @@ class MyBenefitsRequestTests(unittest.TestCase):
             self.M.attachments([d / "a.doc"], "income", "ONW")
         with self.assertRaises(SystemExit):
             self.M.attachments([d / "a.doc"] * 11, "income", "ONW")
+
+    def test_a_declaration_is_listed_once_submitted(self):
+        rows = [{"startDate": "2026-09-01", "endDate": "2026-09-30", "submittedDate": None},
+                {"startDate": "2026-08-01", "endDate": "2026-08-31", "submittedDate": "2026-09-02"}]
+        self.assertIsNone(self.M.match_declared(rows, "2026-09-01"))
+        self.assertIs(self.M.match_declared(rows, "2026-08-01"), rows[1])
 
     def test_the_declaration_answers_no_for_whoever_is_unanswered(self):
         ctx = {"attestationInd": True, "startDate": "2026-10-01", "endDate": "2026-10-31",
@@ -579,6 +806,80 @@ class MyBenefitsRequestTests(unittest.TestCase):
         self.assertNotIn(base64.b64encode(b"%PDF-1.4 secret-bytes").decode(), text)
         self.assertIn("DRY RUN", text)
         session.post.assert_not_called()
+
+
+class ChaseUnlisted(Case):
+    """A send the folder did not list is looked for again in working hours."""
+
+    def put(self, **kw):
+        rec = dict(id="i1", kind=ob.MYB_INCOME, status=ob.SENT, subject="Gig work income for October 1 to 15 2026",
+                   sent_at="2026-10-19 14:29:00+00:00", sent_id="", listed=False, send_log="/x/log.json")
+        rec.update(kw)
+        ob._write(Path(os.environ["WHATSAPP_OUTBOX_FILE"]), {"records": [rec]})
+
+    def record(self):
+        return ob.load()[0]
+
+    def answer(self, text):
+        calls = []
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, text, "")
+        return run, calls
+
+    def test_work_end(self):
+        # Monday 10:29 local: that day's 16:30. Friday 17:00: Monday's.
+        self.assertEqual(hooks.work_end(datetime(2026, 10, 19, 14, 29, tzinfo=timezone.utc)),
+                         datetime(2026, 10, 19, 20, 30, tzinfo=timezone.utc))
+        self.assertEqual(hooks.work_end(datetime(2026, 10, 23, 21, 0, tzinfo=timezone.utc)),
+                         datetime(2026, 10, 26, 20, 30, tzinfo=timezone.utc))
+
+    def test_found_sets_the_id(self):
+        self.put()
+        run, calls = self.answer("sent  id: 26565823  conversation: c9\nlisted: yes\n")
+        did = hooks.chase_unlisted(datetime(2026, 10, 19, 15, 0, tzinfo=timezone.utc), run=run)
+        self.assertEqual(did, ["found i1 as 26565823"])
+        self.assertIn("--after", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--log") + 1], "/x/log.json")
+        r = self.record()
+        self.assertEqual((r["sent_id"], r["listed"], r["chases"]), ("26565823", True, 1))
+
+    def test_every_half_hour_in_working_hours_only(self):
+        self.put(chased_at="2026-10-19T14:45:00+00:00", chases=1)
+        run, calls = self.answer("listed: no\nfolder: []\n")
+        hooks.chase_unlisted(datetime(2026, 10, 19, 15, 0, tzinfo=timezone.utc), run=run)
+        self.assertEqual(calls, [])
+        hooks.chase_unlisted(datetime(2026, 10, 19, 15, 16, tzinfo=timezone.utc), run=run)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.record()["chases"], 2)
+        # Sent after hours, it waits for 8:30 the next working morning.
+        self.put(sent_at="2026-10-19 23:00:00+00:00")
+        hooks.chase_unlisted(datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc), run=run)
+        self.assertEqual(len(calls), 1)
+
+    def test_gives_up_after_the_working_day(self):
+        self.put(chases=12)
+        run, calls = self.answer("")
+        did = hooks.chase_unlisted(datetime(2026, 10, 19, 21, 0, tzinfo=timezone.utc), run=run)
+        self.assertEqual(did, ["gave up looking for i1"])
+        self.assertEqual(calls, [])
+        self.assertTrue(self.record()["chase_gave_up"])
+        self.assertEqual(hooks.chase_unlisted(datetime(2026, 10, 20, 15, 0, tzinfo=timezone.utc), run=run), [])
+
+    def test_a_declaration_is_looked_for_by_its_period(self):
+        self.put(kind=ob.MYB_DECLARE, period_start="2026-09-01")
+        run, calls = self.answer("sent  id: declaration:2026-09-01:2026-09-30  "
+                                 "submitted: 2026-10-19\nlisted: yes\n")
+        hooks.chase_unlisted(datetime(2026, 10, 19, 15, 0, tzinfo=timezone.utc), run=run)
+        self.assertEqual(calls[0][calls[0].index("--declaration") + 1], "2026-09-01")
+        self.assertEqual(self.record()["sent_id"], "declaration:2026-09-01:2026-09-30")
+
+    def test_listed_or_with_an_id_is_left_alone(self):
+        run, calls = self.answer("")
+        for kw in ({"listed": True}, {"sent_id": "5"}, {"kind": ob.EMAIL}):
+            self.put(**kw)
+            hooks.chase_unlisted(datetime(2026, 10, 19, 15, 0, tzinfo=timezone.utc), run=run)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

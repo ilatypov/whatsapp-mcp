@@ -1459,7 +1459,9 @@ def deliver(roster, d, prefix, quote, attachment, retry_hint=False):
     drafts.mark_sent(d["id"], (result or {}).get("message_id"))
     # After the WhatsApp message and never before it: what the person said
     # yes to goes now, and what this draft showed them counts as seen.
-    for line in (chat_outbox.reply_went_out(d["id"]) if d.get("outbox") else []):
+    import mybenefits_hooks
+    for line in (chat_outbox.reply_went_out(d["id"], report=mybenefits_hooks.report_to_chat)
+                 if d.get("outbox") else []):
         print(line)
     if attachment:
         sent = file_offers.find(attachment)

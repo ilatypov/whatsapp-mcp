@@ -2212,8 +2212,8 @@ def settle_outbox(chat, space, trigger_ts):
     for rid in confirms[:1]:
         try:
             record = chat_outbox.confirm(rid, watch, trigger_ts)
-            # The paystubs are gathered at the yes, not at the asking: the
-            # 30 days are the ones before the yes. A set that must not go
+            # The paystubs are gathered at the yes, not at the asking: what
+            # is unfiled then is what goes. A set that must not go
             # is held here, before the reply, so the reply can say so.
             if record.get("kind") in chat_outbox.ASKED:
                 record = mybenefits_hooks.take_answer(record, chat)
@@ -2227,6 +2227,9 @@ def settle_outbox(chat, space, trigger_ts):
     for rid, reason in declines[:2]:
         try:
             record = chat_outbox.decline(rid, watch, trigger_ts, reason)
+            if record.get("doubted_now"):
+                log(f"Outbox for {chat.label}: {rid} asked again before it closes: {reason}")
+                continue
             problems.append(Held(f"{chat_outbox.describe(record)} not sent, on their "
                                  f"answer: {reason}"))
         except chat_outbox.Refused as e:
@@ -2345,7 +2348,9 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
             bind_outbox(record, admitted, confirmed)
             # After the reply, never ahead of it: the email or message its
             # yes released goes now, and what it showed counts as seen.
-            went = (chat_outbox.reply_went_out(record["id"])
+            import mybenefits_hooks
+            went = (chat_outbox.reply_went_out(record["id"],
+                                               report=mybenefits_hooks.report_to_chat)
                     if admitted or confirmed else [])
             for line in went:
                 log(f"Outbox for {chat.label}: {line}")
