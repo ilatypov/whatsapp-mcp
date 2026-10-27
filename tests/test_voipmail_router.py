@@ -34,6 +34,18 @@ class InreachTest(unittest.TestCase):
         out = vr.inreach_extract("4178) - JOHN DOEGroup Message: Going to bed inreachlink.com/gY (41.16, -123.")
         self.assertTrue(out.startswith("John Doe (inReach): Going to bed"))
 
+    def test_garmin_mail(self):
+        body = ("Made it to camp. \n\nView the location or send a reply to Required Name:\n"
+                "https://inreachlink.com/gQ9\n\nRequired Name sent this message from: Lat 41.1 Lon -123.4\n")
+        msg = vr.parse_garmin('"Required Name (via inReach)" <no.reply.inreach@garmin.com>', body)
+        self.assertEqual(msg["kind"], "inreach")
+        self.assertEqual(msg["text"], "inReach: Made it to camp.\nmap: https://inreachlink.com/gQ9")
+        self.assertEqual(vr.classify(msg, {})[0], "inreach")
+
+    def test_sms_and_mail_share_a_key(self):
+        sms = vr.inreach_extract("Group Message: Made it to camp. inreachlink.com/gQ9 (41.1, -123.4) - JOHN DOE")
+        self.assertEqual(vr.inreach_key(sms), vr.inreach_key("x\nmap: https://inreachlink.com/gQ9"))
+
     def test_media_notice(self):
         self.assertIn("Garmin Messenger", vr.inreach_extract("You have been sent a photo. Download the Garmin Messenger app to view the photo. messenger.garmin.com/app"))
 
@@ -63,6 +75,11 @@ class InreachTest(unittest.TestCase):
 
     def test_family_caller_by_name_in_text(self):
         for text in ("Привет, это Азат", "azat here", "передай Азату"):
+            msg = sms(text, caller="Anonymous")
+            self.assertEqual(vr.classify(msg, CFG)[0], "family", text)
+
+    def test_family_number_read_out_in_text(self):
+        for text in ("please call us back at 408-555-0100", "at 555 0100."):
             msg = sms(text, caller="Anonymous")
             self.assertEqual(vr.classify(msg, CFG)[0], "family", text)
 

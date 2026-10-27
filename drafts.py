@@ -120,11 +120,14 @@ def get(draft_id, path=None):
 
 def add(chat_jid, chat_label, text, prefix="", attachment=None, gif=False,
         reply_to=None, trigger=None, lang="", path=None, stateless=False,
-        react=None, react_to=None):
+        react=None, react_to=None, more=None):
     """Queue a draft and return the stored record (with its new id).
 
     `react`/`react_to` make it a reaction draft instead: sending it puts that
     emoji on message `react_to` in the chat, and `text` is then empty.
+
+    `more` is the [(path, gif)] files that follow the first one, each sent as
+    a message of its own after the reply.
 
     `stateless` marks a draft written outside the chat's live session -- one
     the owner asked for by hand. That session never saw it, so whoever sends
@@ -150,6 +153,8 @@ def add(chat_jid, chat_label, text, prefix="", attachment=None, gif=False,
             "created": _now(),
             "status": PENDING,
         }
+        if more:
+            record["more_attachments"] = [[p, bool(g)] for p, g in more]
         if react:
             record["react"] = react
             record["react_to"] = react_to
@@ -230,37 +235,48 @@ def clear_held(chat_jid, upto_ts=None, path=None):
         _write(target, data)
 
 
-def request_redraft(chat_jid, from_ts, path=None):
+def request_redraft(chat_jid, from_ts, note="", path=None):
     """Ask the watcher to re-read this chat from `from_ts` and draft again.
 
     The held list is cleared with the request: everything from that point on
     is about to be read again, and whatever is not answered will be held anew.
+    `note` is what the owner said the new draft should do, carried to the
+    turn that writes it.
     """
     target = Path(path) if path else drafts_path()
     with _locked(target):
         data = _read(target)
         hold = data["holds"].setdefault(chat_jid, {})
         hold["redraft_from"] = str(from_ts)
+        if note:
+            hold["redraft_note"] = note
+        else:
+            hold.pop("redraft_note", None)
         hold["messages"] = []
         _write(target, data)
 
 
-def take_redraft(chat_jid, path=None):
-    """Consume a pending redraft request, returning its watermark or None."""
+def take_redraft(chat_jid, path=None, with_note=False):
+    """Consume a pending redraft request, returning its watermark or None.
+
+    With `with_note` the answer is (watermark, the owner's note or ""), and
+    (None, "") when nothing was asked for.
+    """
     target = Path(path) if path else drafts_path()
     # Polled for every chat on every pass; the common answer is "nothing",
     # and that answer does not need the lock.
     data = _read(target)
     if not ((data.get("holds") or {}).get(chat_jid) or {}).get("redraft_from"):
-        return None
+        return (None, "") if with_note else None
     with _locked(target):
         data = _read(target)
         hold = data["holds"].get(chat_jid) or {}
         from_ts = hold.pop("redraft_from", None)
+        note = hold.pop("redraft_note", "") if from_ts is not None else ""
         if from_ts is None:
-            return None
+            return (None, "") if with_note else None
         _write(target, data)
-    return from_ts
+    return (from_ts, note) if with_note else from_ts
 
 
 def request_session_drop(chat_jid, path=None):
@@ -312,6 +328,7 @@ def summarize(record, width=160):
     if len(text) > width:
         text = text[: width - 1] + "…"
     mark = {PENDING: "·", SENT: "✓", DROPPED: "✗"}.get(record.get("status"), "?")
-    extra = (" +file" if record.get("attachment") else "") + (
+    files = bool(record.get("attachment")) + len(record.get("more_attachments") or ())
+    extra = ((" +file" if files == 1 else f" +{files} files") if files else "") + (
         " +outbox" if record.get("outbox") else "")
     return f"{mark} {record.get('id')}  {record.get('chat_label')}{extra}: {text}"

@@ -414,6 +414,12 @@ def myb_command(record, body_file, execute):
         cmd += ["--reply", record["conversation"]]
     else:
         cmd += ["--subject", record["subject"]]
+    # A turn's proposal never carries a file (check_myb_fields); one the
+    # owner set up may, filed under its own category.
+    for a in record.get("attachments") or ():
+        cmd += ["--attach", a]
+    if record.get("attachments"):
+        cmd += ["--category", record.get("category") or "income"]
     cmd += ["--body-file", body_file, "--execute" if execute else "--dry-run"]
     return cmd
 
@@ -735,6 +741,9 @@ def preview(record, lang="en"):
                  if record.get("conversation") else L["myb_new"]]
         if not record.get("conversation"):
             lines.append(f"{L['subject']}: {record.get('subject') or ''}")
+        if record.get("attachments"):
+            lines.append(f"{L['files']}: " + ", ".join(
+                os.path.basename(a) for a in record["attachments"]))
     lines += ["", record.get("body") or ""]
     if record.get("ref"):
         lines += ["", L["quoted"]]

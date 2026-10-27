@@ -71,7 +71,14 @@ from wa_watcher_common import quote_lines  # noqa: E402
 CONFIG = Path.home() / ".config" / "voipmail" / "routes.json"
 STATE = Path.home() / ".local" / "state" / "voipmail" / "seen.json"
 WHISPER_PY = HERE / ".whisper-venv" / "bin" / "python"
-FROM_RE = r"noreply@voipinterface\.net|sms@voip\.ms|noreply@voip\.ms"
+FROM_RE = (r"noreply@voipinterface\.net|sms@voip\.ms|noreply@voip\.ms"
+           r"|no\.reply\.inreach@garmin\.com")
+# Garmin mails each inReach message to the addresses on the sender's
+# contact list, alongside (or, once they text people's own phones, in place
+# of) the SMS through the voip.ms gateway.
+GARMIN_FROM = "no.reply.inreach@garmin.com"
+# What Garmin puts in the From name when the device has no name set.
+GARMIN_NO_NAME = "Required Name"
 # noreply@voip.ms also sends account notices; only these are messages.
 CALL_SUBJECT = "Your call transcription"
 LOOKBACK_DAYS = 14
@@ -158,6 +165,12 @@ def parse(cid):
     body = text.split("--- part 1/", 1)[-1].split("\n", 1)[-1]
     body = body.split("\n--- part ", 1)[0].strip()
     msg = {"cid": cid, "subject": subject, "audio": None}
+    sender = re.search(r"^From:\s*(.*)$", text, re.M)
+    if sender and GARMIN_FROM in sender.group(1):
+        msg.update(parse_garmin(sender.group(1), body))
+        msg["when"] = local_time(
+            re.search(r"^Date:\s*(.*)$", text, re.M).group(1))
+        return msg
     m = re.search(r'from "([^"]*)" <([^>]*)>', subject)
     if subject.startswith(CALL_SUBJECT):
         msg.update(parse_call(body, subject))
@@ -181,6 +194,31 @@ def parse(cid):
         msg["duration"] = ""
         msg["text"] = body
     return msg
+
+
+def parse_garmin(sender, body):
+    """A Garmin inReach mail -> the router's fields, with `text` already the
+    line the family chat gets: the words, then the map link."""
+    name = re.match(r'\s*"?(.*?)\s*\(via inReach\)', sender)
+    name = name.group(1).strip() if name else ""
+    words = body.split("View the location or send a reply", 1)[0].strip()
+    if "messenger.garmin.com" in body and not words:
+        words = "a photo or voice message was sent, it opens only in the Garmin Messenger app"
+    link = INREACH_LINK.search(body)
+    who = name if name and name != GARMIN_NO_NAME else ""
+    out = f"{who} (inReach): {' '.join(words.split())}" if who else \
+        f"inReach: {' '.join(words.split())}"
+    if link:
+        out += f"\nmap: https://{link.group(0)}"
+    return {"kind": "inreach", "caller_name": name, "caller": "",
+            "duration": "", "text": out}
+
+
+def inreach_key(text):
+    """The inreachlink id a relay carries, the one thing the SMS and the
+    mail of the same message share; None if it has none."""
+    m = INREACH_LINK.search(text or "")
+    return "inreach:" + m.group(0).rsplit("/", 1)[-1].rstrip(").,") if m else None
 
 
 # One row of the phrase table as mail-show flattens it: the cells run
@@ -279,10 +317,11 @@ def inreach_extract(text, from_gateway=False):
     body = INREACH_TAIL.sub(" / ", t)
     if name:
         body = body.replace(name.group(1), " ")
+    body = body.replace(GARMIN_NO_NAME, " ")
     parts = [p.strip(" -/") for p in re.split(r"Group Message:| / ", body)]
     body = " / ".join(p for p in parts if p)
-    who = name.group(1).title() if name else "inReach"
-    out = f"{who} (inReach): {body}"
+    out = (f"{name.group(1).title()} (inReach): {body}" if name
+           else f"inReach: {body}")
     if link:
         out += f"\nmap: https://{link.group(0)}"
     return out
@@ -296,8 +335,14 @@ def caller_chat(msg, cfg):
 
 def family_caller(msg, cfg):
     """True if family_callers has this number, or a family_words word starts
-    a word of the caller name or the message (Azat, Азата, Азату...)."""
+    a word of the caller name or the message (Azat, Азата, Азату...).
+    A family_callers number read out in the message counts too, since some
+    of those callers ring from withheld or rotating numbers."""
     if any(same_number(msg["caller"], n) for n in cfg["family_callers"]):
+        return True
+    digits = re.sub(r"\D", "", msg["text"])
+    if any(len(n) >= 7 and re.sub(r"\D", "", n)[-7:] in digits
+           for n in cfg["family_callers"]):
         return True
     said = f'{msg["caller_name"]} {msg["text"]}'
     return any(re.search(r"\b" + re.escape(w), said, re.IGNORECASE)
@@ -306,6 +351,8 @@ def family_caller(msg, cfg):
 
 def classify(msg, cfg):
     """-> (route, essential). Caller id first, then one model call."""
+    if msg["kind"] == "inreach":
+        return "inreach", msg["text"]
     if any(same_number(msg["caller"], n) for n in cfg["own_numbers"]):
         return "own", ""
     if caller_chat(msg, cfg):
@@ -453,11 +500,19 @@ def main():
             continue
         msg = parse(r["cid"])
         route, essential = classify(msg, cfg)
+        # The same inReach message can come as an SMS and as a mail: the
+        # first to arrive is relayed, the other only marked seen.
+        key = inreach_key(essential) if route == "inreach" else None
+        dup = key in seen and not a.cid
         print(f"{dt.datetime.now():%F %T} {msg['cid'][:12]} {msg['kind']} "
-              f"{msg['caller']} -> {route}", flush=True)
-        deliver(msg, route, essential, cfg, a.dry_run)
+              f"{msg['caller']} -> {route}{' (already relayed)' if dup else ''}",
+              flush=True)
+        if not dup:
+            deliver(msg, route, essential, cfg, a.dry_run)
         if not a.dry_run and not a.cid:
             seen.add(r["cid"])
+            if key:
+                seen.add(key)
             save_seen(seen)
 
 

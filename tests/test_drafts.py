@@ -219,8 +219,6 @@ class WatcherDecisionTests(unittest.TestCase):
         self.assertTrue(self.w.NOTIFY_PREFIX.startswith("[claude] "))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class HoldTests(unittest.TestCase):
@@ -268,6 +266,13 @@ class HoldTests(unittest.TestCase):
         self.assertEqual(drafts.held("a@lid"), [])
         self.assertEqual(drafts.take_redraft("a@lid"), "2026-09-21 09:00:00+00:00")
         self.assertIsNone(drafts.take_redraft("a@lid"))
+
+    def test_a_redraft_request_carries_the_owners_note_once(self):
+        drafts.request_redraft("a@lid", "2026-09-21 09:00:00+00:00",
+                               note="say yes, after six")
+        self.assertEqual(drafts.take_redraft("a@lid", with_note=True),
+                         ("2026-09-21 09:00:00+00:00", "say yes, after six"))
+        self.assertEqual(drafts.take_redraft("a@lid", with_note=True), (None, ""))
 
     def test_a_session_drop_is_taken_once_and_leaves_the_hold_alone(self):
         drafts.note_held("a@lid", self.held_msg("M1", "2026-09-21 10:00:00+00:00"))
@@ -359,3 +364,92 @@ class HoldingWatcherTests(unittest.TestCase):
         self.assertEqual(
             self.state["chats"][self.chat.jid]["last_timestamp"],
             "2026-09-21 10:05:00+00:00")
+
+    def test_a_redraft_note_reaches_the_turn_that_answers(self):
+        record = drafts.add(self.chat.jid, "Anna", "да, дома")
+        self.w.poll_chat(self.state, self.roster, self.chat)  # holds M2
+        drafts.mark_dropped(record["id"], reason="superseded")
+        drafts.request_redraft(self.chat.jid, "2026-09-21 10:00:00+00:00",
+                               note="say no")
+        seen = []
+        with unittest.mock.patch.object(
+                self.w, "handle_message",
+                lambda roster, chat, row, cursor, **kw:
+                seen.append(cursor.get("redraft_note"))):
+            self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(seen, ["say no"])
+
+
+class AlbumWatcherTests(HoldingWatcherTests):
+    """Several caption-less attachments in a row are one post: one turn sees
+    them all, and the cursor moves past every part, so the rest are neither
+    answered again nor held behind the draft that answers the first."""
+
+    ROWS = [("P1", "", "2026-09-21 10:05:00+00:00", 0, "image", "a.jpg", None),
+            ("P2", "", "2026-09-21 10:05:00+00:00", 0, "image", "b.jpg", None),
+            ("P3", "", "2026-09-21 10:05:20+00:00", 0, "image", "c.jpg", None)]
+
+    def setUp(self):
+        super().setUp()
+        self.albums = []
+        h = unittest.mock.patch.object(
+            self.w, "handle_message",
+            lambda roster, chat, row, cursor, album=(), **kw: (
+                self.handled.append(row[0]),
+                self.albums.append([r[0] for r in album])))
+        h.start()
+        self.addCleanup(h.stop)
+
+    def cursor(self):
+        return self.state["chats"][self.chat.jid]
+
+    def test_one_turn_answers_the_whole_burst(self):
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, ["P1"])
+        self.assertEqual(self.albums, [["P2", "P3"]])
+        self.assertEqual(self.cursor()["last_timestamp"], "2026-09-21 10:05:20+00:00")
+
+    def test_a_part_that_lands_after_the_turn_is_stepped_over_not_held(self):
+        self.ROWS = self.ROWS[:1]
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        drafts.add(self.chat.jid, "Anna", "это копия письма")
+        self.ROWS = [("P2", "", "2026-09-21 10:05:01+00:00", 0, "image", "b.jpg", None)]
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, ["P1"])
+        self.assertEqual(drafts.held(self.chat.jid), [])
+        self.assertEqual(self.cursor()["last_timestamp"], "2026-09-21 10:05:01+00:00")
+
+    def test_text_in_between_ends_the_post(self):
+        self.ROWS = [self.ROWS[0],
+                     ("T", "смотрите", "2026-09-21 10:05:01+00:00", 0, None, None, None),
+                     self.ROWS[1]]
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, ["P1", "T", "P2"])
+
+    def test_an_attachment_long_after_is_a_new_post(self):
+        self.ROWS = [self.ROWS[0],
+                     ("P9", "", "2026-09-21 10:30:00+00:00", 0, "image", "z.jpg", None)]
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, ["P1", "P9"])
+
+    def test_a_held_post_is_held_once_and_a_redraft_reads_it_whole(self):
+        record = drafts.add(self.chat.jid, "Anna", "да, дома")
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual([m["id"] for m in drafts.held(self.chat.jid)], ["P1"])
+        drafts.mark_dropped(record["id"], reason="superseded")
+        drafts.request_redraft(self.chat.jid, "2026-09-21 10:00:00+00:00")
+        self.w.poll_chat(self.state, self.roster, self.chat)
+        self.assertEqual(self.handled, ["P1"])
+        self.assertEqual(self.albums, [["P2", "P3"]])
+
+    # The inherited tests are about text messages and do not apply here.
+    test_a_waiting_draft_holds_the_next_message_instead_of_answering_it = None
+    test_nothing_waiting_means_the_message_is_answered_as_usual = None
+    test_a_draft_in_the_linked_chat_holds_this_one_too = None
+    test_a_session_drop_reaches_the_running_watcher = None
+    test_a_redraft_request_rewinds_the_cursor_past_the_held_message = None
+    test_a_redraft_note_reaches_the_turn_that_answers = None
+
+
+if __name__ == "__main__":
+    unittest.main()

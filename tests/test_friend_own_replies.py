@@ -134,6 +134,13 @@ class FormatHistoryFoldingTests(unittest.TestCase):
         history = w.format_history(self.roster, self.chat, pairs, own)
         self.assertEqual(history.count("перезвоню позже"), 1)
 
+    def test_a_relay_post_is_attributed_to_the_relay_not_the_owner(self):
+        pairs = [self.stored_row("2026-09-21 10:00:00+00:00",
+                                 "\U0001F4E2 Voicemail from 519...", is_from_me=1)]
+        history = w.format_history(self.roster, self.chat, pairs)
+        self.assertIn(w.RELAY_SPEAKER, history)
+        self.assertNotIn(f"{w.OWNER}:", history)
+
     def test_own_replies_are_interleaved_in_timestamp_order(self):
         pairs = [self.stored_row("2026-09-21 10:00:00+00:00", "вопрос")]
         own = [{"ts": "2026-09-21 10:10:00+00:00", "text": "ответ позже"}]

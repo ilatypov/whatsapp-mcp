@@ -139,6 +139,14 @@ LANG_NAMES = {
 AI_TAG_RE = re.compile(
     r"^\[(?:ai|claude|ии|ші|шi|ia|ki|si)\]\s", re.IGNORECASE
 )
+# A voice note's transcript, echoed under it, carries no tag at all: it is the
+# speaker's own words, and "[ai]" in front of them read as the bot claiming
+# them. It opens with the microphone instead (wa_watcher_common.VOICE_MARK,
+# repeated here so this module stays free of the watcher imports), and that
+# mark is as much our signature as a tag is. Only in the echo's own shape --
+# the mark, maybe a label, then the words quoted on the next line -- so a
+# person who sends a microphone emoji is still a person.
+VOICE_ECHO_RE = re.compile("^\U0001f3a4[^\\n]*\\n> ")
 
 CYRILLIC_RE = re.compile(r"[Ѐ-ӿ]")
 LATIN_RE = re.compile(r"[A-Za-z]")
@@ -153,8 +161,10 @@ RU_WORDS = ("спасибо", "пожалуйста", "хорошо", "сейч�
 
 
 def is_ai_message(content):
-    """True for a message one of these bots wrote, in any language."""
-    return bool(content and AI_TAG_RE.match(content.strip()))
+    """True for a message one of these bots wrote, in any language -- a
+    tagged reply or an untagged transcript echo."""
+    t = (content or "").strip()
+    return bool(t and (AI_TAG_RE.match(t) or VOICE_ECHO_RE.match(t)))
 
 
 def strip_ai_tag(text):

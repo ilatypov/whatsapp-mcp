@@ -52,6 +52,7 @@ into the conversation -- the text-only history above still gets resent every
 turn, so raw image tokens would otherwise get re-spent turn after turn
 instead of being paid for once."""
 
+import calendar
 import json
 import os
 import re
@@ -71,6 +72,7 @@ import lane_runner
 import lanes
 import model_guard
 import context_savings
+import drafts
 import usage_budget
 from wa_watcher_common import (
     PROJECT_DIR,
@@ -135,7 +137,9 @@ REPLY_PREFIX = "[claude] "
 # auth alert lands here too, as "[auth] ..."; taken for a message, it is a
 # turn that fails auth, which raises another alert -- on 2026-10-09 that ran
 # every 20s until the watcher was stopped.
-OWN_PREFIXES = (REPLY_PREFIX, "[auth] ", *RELAY_PREFIXES)
+# A voice note's echoed transcript opens with VOICE_MARK and no tag (see
+# voice_echo), whichever watcher sent it.
+OWN_PREFIXES = (REPLY_PREFIX, "[auth] ", *RELAY_PREFIXES, VOICE_MARK)
 CLAUDE_TIMEOUT = 900
 # Which model answers here. Unset, the CLI's own default (~/.claude/settings.json)
 # decides, which is what this watcher did before the variable existed -- so the
@@ -979,9 +983,10 @@ def model_args():
     return ["--model", model] if model else []
 
 
-def send_reply(text, media_path=None, gif=False, reply_to_message_id=None):
+def send_reply(text, media_path=None, gif=False, reply_to_message_id=None,
+               prefix=REPLY_PREFIX):
     return _send_reply(
-        CHAT_JID, REPLY_PREFIX, text, media_path=media_path, gif=gif,
+        CHAT_JID, prefix, text, media_path=media_path, gif=gif,
         reply_to_message_id=reply_to_message_id,
     )
 
@@ -1610,7 +1615,9 @@ def echo_transcript(msg_id, media_type, filename, tag,
     text = transcript_text(desc)
     if not text:
         return ""
-    body = voice_echo(text, TRANSCRIPT_LIMIT)
+    # The lane's tag rides after the mark, not before it: "[o] " at the start
+    # would address the lane, and no "[claude] " -- the words are the owner's.
+    body = voice_echo(text, TRANSCRIPT_LIMIT, label=tag)
     log(f"Transcript [{msg_id}] ({filename or 'unnamed'}) -> "
         f"{tag.strip() or lanes.DIRECT_PREFIX}: {' '.join(text.split())[:200]}")
     if transcript_already_echoed(CHAT_JID, msg_id):
@@ -1625,7 +1632,7 @@ def echo_transcript(msg_id, media_type, filename, tag,
     try:
         # Quoting the recording, so the words sit under the audio they came
         # from however many lanes have spoken since.
-        send_reply(f"{tag}{body}", reply_to_message_id=msg_id)
+        send_reply(body, reply_to_message_id=msg_id, prefix="")
     except Exception as e:
         log(f"Could not echo the transcript of [{msg_id}]: {e}")
     return text
@@ -1857,14 +1864,23 @@ class _NothingToSend(Exception):
 
 
 # What the user's own reactions in this chat mean. A thumbs-up or a check on
-# the "Reply GO" question is a GO; a thumbs-up on a friend-watcher draft
-# notice sends that draft; a reaction on a reply that asked something is an
+# the "Reply GO" question is a GO; a thumbs-up on a reply that reports a
+# draft made or changed -- a friend-watcher notice, a lane's "queued as d7",
+# a wadraft result -- sends the latest waiting version of it (see
+# reported_draft); a reaction on a reply that asked something is an
 # answer and gets a turn; anything else is an acknowledgement, carried into
 # that lane's next prompt so the model knows it landed, and costs no turn.
 GO_REACTIONS = ("\U0001f44d", "✅", "\U0001f44c")
 SEND_REACTIONS = ("\U0001f44d",)
 DONE_REACTION = "✅"
 NOTICE_SEND_RE = re.compile(r"send it with: wadraft send (\S+)")
+DRAFT_ID_RE = re.compile(r"(?<![\w/.-])(d\d+)\b")
+# A reply reports a draft when that draft was made or changed in the hour
+# before the reply went out -- the length of a long turn. A reply naming an
+# old draft in passing ("d378 is still waiting") is not a report, and a 👍
+# on it is only an acknowledgement.
+DRAFT_REPORT_WINDOW = 3600
+DRAFT_REPORT_SLACK = 120
 REACTION_EXCERPT = 300
 
 
@@ -1928,6 +1944,72 @@ def take_reaction_notes(state, key):
         return ""
     return ("(Since your last reply the user reacted: "
             + "; ".join(notes) + ")\n")
+
+
+def _epoch(stamp):
+    """Seconds since the epoch for a store or drafts timestamp, or None.
+    Both are UTC ISO text; the bridge's carries nanoseconds."""
+    if not stamp:
+        return None
+    m = re.match(r"(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)", str(stamp))
+    if not m:
+        return None
+    return calendar.timegm(time.strptime(f"{m.group(1)} {m.group(2)}",
+                                         "%Y-%m-%d %H:%M:%S"))
+
+
+def reported_draft(text, posted, records=None):
+    """The draft a 👍 on this reply should send: (id, None) or (None, why).
+
+    `posted` is when the reply went out. Only drafts the reply reports --
+    named in it, and made or changed within DRAFT_REPORT_WINDOW before it --
+    count; (None, None) means it reports none, and the reaction is read the
+    ordinary way. Of those, the latest waiting version wins: a reported
+    draft still pending, or, for one since dropped (redrafted, replaced),
+    the newest pending draft for the same chat made after it. So a thumbs-up
+    on an old notice sends what replaced it, never the dropped words."""
+    ids = list(dict.fromkeys(DRAFT_ID_RE.findall(text or "")))
+    if not ids:
+        return None, None
+    records = drafts.load() if records is None else records
+    by_id = {r.get("id"): r for r in records}
+    posted = _epoch(posted)
+
+    def reported(r):
+        if posted is None:
+            return False
+        for field in ("created", "updated"):
+            t = _epoch(r.get(field))
+            if (t is not None and posted - DRAFT_REPORT_WINDOW <= t
+                    <= posted + DRAFT_REPORT_SLACK):
+                return True
+        return False
+
+    def seq(r):
+        return int(r["id"][1:])
+
+    named = [by_id[i] for i in ids if i in by_id and reported(by_id[i])]
+    if not named:
+        return None, None
+    waiting = []
+    for r in named:
+        if r.get("status") == drafts.PENDING:
+            waiting.append(r)
+        elif r.get("status") == drafts.DROPPED:
+            waiting += [o for o in records
+                        if o.get("status") == drafts.PENDING
+                        and o.get("chat_jid") == r.get("chat_jid")
+                        and seq(o) > seq(r)]
+    if waiting:
+        return max(waiting, key=seq)["id"], None
+    # A 👍 on "I sent d7" is just an acknowledgement; only a draft dropped
+    # with nothing after it is worth a word.
+    gone = [r for r in named if r.get("status") != drafts.SENT]
+    if not gone:
+        return None, None
+    return None, "; ".join(
+        f"{r['id']} was {r.get('status', 'gone')}, with nothing after it"
+        for r in gone)
 
 
 def send_draft_by_reaction(draft_id, notice_id):
@@ -2013,13 +2095,25 @@ def process_reactions(state, runner):
         target_id = r["message_id"]
         log(f"User reacted {emoji} to [{target_id}]: {target[:120]}")
         sent = NOTICE_SEND_RE.search(target)
+        report, why = (None, None)
+        if base in SEND_REACTIONS:
+            try:
+                report, why = reported_draft(target, r.get("target_timestamp"))
+            except Exception as e:
+                log(f"Could not read the drafts for a reaction: {e}")
+            if why:
+                # Dropped with nothing after it: an acknowledgement, logged.
+                log(f"Thumbs-up on a draft report, nothing waiting: {why}")
         if (base in GO_REACTIONS and state.get("pending_sudo_confirmation")
                 and "reply go to allow this command" in target.lower()):
             state["pending_sudo_confirmation"] = False
             run_reaction_turn(state, runner, lanes.DIRECT_PREFIX, None,
                               f"GO (reacted {emoji} to your question)",
                               target_id, allow_sudo=True)
+        elif report:
+            send_draft_by_reaction(report, target_id)
         elif sent and base in SEND_REACTIONS:
+            # A notice whose draft is gone: wadraft says why.
             send_draft_by_reaction(sent.group(1), target_id)
         elif sent:
             # Any other emoji on a draft notice means nothing to anyone.

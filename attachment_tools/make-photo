@@ -102,6 +102,7 @@ arrow are measured in the cropped picture. Draw, then Read the result and
 look at it -- an arrow pointing at the wrong thing is worse than no arrow.
 """
 
+import json
 import os
 import sys
 
@@ -116,6 +117,7 @@ from PIL import (  # noqa: E402
 )
 
 MAX_OPS = 60
+RECIPE_SUFFIX = ".recipe.json"   # friend_ai_watcher.RECIPE_SUFFIX
 MAX_PIXELS = 50_000_000     # a 50 MP source is a mistake, not a photo
 MAX_SIDE = 8000
 MAX_TEXT = 400
@@ -665,6 +667,14 @@ def main():
         photo.img.save(path, "PNG", optimize=True)
     print(f"{original[0]}x{original[1]} -> {photo.size[0]}x{photo.size[1]}",
           file=sys.stderr)
+    # The recipe, next to the picture. A watcher that may not send files
+    # unreviewed still sends an edit of a picture sent in the same chat (a
+    # screenshot with the spot to tap circled) -- but only by rendering this
+    # recipe again itself, so a hand-written sidecar or a picture overwritten
+    # after the fact gains nothing. See friend_ai_watcher.rerender_markup.
+    recipe = dict(spec, source=input_path(source, "source picture"))
+    with open(path + RECIPE_SUFFIX, "w", encoding="utf-8") as f:
+        json.dump(recipe, f)
     report(path)
 
 

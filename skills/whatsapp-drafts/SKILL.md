@@ -66,7 +66,7 @@ wadraft chats [--notes]
 wadraft drafts [--chat <name>] [--all]
 wadraft show <id>
 wadraft amend [<id>] <what is wrong with it>
-wadraft fix <name> <the corrected message>
+wadraft fix <name> <what is wrong with it> [-n N|--match T] [--raw]
 wadraft send [<id>] [--reply|--no-reply] [--no-file]
 wadraft drop <id> [reason]
 wadraft say <name> <text> [--quote] [--attach F] [--gif] [--draft] [--raw]
@@ -74,7 +74,7 @@ wadraft answer <name> <needle> [-p <what the reply should do>] [--pick N] [-n 30
 wadraft offers [<name>|<lane>] [--last] [--all]
 wadraft attach <id> <offer|path> [--gif] [--none]
 wadraft held [<name>]
-wadraft redraft <name> [-m N]
+wadraft redraft <name> [-m N] [<text>] [--raw]
 wadraft who <name>
 wadraft read <name> [-n 30] [--days N] [--since <ts>]
 wadraft pending [<lane>]
@@ -115,12 +115,18 @@ are already behind the watcher's cursor. That is what `redraft` is for:
 wadraft held Anna              # numbers what is waiting unanswered
 wadraft redraft Anna           # answer the newest held one instead
 wadraft redraft Anna -m 2      # or a particular one, by that number
+wadraft redraft Anna say yes, but after six
+wadraft redraft Anna --raw Yes, after six works
 ```
 
 `redraft` drops the waiting draft (keeping it would just hold the chat again)
 and rewinds the watcher to just before the chosen message, so the new draft
 is written against it and everything after it. It lands on the next poll, not
 immediately -- say so rather than reporting a draft that is not there yet.
+Text after the name works as it does for `fix`: a remark telling the agent
+what the new draft should do, which outranks its own reading of the message.
+With `--raw` the text is the new draft itself, queued at once as typed, and
+nothing is re-read.
 
 So when the user has read a draft and wants a different one, the question to
 settle first is which message the reply should answer: the same one (`amend`
@@ -250,9 +256,10 @@ up showing one message rather than a message and a correction. With nothing
 waiting, a bare `amend` means the message just sent; name the id when more
 than one is still inside the window. Past the window, or on a voice note,
 or after they deleted it, the command says so and `say` is the way to send a
-correction of its own. `fix <name> <text>` is the same edit with the words
-written by hand rather than by the chat's agent, and is the only way to
-reach a message no draft was recorded for.
+correction of its own. `fix <name> <remark>` is the same edit reached by
+chat rather than by draft id, the remark going to the chat's agent with the
+message, and is the only way to reach a message no draft was recorded for.
+`fix --raw` puts the text in exactly as typed instead.
 
 When the user dictates the exact words they want instead, that is not an
 amend -- `drop` the draft and `say` the message, or `send <id> --text` if

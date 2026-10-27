@@ -625,7 +625,15 @@ def authoring_instructions(work_dir=None):
         f"talked about says more than a paragraph about where it is; "
         f"`redact` is the one that actually hides a number or an address, "
         f"since a light blur can be read back, and `faces` finds every face "
-        f"and hides all of them. Draw, then Read the result and look at it.\n"
+        f"and hides all of them. When somebody sends a screenshot and asks "
+        f"how to do something on that screen, answer on the screenshot "
+        f"itself: Read it, find the exact button or field, and circle it or "
+        f"point an arrow at it, numbering the spots with text when there is "
+        f"more than one tap, in the order they are tapped; the words then "
+        f"only need to say what each number does. If the screen they need is "
+        f"not the one they sent, say which to open and ask for a screenshot "
+        f"of it rather than guessing where its buttons are. "
+        f"Draw, then Read the result and look at it.\n"
         f"- `{ATTACH_BIN}/make-scan <spec.json> <name>` -- phone photos of "
         f"paper pages (a statement, a letter, a form) made into one PDF: each "
         f"sheet cropped out of its photo, straightened, shadows lifted, put "
@@ -2073,15 +2081,20 @@ def quote_lines(text):
                      for line in (text or "").splitlines() if line.strip())
 
 
-def voice_echo(text, limit):
+def voice_echo(text, limit, label=""):
     """A voice note's transcript as it is echoed: the mark, then the words
     quoted line by line (see quote_lines), cut to `limit` characters. The
-    mark stays on the first line because transcript_already_echoed finds an
-    earlier echo by it."""
+    mark opens the message, with no bot tag ahead of it: the words are the
+    speaker's, and the mark is what tells every watcher the message is ours
+    (friends.is_ai_message, the direct watcher's OWN_PREFIXES) and what
+    transcript_already_echoed finds an earlier echo by. `label` -- a lane's
+    tag, say -- goes after the mark on its first line, where it cannot be
+    read as addressing that lane."""
     body = quote_lines(text)
     if len(body) > limit:
         body = body[:limit - 1] + "\u2026"
-    return f"{VOICE_MARK}\n{body}"
+    head = f"{VOICE_MARK} {label.strip()}" if (label or "").strip() else VOICE_MARK
+    return f"{head}\n{body}"
 
 
 # Tag on what voipmail_router.py posts: a voicemail, SMS, call transcript or
@@ -2418,7 +2431,8 @@ def fetch_reactions(chat_jid, since_rowid):
         rows = con.execute(
             "select r.rowid as rowid, r.message_id, r.chat_jid, r.sender, "
             "r.emoji, r.timestamp, r.is_from_me, r.by_bridge, "
-            "m.content as target_content, m.is_from_me as target_is_from_me "
+            "m.content as target_content, m.is_from_me as target_is_from_me, "
+            "m.timestamp as target_timestamp "
             "from reactions r left join messages m "
             "on m.id = r.message_id and m.chat_jid = r.chat_jid "
             f"where {where} order by r.rowid asc", args).fetchall()
@@ -2743,30 +2757,58 @@ def start_wake_listener(port, log_path):
     return event
 
 
+def extract_attachments(text, log=None):
+    """Split every ATTACH: / ATTACH-GIF: line out of a model's reply,
+    returning ([(media_path, gif_playback), ...], remaining_text). Every such
+    line is stripped whether or not its file is kept, so a second one never
+    reaches the chat as a local path. A path that does not name an existing
+    file is dropped, with a line through `log` if one is given: the model
+    sometimes announces a file it meant to create and did not, and the reply
+    text on its own is a better outcome than the bridge rejecting the send
+    and the whole answer being lost. The same file named twice goes once."""
+    found = []
+    for m in ATTACH_RE.finditer(text or ""):
+        path = m.group("path").strip()
+        gif = bool(m.group("gif"))
+        if not os.path.isfile(path):
+            if log:
+                log(f"Ignoring ATTACH: {path} -- no such file")
+            continue
+        if gif and not path.lower().endswith(GIF_PLAYBACK_EXTS):
+            # Same principle as the missing-file case: the file is still
+            # worth sending, just not as a GIF, so drop the flag, not the file.
+            if log:
+                log(f"ATTACH-GIF: {path} is not a video -- attaching it normally")
+            gif = False
+        if path not in (p for p, _ in found):
+            found.append((path, gif))
+    cleaned = ATTACH_RE.sub("", text or "").strip() if found or ATTACH_RE.search(text or "") else text
+    return found, cleaned
+
+
 def extract_attachment(text, log=None):
-    """Split an ATTACH: / ATTACH-GIF: line out of a model's reply, returning
-    (media_path, gif_playback, remaining_text). A path that does not name an
-    existing file is dropped, with a line through `log` if one is given: the
-    model sometimes announces a file it meant to create and did not, and the
-    reply text on its own is a better outcome than the bridge rejecting the
-    send and the whole answer being lost."""
-    m = ATTACH_RE.search(text)
-    if not m:
-        return None, False, text
-    path = m.group("path").strip()
-    gif = bool(m.group("gif"))
-    cleaned = ATTACH_RE.sub("", text, count=1).strip()
-    if not os.path.isfile(path):
-        if log:
-            log(f"Ignoring ATTACH: {path} -- no such file")
+    """The one-file form of extract_attachments, for a watcher that sends a
+    single file per reply: (media_path, gif_playback, remaining_text) for
+    the first ATTACH: line, with every one of them stripped from the text."""
+    found, cleaned = extract_attachments(text, log)
+    if not found:
         return None, False, cleaned
-    if gif and not path.lower().endswith(GIF_PLAYBACK_EXTS):
-        # Same principle as the missing-file case: the file is still worth
-        # sending, just not as a GIF, so drop the flag rather than the file.
-        if log:
-            log(f"ATTACH-GIF: {path} is not a video -- attaching it normally")
-        gif = False
-    return path, gif, cleaned
+    if len(found) > 1 and log:
+        log("Only one file per reply here -- dropping "
+            + ", ".join(p for p, _ in found[1:]))
+    return found[0][0], found[0][1], cleaned
+
+
+def send_more_media(chat_jid, attachments, reply_to_message_id=None):
+    """Send the files after a reply's first as messages of their own, no
+    caption: WhatsApp carries one file per message, and the reply's words
+    already went as the first one's caption. Returns the message ids."""
+    ids = []
+    for path, gif in attachments or ():
+        result = send_reply(chat_jid, "", "", media_path=path, gif=gif,
+                            reply_to_message_id=reply_to_message_id)
+        ids.append((result or {}).get("message_id"))
+    return ids
 
 
 def extract_reaction(text):
@@ -2778,3 +2820,363 @@ def extract_reaction(text):
     if not m or not m.group("emoji"):
         return None, text
     return m.group("emoji"), REACT_RE.sub("", text).strip()
+
+
+# Link previews. A share link from an app -- Facebook Marketplace above all --
+# sends WebFetch to a login page, but serves the listing's Open Graph tags to
+# WhatsApp's own link previewer, since that is what draws the card in the
+# chat. So the watcher reads each link in a message the same way, before the
+# agent sees it, and hands over what the person in the chat sees on the card:
+# title, description, the real address behind the share link, and the card's
+# picture saved locally for Read.
+LINK_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+PREVIEW_UA = "WhatsApp/2.23.20.0"
+PREVIEW_DIR = Path(os.path.expanduser("~/.cache/wa-link-previews"))
+PREVIEW_MAX_LINKS = 3
+PREVIEW_MAX_BYTES = 2_000_000
+_OG_RE = re.compile(
+    r"<meta\s+(?:property|name)=\"(og:[a-z:_]+|twitter:[a-z:_]+|description)\"\s+"
+    r"content=\"([^\"]*)\"", re.I)
+
+
+def _og_tags(html):
+    import html as html_mod
+    tags = {}
+    for key, val in _OG_RE.findall(html):
+        tags.setdefault(key.lower(), html_mod.unescape(val).strip())
+    return tags
+
+
+def fetch_link_preview(url, timeout=12):
+    """The card WhatsApp would draw for `url`: a dict with title,
+    description, url (where it really leads), image (a local path or ""),
+    or None when the page offers no preview at all."""
+    req = urllib.request.Request(url, headers={"User-Agent": PREVIEW_UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final = resp.geturl()
+        ctype = resp.headers.get("Content-Type", "")
+        if "html" not in ctype:
+            return None
+        html = resp.read(PREVIEW_MAX_BYTES).decode("utf-8", "replace")
+    tags = _og_tags(html)
+    title = tags.get("og:title") or tags.get("twitter:title", "")
+    desc = (tags.get("og:description") or tags.get("twitter:description")
+            or tags.get("description", ""))
+    if not (title or desc):
+        return None
+    image = ""
+    img_url = tags.get("og:image") or tags.get("twitter:image", "")
+    if img_url.startswith("http"):
+        try:
+            PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+            path = PREVIEW_DIR / (hashlib.sha1(url.encode()).hexdigest()[:16] + ".jpg")
+            if not path.exists():
+                ireq = urllib.request.Request(img_url, headers={"User-Agent": PREVIEW_UA})
+                with urllib.request.urlopen(ireq, timeout=timeout) as iresp:
+                    path.write_bytes(iresp.read(PREVIEW_MAX_BYTES))
+            image = str(path)
+        except Exception:
+            image = ""
+    return {"title": title, "description": desc,
+            "url": tags.get("og:url") or final, "image": image,
+            "image_url": img_url if img_url.startswith("http") else ""}
+
+
+# Facebook hands its logged-out mobile page, price and description included,
+# to a phone browser, though not to WebFetch or a desktop one. So a Facebook
+# link is also loaded once in headless Chromium as a phone, in a throwaway
+# profile, and the listing's own part of the page is added to the card. The
+# browser runs one-shot (--dump-dom exits when the page is read) and its whole
+# process group is killed at FB_PAGE_TIMEOUT whatever happens.
+FB_HOST_RE = re.compile(r"^https?://([a-z0-9-]+\.)*(facebook\.com|fb\.com|fb\.me)/", re.I)
+FB_CHROME = Path(os.path.expanduser(
+    "~/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome"))
+FB_MOBILE_UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36")
+FB_PAGE_TIMEOUT = 60
+FB_PAGE_MAX_CHARS = 1500
+_FB_SKIP = {"send seller a message", "send", "alert", "save", "share", "more",
+            "›", "...", "log in", "marketplace", "search marketplace",
+            "description", "... see more", "use facebook app", "chrome",
+            "firefox", "edge", "samsung", "this browser isn't supported",
+            "tap to use a supported browser"}
+
+
+def _fb_listing_text(html):
+    """The listing's own lines from Facebook's mobile page: title, price,
+    where and when it was listed, the description as far as the page shows
+    it, and the seller as the page names them (first name, the year they
+    joined Facebook). Stops before the 'similar items' strip."""
+    import html as html_mod
+    html = re.sub(r"<(script|style)\b.*?</\1>", "", html, flags=re.S | re.I)
+    text = html_mod.unescape(re.sub(r"<[^>]+>", "\n", html))
+    lines = []
+    for raw in text.split("\n"):
+        line = re.sub(r"[\ue000-\uf8ff\U000f0000-\U0010ffff]", "", raw).strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low in ("similar items near you", "related searches"):
+            break
+        if low == "seller information":
+            lines.append("Seller:")
+            continue
+        if low in _FB_SKIP or low == "seller details":
+            continue
+        lines.append(line)
+    out = " ".join(lines)
+    return out[:FB_PAGE_MAX_CHARS]
+
+
+def _chrome_dump(url, timeout=FB_PAGE_TIMEOUT):
+    """The page's DOM as a logged-out phone sees it, from a one-shot
+    headless Chromium in a throwaway profile, or "" on any failure."""
+    import shutil
+    import signal
+    import subprocess
+    import tempfile
+    if not FB_CHROME.exists():
+        return ""
+    prof = tempfile.mkdtemp(prefix="fbpage-")
+    try:
+        proc = subprocess.Popen(
+            [str(FB_CHROME), "--headless=new", "--no-sandbox", "--disable-gpu",
+             "--incognito", f"--user-data-dir={prof}",
+             f"--user-agent={FB_MOBILE_UA}", "--window-size=412,900",
+             "--virtual-time-budget=15000", "--dump-dom", url],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        try:
+            html, _ = proc.communicate(timeout=timeout)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+    except Exception:
+        return ""
+    finally:
+        shutil.rmtree(prof, ignore_errors=True)
+    return html.decode("utf-8", "replace")
+
+
+def fetch_fb_page(url, timeout=FB_PAGE_TIMEOUT, dump=_chrome_dump):
+    """The listing text of a Facebook link as a logged-out phone sees it,
+    or "" when the browser is missing, times out or gets a login page."""
+    if not FB_HOST_RE.match(url):
+        return ""
+    html = dump(url, timeout)
+    if not html or ("Log into Facebook" in html and "CA$" not in html):
+        return ""
+    return _fb_listing_text(html)
+
+
+# The same item on Marketplace. Google does not index Marketplace listings,
+# so a SerpApi web search finds forum posts about the model and nothing else;
+# Marketplace's own search, though, answers a logged-out phone. One search
+# per listing, by its title near the listing's city, cached like the photo
+# check: what comes back is the going rate for that item nearby, and any
+# listing with the same title elsewhere, a common sign of a scam reposted
+# across cities. The seller has no address on the logged-out page, so their
+# other listings cannot be looked up.
+FB_SEARCH_MAX = 12
+_FB_PRICE_RE = re.compile(r"^(CA\$[\d,]+|Free)$")
+_FB_PLACE_RE = re.compile(r"^[A-Z][\w .'-]+, [A-Z]{2}$")
+
+
+def _fb_search_results(html):
+    """(price, title, place) triples from a Marketplace search page."""
+    import html as html_mod
+    html = re.sub(r"<(script|style)\b.*?</\1>", "", html, flags=re.S | re.I)
+    text = html_mod.unescape(re.sub(r"<[^>]+>", "\n", html))
+    lines = [re.sub(r"[\ue000-\uf8ff\U000f0000-\U0010ffff]", "", l).strip()
+             for l in text.split("\n")]
+    lines = [l for l in lines if l]
+    out = []
+    i = 0
+    while i < len(lines) and len(out) < FB_SEARCH_MAX:
+        if _FB_PRICE_RE.match(lines[i]):
+            j = i + 1
+            title = []
+            while j < len(lines) and j <= i + 3 and not _FB_PLACE_RE.match(lines[j]):
+                if lines[j] != "...":
+                    title.append(lines[j])
+                j += 1
+            if j < len(lines) and _FB_PLACE_RE.match(lines[j]) and title:
+                out.append((lines[i], " ".join(title), lines[j]))
+                i = j
+        i += 1
+    return out
+
+
+def fb_market_search(listing_url, title, place, dump=_chrome_dump):
+    """Marketplace results for `title` near `place` ("Cambridge, ON"), as a
+    list of (price, title, place), [] when none, None when not run."""
+    import json
+    import urllib.parse
+    cache = PREVIEW_DIR / (hashlib.sha1(listing_url.encode()).hexdigest()[:16] + ".fbsearch.json")
+    if cache.exists():
+        try:
+            return [tuple(r) for r in json.loads(cache.read_text())]
+        except Exception:
+            pass
+    city = re.sub(r"[^a-z]", "", place.split(",")[0].lower()) or "toronto"
+    url = (f"https://www.facebook.com/marketplace/{city}/search/?query="
+           + urllib.parse.quote(title))
+    html = dump(url)
+    if not html or "Search results for" not in html:
+        return None
+    results = _fb_search_results(html)
+    try:
+        PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(results))
+    except Exception:
+        pass
+    return results
+
+
+def _fb_search_note(title, place, results):
+    if not results:
+        return ""
+    found = "; ".join(f"{t} {p} in {c}" for p, t, c in results)
+    return (f"; Marketplace's own search for {title!r} near {place} lists: "
+            f"{found}. Titles there are cut short and the first hit is "
+            "usually this listing itself. Use these for the going rate, and "
+            "if the same item with the same title is listed in another city, "
+            "say it may be a scam reposted across cities")
+
+
+# Photo check for buy-and-sell listings. The listing's card picture goes to
+# Google Lens (through SerpApi, key in the keyring) for exact matches only:
+# the same photo on an older or distant listing, or on a store page, is the
+# classic sign that the seller does not have the item. Lookalike results are
+# not asked for, since every white dryer looks like every other. One search
+# per listing, cached by the listing's address, because the free plan has
+# 250 a month and the same link is read again on every turn.
+LISTING_RE = re.compile(
+    r"^https?://([a-z0-9-]+\.)*(facebook\.com/marketplace/item/|kijiji\.ca/v-)", re.I)
+LENS_MAX_MATCHES = 5
+
+
+def _serpapi_key():
+    try:
+        import keyring
+        return keyring.get_password("serpapi.com", "ilatypov") or ""
+    except Exception:
+        return ""
+
+
+def lens_exact_matches(listing_url, image_url, timeout=60):
+    """Pages carrying the same photo as the listing: a list of dicts with
+    title, source, link and date (when Lens gives one), [] when Lens finds
+    none, or None when the search could not be run."""
+    import json
+    import urllib.parse
+    cache = PREVIEW_DIR / (hashlib.sha1(listing_url.encode()).hexdigest()[:16] + ".lens.json")
+    if cache.exists():
+        try:
+            return json.loads(cache.read_text())
+        except Exception:
+            pass
+    key = _serpapi_key()
+    if not key or not image_url:
+        return None
+    q = urllib.parse.urlencode({"engine": "google_lens", "type": "exact_matches",
+                                "url": image_url, "hl": "en", "country": "ca",
+                                "api_key": key})
+    try:
+        with urllib.request.urlopen("https://serpapi.com/search.json?" + q,
+                                    timeout=timeout) as resp:
+            data = json.load(resp)
+    except Exception:
+        return None
+    err = data.get("error", "")
+    if err and "hasn't returned any results" not in err:
+        return None
+    own = listing_url.split("?")[0].rstrip("/")
+    matches = []
+    for m in data.get("exact_matches", []):
+        link = m.get("link", "")
+        if link.split("?")[0].rstrip("/") == own:
+            continue
+        matches.append({x: m.get(x, "") for x in ("title", "source", "link", "date")})
+        if len(matches) >= LENS_MAX_MATCHES:
+            break
+    try:
+        PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(matches))
+    except Exception:
+        pass
+    return matches
+
+
+def _lens_note(matches):
+    if matches is None:
+        return ""
+    if not matches:
+        return ("; a reverse image search (Google Lens, exact matches) found "
+                "the listing's photo nowhere else online, which suggests the "
+                "seller took it, though it proves nothing")
+    found = "; ".join(
+        f"{m['title']!r} on {m['source'] or 'a site'}"
+        + (f" ({m['date']})" if m.get("date") else "") + f" at {m['link']}"
+        for m in matches)
+    return ("; a reverse image search (Google Lens, exact matches) found the "
+            f"same photo elsewhere: {found}. An older listing, one in another "
+            "city or a store's product photo is a common scam sign, so say "
+            "so; a repost by the same seller is not")
+
+
+def link_preview_note(content, fetch=fetch_link_preview, fetch_page=fetch_fb_page,
+                      lens=lens_exact_matches, market=fb_market_search):
+    """A prompt note with the preview card of each link in `content`, or ""."""
+    notes = []
+    seen = set()
+    for url in LINK_RE.findall(content or ""):
+        url = url.rstrip(".,;:!?")
+        if url in seen:
+            continue
+        seen.add(url)
+        if len(seen) > PREVIEW_MAX_LINKS:
+            break
+        try:
+            card = fetch(url)
+        except Exception:
+            card = None
+        if not card:
+            continue
+        line = f"(Link preview for {url}"
+        if card["url"] and card["url"] != url:
+            line += f", which leads to {card['url']}"
+        line += f" -- title: {card['title']!r}"
+        if card["description"]:
+            line += f"; description: {card['description']!r}"
+        if card["image"]:
+            line += f"; its picture is saved at {card['image']}, Read it to see it"
+        try:
+            page = fetch_page(url)
+        except Exception:
+            page = ""
+        if page:
+            line += (f"; the page itself, as a logged-out phone sees it, "
+                     f"reads: {page!r}")
+            where = re.search(r"Listed .*? in ([A-Z][\w .'-]+, [A-Z]{2})", page)
+            if LISTING_RE.match(card["url"] or "") and card["title"] and where:
+                try:
+                    line += _fb_search_note(
+                        card["title"], where.group(1),
+                        market(card["url"], card["title"], where.group(1)))
+                except Exception:
+                    pass
+        if LISTING_RE.match(card["url"] or "") and card.get("image_url"):
+            try:
+                line += _lens_note(lens(card["url"], card["image_url"]))
+            except Exception:
+                pass
+        line += (". This is the card shown in the chat, read the way WhatsApp "
+                 "reads it; the full page may need a login WebFetch does not "
+                 "have, and a price or detail missing here is unknown, not "
+                 "absent.)\n")
+        notes.append(line)
+    return "".join(notes)

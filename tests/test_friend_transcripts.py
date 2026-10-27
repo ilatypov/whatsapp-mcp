@@ -88,20 +88,26 @@ class EchoTests(unittest.TestCase):
         w.echo_transcript(None, self.chat, voice_row(msg_id="V9"))
         self.assertEqual(self.sent[0][3].get("reply_to_message_id"), "V9")
 
-    def test_it_is_signed_in_the_chat_s_own_language(self):
-        # It is a message in somebody else's conversation now, so it carries
-        # the same tag a reply there would, and the watcher skips it next poll.
+    def test_it_goes_untagged_but_still_reads_as_ours(self):
+        # The words are the speaker's, so no "[ии] " in front of them -- the
+        # microphone that opens the echo is what makes the watcher skip it.
         w.echo_transcript(None, self.chat, voice_row())
         prefix, text = self.sent[0][1], self.sent[0][2]
-        self.assertEqual(prefix, friends.prefix_for("ru"))
-        self.assertTrue(friends.is_ai_message(prefix + text))
+        self.assertEqual(prefix, "")
+        self.assertTrue(text.startswith(w.VOICE_MARK))
+        self.assertTrue(friends.is_ai_message(text))
 
-    def test_the_owner_s_own_chat_keeps_the_claude_tag(self):
-        # The direct watcher skips its own tag and nothing else -- a language
-        # tag there would come back as a question the owner had typed.
+    def test_the_owner_s_own_chat_is_untagged_too(self):
+        # The direct watcher skips a message that opens with the mark.
         mine = friends.FriendChat(w.NOTIFY_JID, label="me", kind="dm")
         w.echo_transcript(None, mine, voice_row())
-        self.assertEqual(self.sent[0][1], w.TRANSCRIPT_PREFIX)
+        self.assertEqual(self.sent[0][1], "")
+        import direct_session_watcher as d
+        self.assertTrue(self.sent[0][2].startswith(d.OWN_PREFIXES))
+
+    def test_a_person_s_own_microphone_emoji_is_still_theirs(self):
+        self.assertFalse(friends.is_ai_message(w.VOICE_MARK))
+        self.assertFalse(friends.is_ai_message(w.VOICE_MARK + " sing it"))
 
     def test_the_spoken_mark_says_it_was_said_and_not_written(self):
         w.echo_transcript(None, self.chat, voice_row())

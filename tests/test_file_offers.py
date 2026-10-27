@@ -146,6 +146,23 @@ class WatcherCase(unittest.TestCase):
         self.assertIsNone(path)
         self.assertEqual(file_offers.get(rec["id"])["status"], file_offers.OFFERED)
 
+    def test_every_attach_line_comes_out_of_the_text(self):
+        # Serhii, 2026-10-21: the second of two ATTACH: lines went to him as
+        # text, path and all, because only the first was taken out.
+        import wa_watcher_common
+        one = Path(self.tmp.name) / "form1.jpg"
+        two = Path(self.tmp.name) / "form2.jpg"
+        one.write_bytes(b"jpg")
+        two.write_bytes(b"jpg")
+        reply = (f"1. Tap Country.\n2. Scroll down.\n\nATTACH: {one}\n"
+                 f"ATTACH: {two}\nATTACH: {one}\nATTACH: /nowhere/x.jpg")
+        found, text = wa_watcher_common.extract_attachments(reply, lambda *a: None)
+        self.assertEqual(found, [(str(one), False), (str(two), False)])
+        self.assertEqual(text, "1. Tap Country.\n2. Scroll down.")
+        path, gif, text = wa_watcher_common.extract_attachment(reply, lambda *a: None)
+        self.assertEqual(path, str(one))
+        self.assertNotIn("ATTACH", text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,10 @@
     wadraft stamp <name>           record that the lane has read this chat
     wadraft drafts [--chat X]      what is waiting
     wadraft held [<name>]          messages arrived since, unanswered
-    wadraft redraft <name> [-m N]  answer a held one instead of the draft
+    wadraft redraft <name> [-m N] [<text>]
+                                   answer a held one instead of the draft;
+                                   the text says what the new one should do
+      --raw                        the text is the new draft, as typed
     wadraft say <name> <text>      write into a chat with no draft to answer
                                    (the text needs no quotes)
       --raw                        send those exact words, no rewriting
@@ -51,10 +54,11 @@
                                    the rest of the line is the remark). A
                                    draft already sent is replaced in the chat
                                    itself, within WhatsApp's ~15 minutes
-    wadraft fix <name> <text>      the newest message already sent into that
-                                   chat, rewritten in place -- same window,
-                                   but you write the replacement and it goes
-                                   exactly as typed
+    wadraft fix <name> <remark>    the newest message already sent into that
+                                   chat, rewritten in place by its agent from
+                                   your remark -- same window, and it reaches
+                                   messages no draft was recorded for;
+                                   --raw puts your text in exactly as typed
     wadraft send [<id>]            send it (the newest waiting one by default)
     wadraft drop <id> [reason]     discard it
 
@@ -86,7 +90,8 @@ import friends
 import lane_notes
 import lanes
 from friends import FriendChat, Person, load_roster
-from wa_watcher_common import edit_message, fetch_message_by_id, react_to, send_reply
+from wa_watcher_common import (edit_message, fetch_message_by_id, react_to, send_more_media,
+                                send_reply)
 
 # Whether `say` rewrites by default. On: a note typed from the phone is a
 # rough one -- typed in a hurry, often in the wrong language for the chat it
@@ -784,6 +789,11 @@ def cmd_redraft(args, roster):
     Drops the waiting draft -- keeping it would just hold the chat again --
     and rewinds the watcher's cursor to just before the chosen message, so
     the next poll reads it and everything after it fresh.
+
+    Text after the chat name is a remark, as with `fix` and `amend`: what the
+    new draft should do, handed to the turn that writes it. `--raw` makes the
+    text the new draft itself, queued as typed against the chosen message,
+    and nothing is re-read.
     """
     chat = one_chat(roster, args.target)
     items = drafts.held(chat.jid)
@@ -797,16 +807,43 @@ def cmd_redraft(args, roster):
             die(f"{chat.label} is holding {len(items)} message(s) -- "
                 f"`wadraft held {chat.label}` numbers them.")
         pick = items[args.message - 1]
+    text = joined(args.text)
+    if args.raw and not text:
+        die(f"Nothing to queue -- `wadraft redraft {args.target} --raw <the new "
+            f"draft>`, or drop --raw to let the agent write it.")
     waiting = [d for c in roster.identity_chats(chat) for d in drafts.pending(c.jid)]
     for d in waiting:
         drafts.mark_dropped(d["id"], reason=f"superseded -- redrafting against "
                                             f"{pick.get('ts', '?')}")
-    drafts.request_redraft(chat.jid, pick["from_ts"])
     body = " ".join((pick.get("excerpt") or "").split())[:200]
+    dropped = ("Dropped: " + ", ".join(d["id"] for d in waiting)) if waiting else ""
+    if args.raw:
+        # Typed by the owner, so nothing is re-read: the held messages are
+        # answered by this, and the cursor already stands past them.
+        drafts.clear_held(chat.jid)
+        lang = chat.language(friends_samples(chat) + [text])
+        quote = pick.get("id") if pick.get("id") else None
+        record = drafts.add(chat.jid, chat.label, text,
+                            prefix=friends.prefix_for(lang), lang=lang,
+                            reply_to=quote,
+                            trigger={"id": pick.get("id", ""),
+                                     "ts": pick.get("ts", ""),
+                                     "from": pick.get("from", ""),
+                                     "excerpt": pick.get("excerpt", "")})
+        print(f"Queued {record['id']} for {chat.label}, answering "
+              f"{pick.get('from', 'their')} message at {pick.get('ts', '?')}:"
+              f"\n  {body}")
+        if dropped:
+            print(dropped)
+        print(f"`wadraft send {record['id']}` sends it.")
+        return
+    drafts.request_redraft(chat.jid, pick["from_ts"], note=text)
     print(f"Redrafting {chat.label} against {pick.get('from', 'their')} message "
           f"at {pick.get('ts', '?')}:\n  {body}")
-    if waiting:
-        print("Dropped: " + ", ".join(d["id"] for d in waiting))
+    if text:
+        print(f"Told to: {text}")
+    if dropped:
+        print(dropped)
     print("The watcher writes the new draft on its next poll.")
 
 
@@ -1010,7 +1047,7 @@ def cmd_attach(args, roster):
             f"change nothing. `wadraft say <name> --attach {args.offer or '<offer>'}` "
             f"sends the file with a fresh message.")
     if args.none:
-        drafts.update(args.id, attachment=None, gif=False)
+        drafts.update(args.id, attachment=None, gif=False, more_attachments=[])
         print(f"{args.id} will go without a file.")
         return
     if not args.offer:
@@ -1046,6 +1083,8 @@ def cmd_show(args, roster):
         exists = os.path.exists(d["attachment"])
         print(f"attachment: {d['attachment']}" + ("" if exists else "  (MISSING)"))
         print("  read it before approving -- ATTACH: that path to see it yourself")
+    for more, _gif in d.get("more_attachments") or ():
+        print(f"then:       {more}" + ("" if os.path.exists(more) else "  (MISSING)"))
     for line in outbox_lines(d):
         print(line)
     if d.get("sent_id"):
@@ -1199,19 +1238,19 @@ def sent_edit_target(chat, draft):
 def cmd_fix(args, roster):
     """Correct a message that has already gone into a chat.
 
-    The owner writes the replacement here; `amend` reaches the same message
-    through the chat's own agent, from a remark about what is wrong with it.
-    Either way WhatsApp lets the sender edit its own message for about
+    The text is a remark, as with `amend`: what is wrong with the message,
+    or what it should say instead, handed to the chat's own agent together
+    with the message itself, and its rewrite is what replaces it. `--raw`
+    is the old way, the text being the replacement itself. Either way WhatsApp lets the sender edit its own message for about
     fifteen minutes, and that window is the whole of what this can do:
     inside it a wrong fact can be withdrawn instead of chased by a
     correction, and once it closes the only honest move is another message,
     which is what this says when it is too late. This one also reaches a
     message no draft was ever recorded for, which `amend` cannot.
 
-    The text replaces the message whole, so write the corrected message and
-    not the correction to it, in the chat's own language. It goes exactly as
-    typed, with no ironing pass -- a sentence written to fix one error is the
-    last place to let a rewrite in. The prefix of the original is kept, so
+    With `--raw` the text replaces the message whole, so write the corrected
+    message and not the correction to it, in the chat's own language, and it
+    goes exactly as typed. The prefix of the original is kept either way, so
     the edited message still reads as coming from the same hand.
 
     By default it reaches the newest message of ours in the chat, the one a
@@ -1262,8 +1301,8 @@ def cmd_fix(args, roster):
 
     text = joined(args.text)
     if not text:
-        die(f"Nothing to put in its place -- "
-            f"`wadraft fix {args.target} <the corrected message>`. "
+        die(f"Nothing to go on -- `wadraft fix {args.target} <what is wrong "
+            f"with it>`, or `--raw <the corrected message>`. "
             f"`--list` shows which messages are still in reach.")
 
     if args.match:
@@ -1287,6 +1326,22 @@ def cmd_fix(args, roster):
             f"sender edit for about {EDIT_WINDOW_MINUTES} minutes.\n"
             f"`wadraft say {args.target} --raw <text>` sends the correction as a "
             f"message of its own.")
+    if not args.raw:
+        # The agent is shown the message without its tag, as a draft would
+        # be, and edit_in_place puts the tag back on whatever it writes.
+        kept = re.match(r"\s*(\[[^\]]{1,12}\]\s*)", old)
+        before = old[len(kept.group(1)):] if kept else old
+        text, note, err = friend_ai_watcher.amend_draft(
+            roster, chat, {"id": msg_id, "text": before}, text, sent=True)
+        if err:
+            die(f"The message in {chat.label} is unchanged -- {err}.")
+        if not text:
+            print(f"Left as it is -- {note}")
+            return
+        if text.strip() == before.strip():
+            print(f"Left as it is -- the rewrite is what the message in "
+                  f"{chat.label} already says.")
+            return
     edit_in_place(chat, msg_id, old, text, f"Edited in {chat.label} -- {msg_id}.")
     # Same reason as in `say`: a warm session is told only what newly
     # arrived, so it would go on answering out of the words it wrote.
@@ -1456,6 +1511,11 @@ def deliver(roster, d, prefix, quote, attachment, retry_hint=False):
         die(f"Send failed: {e}"
             + (f"\nKept as {d['id']} -- `wadraft send {d['id']}` retries it."
                if retry_hint else ""))
+    more = [(p, g) for p, g in (d.get("more_attachments") or ())] if attachment else []
+    try:
+        send_more_media(d["chat_jid"], more)
+    except Exception as e:
+        print(f"The reply went, but a following file did not: {e}")
     drafts.mark_sent(d["id"], (result or {}).get("message_id"))
     # After the WhatsApp message and never before it: what the person said
     # yes to goes now, and what this draft showed them counts as seen.
@@ -1475,7 +1535,8 @@ def deliver(roster, d, prefix, quote, attachment, retry_hint=False):
         friend_ai_watcher.invalidate_session(roster, chat)
     print(f"Sent to {d['chat_label']} as {prefix.strip()}"
           + (" (quoting their message)" if quote else "")
-          + (f" with {os.path.basename(attachment)}" if attachment else ""))
+          + (f" with {os.path.basename(attachment)}" if attachment else "")
+          + (f" and {len(more)} more file(s)" if more else ""))
 
 
 def last_incoming_id(roster, chat):
@@ -1736,6 +1797,7 @@ writing first, and reading
   wadraft who Anna
   wadraft held Anna
   wadraft redraft Anna
+  wadraft redraft Anna say yes, at six
 
 files
   wadraft offers
@@ -1961,6 +2023,9 @@ def build_parser():
     hd.set_defaults(fn=cmd_held)
 
     rdf = sub.add_parser("redraft"); rdf.add_argument("target")
+    rdf.add_argument("text", nargs="*", default=[])
+    rdf.add_argument("--raw", action="store_true",
+                     help="the text is the new draft itself, not a remark")
     rdf.add_argument("-m", "--message", type=int,
                      help="which held message (as numbered by `held`); "
                           "the newest by default")
@@ -2017,6 +2082,8 @@ def build_parser():
                     help="pick the one message whose text contains this")
     fx.add_argument("--list", action="store_true",
                     help="list the messages still in the edit window, numbered")
+    fx.add_argument("--raw", action="store_true",
+                    help="the text is the replacement itself, not a remark")
     fx.set_defaults(fn=cmd_fix)
 
     of = sub.add_parser("offers")

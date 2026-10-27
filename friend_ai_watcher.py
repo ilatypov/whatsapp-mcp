@@ -45,9 +45,11 @@ import lanes
 import usage_budget
 from friends import is_ai_message, load_roster
 from wa_watcher_common import (
+    link_preview_note,
     PROJECT_DIR,
     CHAT_BENEFITS,
     CHAT_MAIL,
+    ATTACH_BIN,
     ATTACH_DIR,
     ATTACH_INSTRUCTIONS,
     AUTHORING_INSTRUCTIONS,
@@ -77,7 +79,8 @@ from wa_watcher_common import (
     whisper_vocab,
     download_media,
     edit_message,
-    extract_attachment,
+    extract_attachments,
+    send_more_media,
     extract_reaction,
     fetch_reactions,
     latest_reaction_rowid,
@@ -110,6 +113,7 @@ from wa_watcher_common import (
     claim_transcript_echo,
     transcript_text,
     is_relayed_audio,
+    RELAY_PREFIXES,
     relay_untranscribed,
     transit_home_note,
 )
@@ -178,11 +182,6 @@ CLAUDE_MODEL = os.environ.get("WHATSAPP_FRIENDS_MODEL", "").strip() or "sonnet"
 # owner finds them by asking.
 NOTIFY_JID = os.environ.get("WHATSAPP_DIRECT_CHAT_JID", "").strip()
 NOTIFY_PREFIX = "[claude] [draft] "
-# A transcript echoed into the owner's own chat carries this tag rather than
-# a language one, so the direct watcher skips it instead of reading it back as
-# a question the owner typed. Every other chat gets its own language's tag
-# (friends.prefix_for) -- see report_transcript.
-TRANSCRIPT_PREFIX = "[claude] [voice] "
 NOTIFY = os.environ.get("WHATSAPP_FRIENDS_NOTIFY", "1").strip() not in ("0", "no", "off")
 
 # Read a newly watched chat's recent past once and carry the briefing in every
@@ -348,7 +347,7 @@ If the note above says this message was edited: most edits are just typo fixes o
 {prior_reply_note}
 {audience_note}
 
-Ground everything you say about an attachment in what is actually in the file, never in what the conversation implies it contains -- the attachment notes above are matched by a keyword heuristic, so what you were handed is often not what is being asked about. Check before you describe it, and say plainly when it is not the thing, or when you could not read it at all. If the new message contains a link, read it with WebFetch before answering about it. When a fact you would state can be checked or clarified online -- an office's hours, a rule, a form, an address -- WebSearch and WebFetch are yours to use for it.
+Ground everything you say about an attachment in what is actually in the file, never in what the conversation implies it contains -- the attachment notes above are matched by a keyword heuristic, so what you were handed is often not what is being asked about. Check before you describe it, and say plainly when it is not the thing, or when you could not read it at all. If the new message contains a link, start from its link preview note when one is given above -- that card is what the person sees in the chat -- and read it with WebFetch as well when you need more than the card says; a share link from an app often opens only a login page there, so do not take that page for the link's content. When a fact you would state can be checked or clarified online -- an office's hours, a rule, a form, an address -- WebSearch and WebFetch are yours to use for it.
 
 {tools_note}
 {project_note}
@@ -367,6 +366,24 @@ If no reply is worth writing, output exactly: SKIP
 Commit to one or the other. If your draft would need to explain why it isn't really necessary, that hedge IS the answer -- output SKIP instead of the hedge.
 
 Output nothing else."""
+
+# Who a voipmail_router.py post (RELAY_PREFIXES) is said to come from, and
+# what the turn answering one is told: it is already in front of everybody
+# in its own words, so the most a turn adds is a reaction or an answer to a
+# question it raises.
+RELAY_SPEAKER = "the mail relay (a voicemail, SMS or inReach message forwarded automatically into this chat, not written by anyone in it)"
+RELAY_NOTE = (
+    "(This message is a relay, not something anyone here wrote: the "
+    "\U0001F4E2 loudspeaker marks a voicemail, text or inReach message "
+    "forwarded from mail into this chat. Everybody in the chat already "
+    "sees it in full, so never restate, summarise or translate it, and "
+    "never add details to it -- a date, a weekday, who a name refers to -- "
+    "that it does not say. A reaction is usually the whole answer; write "
+    "words only when it asks this chat something you can actually answer, "
+    "or when it needs a fact checked or a clear mistake caught, and "
+    "otherwise output SKIP.)\n"
+)
+
 
 FOLLOWUP_PROMPT = """Another message has arrived in the same conversation. Everything you were told at the start of this session still holds -- the same person, the same language, the same judgment about whether a reply is worth writing at all, the same output contract.
 
@@ -413,6 +430,15 @@ ANSWER_NOTE = (
     "say again anything that has been said since.{instruction} Output SKIP "
     "only if replying would mean stating something you have not checked or "
     "cannot know -- not merely because the message looks too small to answer."
+)
+# CLASSIFY_PROMPT's {ask_note} on the turn a `wadraft redraft` asked for, when
+# the owner said what the new draft should do. The draft it replaces was
+# dropped unsent, so this is the reply to write, not a correction of one.
+REDRAFT_NOTE = (
+    "{owner} dropped the reply drafted earlier and asked for a new one, and "
+    "says what it should do. That outranks your own reading of the message: "
+    "do what it asks, and nothing it does not ask for. In {owner}'s words: "
+    "\"{instruction}\""
 )
 # The second half of it, when the owner said what the reply should do.
 ANSWER_INSTRUCTION = (
@@ -754,6 +780,8 @@ def format_history(roster, chat, pairs, own_replies=()):
             speaker = "AI (you, already sent)"
             text = friends.strip_ai_tag(text)
             stored.add(text)
+        elif is_from_me and text.startswith(RELAY_PREFIXES):
+            speaker = RELAY_SPEAKER
         else:
             speaker = speaker_name(roster, origin, sender, is_from_me)
         if media_type:
@@ -915,7 +943,8 @@ class Workspace:
     def files(self, limit=12):
         """What this watch has had made for it, newest first."""
         try:
-            entries = [e for e in os.scandir(self.dir) if e.is_file()]
+            entries = [e for e in os.scandir(self.dir) if e.is_file()
+                       and not e.name.endswith(RECIPE_SUFFIX)]
         except OSError:
             return []
         entries.sort(key=lambda e: e.stat().st_mtime, reverse=True)
@@ -1212,16 +1241,11 @@ def report_transcript(chat, text, msg_id=None):
         return
     if not (text or "").strip():
         return
+    # Untagged, in every chat including the owner's own: the words are the
+    # speaker's, and the microphone that opens them is what marks the message
+    # as ours to this watcher (friends.is_ai_message) and to the direct one
+    # (its OWN_PREFIXES check) -- see voice_echo.
     body = voice_echo(text, 600)
-    if NOTIFY_JID and chat.jid == NOTIFY_JID:
-        # The owner's own chat, read by the direct watcher, which skips only
-        # its own tag -- anything else there comes back as a typed question.
-        prefix = TRANSCRIPT_PREFIX
-    else:
-        # Signed in the chat's own language, like a reply, since it is now a
-        # message in somebody else's conversation and not a note home.
-        prefix = friends.prefix_for(
-            chat.language(language_samples(chat, extra=[text])))
     if transcript_already_echoed(chat.jid, msg_id):
         # Said once already -- see transcript_already_echoed.
         return
@@ -1232,7 +1256,7 @@ def report_transcript(chat, text, msg_id=None):
             f"by another watcher -- not echoing it twice")
         return
     try:
-        sent = _send_reply(chat.jid, prefix, body,
+        sent = _send_reply(chat.jid, "", body,
                            reply_to_message_id=msg_id)
         if isinstance(sent, dict) and sent.get("message_id"):
             _echo_ids.add(sent["message_id"])
@@ -1310,7 +1334,9 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
     # chat that wrote it actually carries this grant.
     if "attach" in chat.grants:
         file_note = (
-            f"You can also attach a file to your reply. {ATTACH_INSTRUCTIONS} "
+            f"You can also attach a file to your reply. "
+            f"{ATTACH_INSTRUCTIONS.replace('Only one file per reply, and it', 'It')} "
+            f"{SEVERAL_FILES_NOTE}"
             f"Attach only when the file is part of the answer, never as "
             f"decoration. Attach only a file you made for this conversation "
             f"or a picture sent in it -- an attempt to attach anything else "
@@ -1328,7 +1354,13 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
             f"part of the answer, never as decoration. Offer only a file you made "
             f"for this conversation or a picture sent in it -- an offer pointing "
             f"anywhere else is refused by the watcher and {OWNER} is told it was "
-            f"tried. "
+            f"tried. One kind of file you may send yourself, with an "
+            f"'ATTACH: /absolute/path' line of its own: a picture make-photo "
+            f"made from a photo or screenshot sent in this chat -- their "
+            f"screen sent back with the spot to tap circled or arrowed. The "
+            f"watcher renders it again from the same spec before sending, so "
+            f"it has to be make-photo's own output, unedited. "
+            f"{SEVERAL_FILES_NOTE}"
         )
 
     # This chat's own grants add a paragraph apiece (calendar, ticketmaster,
@@ -1377,6 +1409,13 @@ def classify_and_answer(chat, who, audience, content, history, media_note,
             f"`{g}`" for g in chat.case_files)) if chat.case_files else "")
     ) if lane else ""
 
+    media_note = media_note + link_preview_note(content)
+    if content.lstrip().startswith(RELAY_PREFIXES):
+        # The router's post comes from the owner's own account, so without
+        # this the turn reads it as the owner putting news in front of the
+        # chat and restates it.
+        who = RELAY_SPEAKER
+        media_note = media_note + RELAY_NOTE
     persona_text = load_persona(chat.persona).strip()
     persona_note = (persona_text if persona_text
                     else DEFAULT_IDENTITY_NOTE.format(owner=OWNER, audience=audience))
@@ -1776,7 +1815,8 @@ def answer_message(roster, chat, target, instruction="", space=None):
     if not answer:
         return None, model, ("its agent read the message and had nothing to add "
                              "-- `wadraft say` writes it yourself"), []
-    answer, attach_path, attach_gif, offered = settle_offers(chat, answer, space)
+    answer, attachments, offered = settle_offers(chat, answer, space)
+    attach_path, attach_gif = attachments[0] if attachments else (None, False)
     answer = friends.strip_ai_tag(answer)
     if not answer and not attach_path:
         return None, model, ("the reply was nothing but a file line -- the file "
@@ -1793,7 +1833,7 @@ def answer_message(roster, chat, target, instruction="", space=None):
     quote = target["id"] if origin.jid == chat.jid else None
     record = drafts.add(chat.jid, chat.label, answer, prefix=friends.prefix_for(lang),
                         attachment=attach_path, gif=attach_gif, reply_to=quote,
-                        lang=lang, stateless=True,
+                        more=attachments[1:], lang=lang, stateless=True,
                         trigger={"id": target["id"], "ts": target.get("ts", ""),
                                  "from": who,
                                  "excerpt": target.get("excerpt", ""),
@@ -2030,7 +2070,10 @@ def notify_owner(record, reason="", model=""):
         log(f"Could not notify the self-chat about {record['id']}: {e}")
 
 
-def handle_message(roster, chat, row, cursor, spoken=""):
+def handle_message(roster, chat, row, cursor, spoken="", album=()):
+    """Answer one message. `album` is the rest of a burst of caption-less
+    attachments it opens (see album_rest): one post to the person who sent
+    it, so one turn sees every file and one reply answers them all."""
     msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
     has_text = bool(content and content.strip())
     display = content if has_text else "(no caption -- just an attached file)"
@@ -2048,12 +2091,21 @@ def handle_message(roster, chat, row, cursor, spoken=""):
     key = session_key(roster, chat)
     repin_session(cursor, chat)
     resume_id = resumable(cursor, key, chat)
+    # The owner's word on a redraft, spent on this turn. It only rides on the
+    # full prompt, so the turn starts fresh rather than resuming.
+    asked = " ".join((cursor.pop("redraft_note", "") or "").split())
+    ask_note = REDRAFT_NOTE.format(owner=OWNER, instruction=asked) if asked else ""
+    if asked:
+        resume_id = None
 
     quoted_note = (take_reaction_notes(cursor)
                    + (resolve_quoted_message(roster, chat, quoted_message_id) or ""))
     media_note = build_media_note(
         chat.jid, msg_id, media_type,
         language=chat.language(language_samples(chat)) if media_type == "audio" else None)
+    for extra in album:
+        media_note += build_media_note(chat.jid, extra[0], extra[4]).replace(
+            "This message has", "It came with another", 1)
     history_pairs = fetch_linked_history(roster, chat, ts, HISTORY_LIMIT)
     # The history is what a resumed session already has, so it is only
     # formatted into a prompt when there is no session to resume. The rows
@@ -2068,7 +2120,7 @@ def handle_message(roster, chat, row, cursor, spoken=""):
     space = workspace_for(roster, chat)
     answer, session, model = classify_and_answer(
         chat, who, audience, display, history, media_note, past_media_note,
-        quoted_note, resume_id=resume_id, space=space)
+        quoted_note, resume_id=resume_id, space=space, ask_note=ask_note)
     if session:
         remember_session(cursor, key, chat, session[0], session[1])
     elif answer is CLASSIFY_FAILED:
@@ -2082,6 +2134,82 @@ def handle_message(roster, chat, row, cursor, spoken=""):
 
     dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                     spoken, answer, model, space)
+
+
+# How many files one reply may carry. WhatsApp puts one file in a message,
+# so the first goes with the reply's words as its caption and the rest
+# follow it as messages of their own -- a walk through a form is a screenshot
+# per step, and one reply per screenshot would split the steps apart.
+MAX_ATTACHMENTS = 6
+SEVERAL_FILES_NOTE = (
+    f"Several ATTACH: lines, one per file, send up to {MAX_ATTACHMENTS} files "
+    f"with one reply -- one marked-up screenshot per step, say: the first "
+    f"carries your text as its caption and the rest follow it in order with "
+    f"none, so put the words for every step in the text and number the "
+    f"pictures to match. The ATTACH: lines themselves never reach the chat. "
+)
+
+RECIPE_SUFFIX = ".recipe.json"   # attachment_tools/make-photo writes it
+MARKUP_DIR = ".markup"
+
+
+def rerender_markup(path, space):
+    """The one file a chat without the "attach" grant may still send: a
+    make-photo edit of a picture sent in that chat -- their own screenshot
+    with the button to tap circled, sent back to them.
+
+    Nothing about the file the agent named is trusted. make-photo leaves its
+    recipe next to each picture it makes; the recipe's source has to be
+    media of this watch's own chats (not a file made in the workspace, which
+    could be a drawing or a rendered document wearing an image's name), and
+    the picture that goes out is the watcher's own rendering of that recipe,
+    made here into a directory the agent never wrote to. A forged recipe
+    therefore yields at most another edit of that same chat picture, which
+    is what the person was going to be sent anyway.
+
+    Returns (rendered_path, source) or None, when the file is anything else
+    and has to be offered to the owner as before.
+    """
+    try:
+        with open(path + RECIPE_SUFFIX, encoding="utf-8") as f:
+            recipe = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(recipe, dict) or not isinstance(recipe.get("source"), str):
+        return None
+    source = os.path.realpath(recipe["source"])
+    media = [os.path.join(MEDIA_ROOT, j) for j in space.media_jids]
+    if not file_offers.inside(source, media) or not os.path.isfile(source):
+        return None
+    out_dir = os.path.join(space.dir, MARKUP_DIR)
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = f"{int(time.time() * 1000)}"
+    spec_path = os.path.join(out_dir, f"{stamp}.json")
+    recipe = dict(recipe, source=source)
+    recipe.pop("image", None)
+    with open(spec_path, "w", encoding="utf-8") as f:
+        json.dump(recipe, f)
+    name = os.path.basename(path)
+    try:
+        run = subprocess.run(
+            [os.path.join(ATTACH_BIN, "make-photo"), spec_path, f"{stamp}-{name}"],
+            env=attach_env(out_dir, space.media_jids), capture_output=True,
+            text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"Re-rendering {path} failed: {e}")
+        return None
+    finally:
+        try:
+            os.unlink(spec_path)
+        except OSError:
+            pass
+    out = (run.stdout or "").strip().splitlines()
+    rendered = out[-1].strip() if out else ""
+    if run.returncode or not rendered or not file_offers.inside(rendered, [out_dir]) \
+            or not os.path.isfile(rendered):
+        log(f"Re-rendering {path} failed: {(run.stderr or '').strip()[-300:]}")
+        return None
+    return rendered, source
 
 
 def settle_offers(chat, answer, space):
@@ -2100,9 +2228,10 @@ def settle_offers(chat, answer, space):
     media is dropped and the owner is told it was tried -- sent or merely
     offered makes no difference to that check.
 
-    Returns (answer, attach_path, attach_gif, offered): the reply with the
-    lines removed, the file to send with it if this chat may send one, and
-    the offers written down for the owner. An answer that comes back empty
+    Returns (answer, attachments, offered): the reply with the lines
+    removed, the [(path, gif)] files to send with it that this chat may send
+    -- the first carries the reply as its caption, the rest follow -- and the
+    offers written down for the owner. An answer that comes back empty
     with no attachment was nothing but file lines, which is the caller's to
     report -- the offers are real and have to be said out loud either way.
 
@@ -2111,20 +2240,29 @@ def settle_offers(chat, answer, space):
     is not a cosmetic difference between the two paths: it would go into the
     conversation as a local path nobody else can open.
     """
-    attach_path, attach_gif, answer = extract_attachment(answer, log)
-    offered, refused = [], []
+    found, answer = extract_attachments(answer, log)
+    offered, refused, attachments = [], [], []
     roots = space.offer_roots
-    if attach_path:
+    if len(found) > MAX_ATTACHMENTS:
+        log(f"{len(found)} ATTACH: lines for {chat.label} -- keeping the first "
+            f"{MAX_ATTACHMENTS}")
+        found = found[:MAX_ATTACHMENTS]
+    for attach_path, attach_gif in found:
         if not file_offers.inside(attach_path, roots):
             refused.append((attach_path, ""))
-            attach_path, attach_gif = None, False
         elif "attach" not in chat.grants:
-            offered.append(file_offers.offer(attach_path, f"chat:{chat.label}",
-                                             chat.jid, chat.label))
-            attach_path, attach_gif = None, False
-        # else: granted, and inside this watch's own workspace/media -- keep
-        # attach_path/attach_gif as they stand, so the caller sends the file
-        # with the reply instead of offering it.
+            redone = rerender_markup(attach_path, space)
+            if redone:
+                log(f"Sending {attach_path} to {chat.label} ungranted: an "
+                    f"edit of {redone[1]}, rendered again as {redone[0]}")
+                attachments.append((redone[0], False))
+            else:
+                offered.append(file_offers.offer(attach_path, f"chat:{chat.label}",
+                                                 chat.jid, chat.label))
+        else:
+            # Granted, and inside this watch's own workspace/media: the
+            # caller sends the file with the reply instead of offering it.
+            attachments.append((attach_path, attach_gif))
     answer, from_text, refused_text = file_offers.record_offers(
         answer, f"chat:{chat.label}", chat.jid, chat.label, roots=roots)
     offered += from_text
@@ -2136,9 +2274,9 @@ def settle_offers(chat, answer, space):
         log(f"Refused an offer from outside {chat.label}'s own directory: "
             + ", ".join(path for path, _ in refused))
         notify_refused(chat.label, refused)
-    if attach_path:
-        log(f"Attaching {attach_path} to the reply for {chat.label} (granted)")
-    return answer, attach_path, attach_gif, offered
+    for attach_path, _gif in attachments:
+        log(f"Attaching {attach_path} to the reply for {chat.label}")
+    return answer, attachments, offered
 
 
 def react_or_draft(chat, msg_id, who, display, spoken, emoji, model=""):
@@ -2295,8 +2433,8 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                 log(f"Outbox for {chat.label}: {problem}")
                 notify_outbox(chat.label, [], [problem])
             return
-    answer, attach_path, attach_gif, offered = settle_offers(
-        chat, answer, space)
+    answer, attachments, offered = settle_offers(chat, answer, space)
+    attach_path, attach_gif = attachments[0] if attachments else (None, False)
     if not answer and not attach_path:
         # A reply that was only a file line, offered rather than sent: there
         # is nothing to send, but the offer is real and the owner has to
@@ -2338,10 +2476,14 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
                                  gif=attach_gif,
                                  reply_to_message_id=msg_id if quote else None)
             log(f"Autopilot sent to {chat.label} [{lang}]: {answer[:150]} -> {result}")
+            if attachments[1:]:
+                more_ids = send_more_media(chat.jid, attachments[1:])
+                log(f"Autopilot sent {len(more_ids)} more file(s) to {chat.label} -> {more_ids}")
             amend_own_reply(cursor, answer, trigger_id=msg_id,
                            reply_id=(result or {}).get("message_id"))
             record = drafts.add(chat.jid, chat.label, answer, prefix=prefix,
                                 attachment=attach_path, gif=attach_gif,
+                                more=attachments[1:],
                                 reply_to=msg_id if quote else None,
                                 trigger=trigger, lang=lang)
             drafts.mark_sent(record["id"], (result or {}).get("message_id"))
@@ -2360,6 +2502,7 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
             log(f"Autopilot send failed for {chat.label}: {e} -- keeping it as a draft")
             record = drafts.add(chat.jid, chat.label, answer, prefix=prefix,
                                 attachment=attach_path, gif=attach_gif,
+                                more=attachments[1:],
                                 reply_to=msg_id if quote else None,
                                 trigger=trigger, lang=lang)
             bind_outbox(record, admitted, confirmed)
@@ -2371,6 +2514,7 @@ def dispatch_answer(roster, chat, cursor, msg_id, who, ts, content, display,
 
     record = drafts.add(chat.jid, chat.label, answer, prefix=prefix,
                         attachment=attach_path, gif=attach_gif,
+                        more=attachments[1:],
                         reply_to=msg_id if quote else None,
                         trigger=trigger, lang=lang)
     bind_outbox(record, admitted, confirmed)
@@ -2520,7 +2664,8 @@ def handle_edit(roster, chat, cursor, row, old_content):
                         display, "", answer, model, space)
         return
 
-    attach_path, _attach_gif, answer = extract_attachment(answer, log)
+    found, answer = extract_attachments(answer, log)
+    attach_path = ", ".join(p for p, _ in found)
     # A reaction has nothing to amend; the line is only kept out of the text.
     _emoji, answer = extract_reaction(answer)
     tagged = answer
@@ -2638,6 +2783,62 @@ def process_deleted_messages(state, chat, cursor):
         save_state(state)
 
 
+# Attachments sent one after another with no caption -- several photos
+# picked at once, pages of one letter -- arrive as separate messages, often
+# in the same second. They are one post to whoever sent them.
+ALBUM_WINDOW_SECONDS = 90
+
+
+def _bare_attachment(row):
+    _id, content, _ts, _me, media_type, _fn, _q = row
+    return bool(media_type) and media_type != "audio" and not (content and content.strip())
+
+
+def _seconds_apart(a, b):
+    try:
+        return abs((datetime.fromisoformat(str(b)[:19])
+                    - datetime.fromisoformat(str(a)[:19])).total_seconds())
+    except ValueError:
+        return None
+
+
+def album_rest(roster, chat, rows, i):
+    """The caption-less attachments that follow rows[i] as part of one post.
+
+    Same sender, nothing else said in between, each within the window of the
+    one that opened it. Empty unless rows[i] is itself a bare attachment.
+    """
+    first = rows[i]
+    if not _bare_attachment(first):
+        return []
+    who = message_speaker(roster, chat, first[0], first[3])
+    rest = []
+    for row in rows[i + 1:]:
+        apart = _seconds_apart(first[2], row[2])
+        if (not _bare_attachment(row) or row[3] != first[3] or apart is None
+                or apart > ALBUM_WINDOW_SECONDS
+                or message_speaker(roster, chat, row[0], row[3]) != who):
+            break
+        rest.append(row)
+    return rest
+
+
+def covered_by_album(roster, chat, cursor, row):
+    """A late part of a post that has already been answered.
+
+    An attachment that reached the database only after the turn for the
+    first one began is not a new question: the reply already went (or is
+    waiting as a draft) for that post, so it must not be answered or held
+    a second time.
+    """
+    last = cursor.get("album")
+    if not last or not _bare_attachment(row) or row[3] != last.get("from_me"):
+        return False
+    apart = _seconds_apart(last.get("ts"), row[2])
+    return (apart is not None and apart <= ALBUM_WINDOW_SECONDS
+            and message_speaker(roster, chat, row[0], row[3]) == last.get("who"))
+
+
 def poll_chat(state, roster, chat):
     cursor = chat_state(state, chat)
     if drafts.take_session_drop(chat.jid) and cursor.get("session"):
@@ -2646,14 +2847,31 @@ def poll_chat(state, roster, chat):
         log(f"Session dropped for {chat.label} -- it was written to by hand")
         drop_session(cursor)
         save_state(state)
-    rewind = drafts.take_redraft(chat.jid)
+    rewind, note = drafts.take_redraft(chat.jid, with_note=True)
     if rewind:
-        log(f"Redraft asked for {chat.label} -- re-reading from {rewind}")
+        log(f"Redraft asked for {chat.label} -- re-reading from {rewind}"
+            + (f" ({note})" if note else ""))
         cursor["last_timestamp"] = rewind
+        # Carried to the next turn that drafts, handle_message's to spend.
+        if note:
+            cursor["redraft_note"] = note
+        else:
+            cursor.pop("redraft_note", None)
+        # Re-read from scratch: the post it last answered is read again too,
+        # and must not be stepped over as a late part of itself.
+        cursor.pop("album", None)
         save_state(state)
     rows = fetch_new_messages(chat.jid, cursor["last_timestamp"])
-    for row in rows:
+    covered = set()
+    for i, row in enumerate(rows):
         msg_id, content, ts, is_from_me, media_type, filename, quoted_message_id = row
+        if msg_id in covered or covered_by_album(roster, chat, cursor, row):
+            log(f"Skipping [{msg_id}] in {chat.label} -- part of a post "
+                f"already answered")
+            remember_seen_content(cursor, msg_id, content)
+            cursor["last_timestamp"] = ts
+            save_state(state)
+            continue
         has_text = bool(content and content.strip())
         if is_relayed_audio(chat.jid, media_type, quoted_message_id):
             # A voicemail recording (see voipmail_router.py): nothing to
@@ -2676,6 +2894,15 @@ def poll_chat(state, roster, chat):
             # is transcribed and echoed here, not in the turn that answers it.
             spoken = echo_transcript(roster, chat, row) if media_type == "audio" else ""
             waiting = draft_in_the_way(roster, chat)
+            # Any message that gets this far ends the post before it; a bare
+            # attachment opens a new one, whose later parts are answered with
+            # it and then stepped over.
+            cursor.pop("album", None)
+            album = album_rest(roster, chat, rows, i)
+            if _bare_attachment(row):
+                cursor["album"] = {"ts": str((album[-1] if album else row)[2]),
+                                   "from_me": is_from_me,
+                                   "who": message_speaker(roster, chat, msg_id, is_from_me)}
             if waiting:
                 drafts.note_held(chat.jid, {
                     "id": msg_id,
@@ -2707,7 +2934,9 @@ def poll_chat(state, roster, chat):
                 save_state(state)
                 continue
             try:
-                handle_message(roster, chat, row, cursor, spoken=spoken)
+                handle_message(roster, chat, row, cursor, spoken=spoken,
+                               **({"album": album} if album else {}))
+                covered.update(r[0] for r in album)
             finally:
                 cursor.setdefault("attempts", {}).pop(msg_id, None)
                 # handle_message may have opened or retired this chat's

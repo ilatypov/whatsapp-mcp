@@ -47,8 +47,8 @@ class Sent:
         self.calls = []
 
     def __call__(self, text, media_path=None, gif=False,
-                 reply_to_message_id=None):
-        self.calls.append((text, reply_to_message_id))
+                 reply_to_message_id=None, prefix=""):
+        self.calls.append((prefix + text, reply_to_message_id))
         return {"success": True}
 
 
@@ -75,12 +75,12 @@ def echo(tag="[o] ", desc='transcript: "call the office"', lane=None,
 
 
 class EchoTest(unittest.TestCase):
-    def test_the_words_go_back_under_the_lanes_own_tag(self):
+    def test_the_lanes_tag_follows_the_mark(self):
         words, sent = echo(tag="[o] ")
         self.assertEqual(words, "call the office")
         self.assertEqual(len(sent.calls), 1)
         text, quoted = sent.calls[0]
-        self.assertEqual(text, '[o] \U0001f3a4\n> call the office')
+        self.assertEqual(text, '\U0001f3a4 [o]\n> call the office')
         # Quoting the recording, so the words sit under the audio.
         self.assertEqual(quoted, "m1")
 
@@ -91,7 +91,7 @@ class EchoTest(unittest.TestCase):
     def test_a_transcript_is_unwrapped_for_a_person_to_read(self):
         # 'transcript: "..."' is the shape a prompt wants, not a chat.
         _words, sent = echo(desc='transcript: "да, я дома"')
-        self.assertEqual(sent.calls[0][0], '[o] \U0001f3a4\n> да, я дома')
+        self.assertEqual(sent.calls[0][0], '\U0001f3a4 [o]\n> да, я дома')
 
     def test_a_description_in_another_shape_is_taken_as_the_words(self):
         words, sent = echo(desc="just the words")
@@ -103,7 +103,7 @@ class EchoTest(unittest.TestCase):
         # whisper wrote needs its own; spacing inside one is collapsed.
         _words, sent = echo(desc='transcript: "first  part\n  second part\n\n"')
         self.assertEqual(sent.calls[0][0],
-                         '[o] \U0001f3a4\n> first part\n> second part')
+                         '\U0001f3a4 [o]\n> first part\n> second part')
 
     def test_a_lecture_is_cut_rather_than_pasted_whole(self):
         long = "word " * 400
@@ -211,6 +211,8 @@ class InterjectionEchoTest(unittest.TestCase):
                                         lambda jid, since: rows), \
                 unittest.mock.patch.object(watcher, "claim_transcript_echo",
                                            lambda jid, mid: True), \
+                unittest.mock.patch.object(watcher, "transcript_already_echoed",
+                                           lambda jid, mid: False), \
                 unittest.mock.patch.object(watcher, "media_note",
                                            lambda *a, **k: "[a voice note]"), \
                 unittest.mock.patch.object(watcher, "download_media",
@@ -228,7 +230,7 @@ class InterjectionEchoTest(unittest.TestCase):
         extra, sent = self.collect([row("m1", "", media_type="audio")])
         self.assertEqual(extra, ["[a voice note]"])
         self.assertEqual(sent.calls,
-                         [('[o] \U0001f3a4\n> and the exhibits', "m1")])
+                         [('\U0001f3a4 [o]\n> and the exhibits', "m1")])
 
     def test_another_lanes_voice_note_is_not_echoed_either(self):
         # Nothing about it is ours to answer, and the main loop will echo it

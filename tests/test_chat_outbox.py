@@ -337,7 +337,7 @@ class DispatchTests(StoreCase):
                             ("amend_own_reply", lambda *a, **k: None),
                             ("language_samples", lambda *a, **k: []),
                             ("should_quote", lambda *a, **k: False),
-                            ("settle_offers", lambda chat, answer, space: (answer, None, False, [])),
+                            ("settle_offers", lambda chat, answer, space: (answer, [], [])),
                             ("_send_reply", self.bridge),
                             ("LOG_PATH", str(self.tmp / "watcher.log"))):
             p = unittest.mock.patch.object(fw, name, value)

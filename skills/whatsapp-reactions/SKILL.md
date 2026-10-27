@@ -38,7 +38,7 @@ A reaction draft shows in `wadraft drafts` as `[react 👍]`, `wadraft show <id>
 The direct watcher reads the user's reactions in the self-chat on its own replies and acts on them without a model call where it can:
 
 - 👍, ✅ or 👌 on a reply that asked "Reply GO to allow this command" is GO, exactly as if they had typed it.
-- 👍 on a friend-watcher draft notice (the one ending "send it with: wadraft send d7") sends that draft. Success shows as a ✅ on the notice; a failure is posted as wadraft's own output.
+- 👍 on any reply that reports a draft being made or changed sends the latest waiting version of it. That covers the friend watcher's notice ("send it with: wadraft send d7"), a lane's "queued as d7" or "replaced d5 with d6", and a [w] result from say, amend or answer. A reply counts as a report when a draft it names was created or changed in the hour before it went out, so a reply naming an old draft in passing is only acknowledged. If the named draft was dropped since (redraft, replace), the newest waiting draft for the same chat made after it is sent instead; if it was already sent, nothing happens. Success shows as a ✅ on the reply; a failure is posted as wadraft's own output. A lane that queues a draft should therefore name its id in the reply, so the user can send it with a thumbs-up.
 - Any reaction on a reply that ended with a question (or "Reply ...") is the user's answer: the lane that asked gets a turn with "(reacted 👍 to your message: ...)" as its prompt. Read the emoji as the answer -- 👍 yes, 👎 no -- and carry on.
 - Anything else is an acknowledgement. It costs no turn; the lane's next prompt starts with "Since your last reply the user reacted: ..." so it knows what landed. Do not reply to that line itself.
 
