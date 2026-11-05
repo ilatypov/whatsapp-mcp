@@ -12,7 +12,8 @@ StandardError=append:%h/whatsapp-mcp/voipmail_router.log
 
 # Run after every mail-sync rather than on a timer of its own: the sync is
 # what brings new voip.ms mail in, so checking at any other moment finds
-# nothing. WantedBy pulls this in when mail-sync starts; After= holds it until
+# nothing new in the mail; its poll of the SMS numbers rides along. WantedBy
+# pulls this in when mail-sync starts; After= holds it until
 # the oneshot sync has finished, and it runs even if the sync failed.
 [Install]
 WantedBy=mail-sync.service

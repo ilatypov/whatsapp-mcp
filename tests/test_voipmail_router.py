@@ -1,8 +1,12 @@
 """voipmail_router: the deterministic routes, which spend no model call."""
 
+import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -10,6 +14,7 @@ import voipmail_router as vr  # noqa: E402
 
 CFG = {"own_numbers": ["2265550100"], "music_callers": ["CONSERVATORY"],
        "care_people": [], "inreach_numbers": ["4385550199"],
+       "sms_numbers": ["2265550100"],
        "self_jid": "self", "family_jid": "family",
        "caller_chats": {"4165550123": "friend@lid"},
        "family_callers": ["4085550100"], "family_words": ["Azat", "Азат"]}
@@ -85,6 +90,84 @@ class InreachTest(unittest.TestCase):
 
     def test_family_word_needs_a_word_start(self):
         self.assertFalse(vr.family_caller(sms("Hazat", caller="1"), CFG))
+
+
+
+class SmsPollTest(unittest.TestCase):
+    REC = {"id": "114144943", "date": "2026-11-05 13:25:29", "type": "1",
+           "did": "2265550100", "contact": "8555550199", "message": "hello",
+           "media": []}
+
+    def run_tool(self, returncode=0, stdout="[]", stderr=""):
+        done = subprocess.CompletedProcess([], returncode, stdout, stderr)
+        return mock.patch.object(vr.subprocess, "run", return_value=done)
+
+    def test_mail_copies_of_texts_are_dropped(self):
+        tsv = "\n".join("\t".join([c * 64, "2026-11-05T18:00:00Z", who, subject])
+                        for c, who, subject in (
+            ("a", "8555550199 <sms@voip.ms>",
+             "Message received from number 8555550199 to number 2265550100 [#CAQ]"),
+            ("c", "8555550199 <sms@voip.ms>",
+             "Message received from number 8555550199 to number 5195550111 [#CAR]"),
+            ("b", "Voicemail System <noreply@voipinterface.net>",
+             'New voicemail in mailbox 1 from "X" <8555550199>')))
+        with self.run_tool(stdout=tsv):
+            rows = vr.list_mail(14, CFG["sms_numbers"])
+        self.assertEqual(sorted(r["cid"][0] for r in rows), ["b", "c"])
+
+    def test_record_becomes_a_message(self):
+        msg = vr.sms_message(dict(self.REC, media=["https://x/a.jpg"]))
+        self.assertEqual(msg["cid"], "sms:114144943")
+        self.assertEqual(msg["caller"], "8555550199")
+        self.assertEqual(msg["when"], "Thu 5 Nov 2026 13:25")
+        self.assertEqual(msg["text"], "hello\nhttps://x/a.jpg")
+        self.assertIn("SMS from 855-555-0199", vr.render(msg, "self", ""))
+
+    def test_rows_come_oldest_first(self):
+        newer = dict(self.REC, id="2", date="2026-11-05 14:00:00")
+        with self.run_tool(stdout=json.dumps([newer, self.REC])):
+            rows = vr.poll_sms(14, CFG["sms_numbers"])
+        self.assertEqual([r["cid"] for r in rows], ["sms:114144943", "sms:2"])
+
+    def test_only_the_configured_numbers_are_relayed(self):
+        other = dict(self.REC, id="3", did="5195550111")
+        with self.run_tool(stdout=json.dumps([other, self.REC])):
+            rows = vr.poll_sms(14, CFG["sms_numbers"])
+        self.assertEqual([r["cid"] for r in rows], ["sms:114144943"])
+
+    def test_no_numbers_means_no_poll(self):
+        with self.run_tool() as run:
+            self.assertEqual(vr.sms_rows(14, set(), dict(CFG, sms_numbers=[]), False), [])
+        run.assert_not_called()
+
+    def test_gateway_text_still_routes_as_inreach(self):
+        msg = vr.sms_message(dict(self.REC, contact="4385550199",
+                                  message="Group Message: Camp inreachlink.com/gAb (41.1, -123.3) - JOHN DOE"))
+        route, essential = vr.classify(msg, CFG)
+        self.assertEqual(route, "inreach")
+        self.assertEqual(vr.inreach_key(essential), "inreach:gAb")
+
+    def test_failure_tells_the_owner_once_then_recovery_rearms(self):
+        import wa_watcher_common as common
+        seen = set()
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(vr, "STATE", Path(d) / "seen.json"), \
+                mock.patch.object(common, "send_reply") as send:
+            with self.run_tool(returncode=1, stderr="voipms-sms: getMMS: ip_not_enabled"):
+                self.assertEqual(vr.sms_rows(14, seen, CFG, False), [])
+                self.assertEqual(vr.sms_rows(14, seen, CFG, False), [])
+            send.assert_called_once()
+            self.assertIn("ip_not_enabled", send.call_args.args[2])
+            with self.run_tool():
+                vr.sms_rows(14, seen, CFG, False)
+            self.assertNotIn(vr.SMS_FAILING, seen)
+
+    def test_dry_run_tells_nobody(self):
+        import wa_watcher_common as common
+        with mock.patch.object(common, "send_reply") as send, \
+                self.run_tool(returncode=1, stderr="x"):
+            vr.sms_rows(14, set(), CFG, True)
+        send.assert_not_called()
 
 
 if __name__ == "__main__":

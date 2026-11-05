@@ -346,6 +346,8 @@ RAW_TOOLS = {
                "search download sync"),
     "photo": (os.path.join(PROJECT_DIR, "attachment_tools", "make-photo"), 300,
               "crop blur annotate"),
+    "sms": (os.path.expanduser("~/spells/bin/voipms-sms"), 120,
+            "read send numbers"),
 }
 # Short because the phone keyboard charges by the letter, and every line of
 # the help page has to fit WhatsApp's narrow monospace column.
@@ -644,8 +646,8 @@ SYSTEM_PROMPT_BASE = (
     "Every other local tool has the same modelless route in: a message the "
     "user prefixes \"" + lanes.RAW_PREFIX + ":\" is a command line run as "
     "typed, against a fixed list of this machine's tools -- transit, via, "
-    "waref, wadraft, ride, the mail store's mail-search and mail-show, and "
-    "the Drive sync -- with short aliases (`x: t next 4023`, `x: v status "
+    "waref, wadraft, ride, the mail store's mail-search and mail-show, sms, "
+    "and the Drive sync -- with short aliases (`x: t next 4023`, `x: v status "
     "84`, `x: m from:anna`) and `x: help` listing them. It is the general "
     "case of \"w:\" and \"r:\": no model reads the command and none reads "
     "the output, the user does. So when what they want is one command's "
@@ -915,6 +917,8 @@ DIRECT_SKILLS = (
      "buses, trains, the ION, VIA Rail, ride links"),
     ("gdrive-sync", os.path.join(_USER_SKILLS, "gdrive-sync"),
      "Google Drive search, download, sync"),
+    ("sms", os.path.join(_USER_SKILLS, "sms"),
+     "reading and sending text messages on the VoIP.ms numbers"),
     ("snap2pdf", os.path.join(_USER_SKILLS, "snap2pdf"),
      "phone photos of paper pages into one straightened, searchable PDF"),
     ("clean-savings", os.path.join(_USER_SKILLS, "clean-savings"),

@@ -5,8 +5,9 @@ voip.ms mails each voicemail with the recording attached as a WAV and its own
 speech-to-text in the body, mails each SMS to the DID as a short text, and
 mails a transcribed call as an HTML table of phrases, one row per phrase,
 each tagged with the digit of the speaker who said it.
-mail-sync pulls both into ~/mail; this reads what arrived since the last run
-and posts it to the chat it belongs in:
+mail-sync pulls these into ~/mail; this reads what arrived since the last run,
+asks the voip.ms API for the texts on the numbers in sms_numbers (and so
+ignores the mail copies of those), and posts each to the chat it belongs in:
 
   own      a call from one of the user's own numbers: transcript + audio to
            the self-chat (a note dictated to voicemail)
@@ -37,6 +38,7 @@ Who is who lives outside the repo, in ~/.config/voipmail/routes.json:
   {"care_jid": "...@lid", "care_people": ["..."],
    "family_people": ["the children"],
    "own_numbers": ["2265550100"], "music_callers": ["CONSERVATORY", "519..."],
+   "sms_numbers": ["our numbers whose texts are polled and relayed"],
    "inreach_numbers": ["the Garmin gateway number the texts come from"],
    "caller_chats": {"4165550100": "...@lid"},
    "family_callers": ["4085550100"], "family_words": ["Name", "Имя"]}
@@ -81,6 +83,11 @@ GARMIN_FROM = "no.reply.inreach@garmin.com"
 GARMIN_NO_NAME = "Required Name"
 # noreply@voip.ms also sends account notices; only these are messages.
 CALL_SUBJECT = "Your call transcription"
+# The mail copy of a text, which the poll of the API replaces.
+SMS_COPY_SUBJECT = re.compile(r"Message received from number \d+ to number (\d+)")
+SMS_TOOL = Path.home() / "spells" / "bin" / "voipms-sms"
+# In the seen list while the poll is failing, so the owner is told once.
+SMS_FAILING = "sms-poll-failing"
 LOOKBACK_DAYS = 14
 # The zone a relayed time is shown in. voip.ms writes voicemail and call
 # times in the account's own zone, which is this one; an SMS carries only
@@ -97,7 +104,7 @@ def load_config():
     cfg.setdefault("self_jid", os.environ.get("WHATSAPP_DIRECT_CHAT_JID"))
     cfg.setdefault("family_jid", os.environ.get("WHATSAPP_FAMILY_CHAT_JID"))
     for k in ("own_numbers", "music_callers", "care_people", "family_people",
-              "inreach_numbers", "family_callers", "family_words"):
+              "inreach_numbers", "family_callers", "family_words", "sms_numbers"):
         cfg.setdefault(k, [])
     cfg.setdefault("caller_chats", {})
     return cfg
@@ -117,7 +124,13 @@ def save_seen(seen):
     tmp.replace(STATE)
 
 
-def list_mail(days):
+def is_sms_copy(subject, numbers):
+    """True for the mail copy of a text to one of the polled numbers."""
+    m = SMS_COPY_SUBJECT.match(subject)
+    return bool(m) and any(same_number(m.group(1), n) for n in numbers)
+
+
+def list_mail(days, sms_numbers=()):
     since = (dt.date.today() - dt.timedelta(days=days)).isoformat()
     out = subprocess.run(
         [str(MAIL / "bin" / "mail-search"), "--from", FROM_RE, "--since", since,
@@ -129,19 +142,73 @@ def list_mail(days):
         if len(f) >= 4 and re.fullmatch(r"[0-9a-f]{64}", f[0]):
             if "noreply@voip.ms" in f[2] and not f[3].startswith(CALL_SUBJECT):
                 continue
+            if is_sms_copy(f[3], sms_numbers):
+                continue
             rows.append({"cid": f[0], "date": f[1], "from": f[2], "subject": f[3]})
     rows.sort(key=lambda r: r["date"])
     return rows
 
 
+def poll_sms(days, numbers):
+    """The texts received on `numbers` over `days`, as rows carrying their
+    message, oldest first. Raises if the API cannot be read; the script's
+    stderr is the reason."""
+    out = subprocess.run(
+        [str(SMS_TOOL), "read", "--json", "--received", "--days", str(days),
+         "--limit", "1000"],
+        capture_output=True, text=True, timeout=180)
+    if out.returncode:
+        raise RuntimeError(out.stderr.strip() or f"exit {out.returncode}")
+    rows = [{"cid": f"sms:{s['id']}", "date": s["date"], "msg": sms_message(s)}
+            for s in json.loads(out.stdout)
+            if any(same_number(s["did"], n) for n in numbers)]
+    rows.sort(key=lambda r: r["date"])
+    return rows
+
+
+def sms_message(rec):
+    """One record from the API -> the router's fields. An MMS has no words of
+    its own to spare, so its media links go along as text."""
+    text = "\n".join([rec.get("message") or ""] + list(rec.get("media") or []))
+    return {"cid": f"sms:{rec['id']}", "subject": "", "audio": None,
+            "kind": "sms", "caller_name": "", "caller": rec["contact"],
+            "when": local_time(rec["date"]), "duration": "",
+            "text": text.strip()}
+
+
+def sms_rows(days, seen, cfg, dry):
+    """poll_sms, telling the owner once when it starts failing: the mail
+    copies are ignored, so a poll that stays broken is otherwise silence.
+    What it missed is still relayed once it recovers, inside the lookback."""
+    if not cfg["sms_numbers"]:
+        return []
+    try:
+        rows = poll_sms(days, cfg["sms_numbers"])
+    except Exception as e:
+        print(f"{dt.datetime.now():%F %T} SMS poll failed: {e}", file=sys.stderr,
+              flush=True)
+        if SMS_FAILING not in seen and not dry:
+            from wa_watcher_common import RELAY_PREFIX, send_reply
+            send_reply(cfg["self_jid"], RELAY_PREFIX,
+                       f"SMS polling is failing, texts are not being relayed: {e}")
+            seen.add(SMS_FAILING)
+            save_seen(seen)
+        return []
+    if SMS_FAILING in seen and not dry:
+        seen.discard(SMS_FAILING)
+        save_seen(seen)
+    return rows
+
+
 def local_time(raw):
-    """Any of the three ways voip.ms writes a time -> "Wed 14 Oct 2026
-    10:22" in LOCAL_TZ. A time with an offset (the SMS Date header) is
-    converted; one without (voicemail, call) is already local. Anything
+    """Any of the ways voip.ms writes a time -> "Wed 14 Oct 2026 10:22" in
+    LOCAL_TZ. A time with an offset (the SMS Date header) is converted; one
+    without (voicemail, call, the API) is already local. Anything
     unrecognised is passed through as written."""
     raw = (raw or "").strip()
     t = None
-    for f in ("%B %d, %Y at %I:%M:%S %p", "%m/%d/%y %H:%M:%S"):
+    for f in ("%B %d, %Y at %I:%M:%S %p", "%m/%d/%y %H:%M:%S",
+              "%Y-%m-%d %H:%M:%S"):
         try:
             t = dt.datetime.strptime(raw, f)
             break
@@ -490,15 +557,18 @@ def main():
     a = ap.parse_args()
     cfg = load_config()
     seen = load_seen()
-    rows = [{"cid": a.cid}] if a.cid else list_mail(a.days)
     if a.seed:
-        save_seen(seen | {r["cid"] for r in list_mail(3650)})
+        save_seen(seen | {r["cid"] for r in list_mail(3650)}
+                  | {r["cid"] for r in poll_sms(a.days, cfg["sms_numbers"])})
         print(f"seeded {len(load_seen())} as seen")
         return
+    rows = ([{"cid": a.cid}] if a.cid else
+            list_mail(a.days, cfg["sms_numbers"])
+            + sms_rows(a.days, seen, cfg, a.dry_run))
     for r in rows:
         if r["cid"] in seen and not a.cid:
             continue
-        msg = parse(r["cid"])
+        msg = r.get("msg") or parse(r["cid"])
         route, essential = classify(msg, cfg)
         # The same inReach message can come as an SMS and as a mail: the
         # first to arrive is relayed, the other only marked seen.
