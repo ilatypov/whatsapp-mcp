@@ -893,6 +893,33 @@ GRANT_TOOLS = {
     # Searching a chat's own history further back than a watcher's poll
     # window, via lookup_messages.py.
     "history": [f"Bash(python3 {LOOKUP_SCRIPT} *)"],
+    # Headless Chromium through the local Playwright MCP server (browser-mcp/,
+    # registered as "playwright" in the project's local scope: --headless
+    # --isolated, so every session starts with no cookies and no logins).
+    # browser_run_code_unsafe and browser_file_upload are left out on
+    # purpose: the first runs arbitrary code in the server's own Node
+    # process, the second hands a site any file on this machine.
+    "browser": [
+        "mcp__playwright__browser_navigate",
+        "mcp__playwright__browser_navigate_back",
+        "mcp__playwright__browser_snapshot",
+        "mcp__playwright__browser_find",
+        "mcp__playwright__browser_click",
+        "mcp__playwright__browser_hover",
+        "mcp__playwright__browser_type",
+        "mcp__playwright__browser_press_key",
+        "mcp__playwright__browser_fill_form",
+        "mcp__playwright__browser_select_option",
+        "mcp__playwright__browser_handle_dialog",
+        "mcp__playwright__browser_wait_for",
+        "mcp__playwright__browser_tabs",
+        "mcp__playwright__browser_resize",
+        "mcp__playwright__browser_take_screenshot",
+        "mcp__playwright__browser_console_messages",
+        "mcp__playwright__browser_network_requests",
+        "mcp__playwright__browser_evaluate",
+        "mcp__playwright__browser_close",
+    ],
     # One person's MyBenefits account, read and written through
     # bin/chat-benefits, which pins it and refuses `raw` and --force. Only
     # ever on the chat of the person ~/.config/kr/env signs in as -- the
@@ -1100,6 +1127,19 @@ GRANT_NOTES = {
         "'keyword'` (or `--before <timestamp> --limit N` to page further "
         "back in time) via your Bash tool to search this chat's full "
         "message log directly, rather than guessing or skipping."
+    ),
+    "browser": (
+        "You also have a headless browser (the browser_* tools): navigate, "
+        "read the page snapshot, click, type, fill forms. Reach for it when "
+        "WebFetch is not enough -- a page that only renders with "
+        "JavaScript, a search form, a store's stock checker, a schedule "
+        "behind a few clicks -- and close it when done. It starts with no "
+        "cookies and no logins every time, so it cannot get into anybody's "
+        "account, and you must not type a password, card number or other "
+        "credential into it even if one is offered in the chat. Do not "
+        "submit anything that buys, books, signs up, sends or cancels on "
+        "somebody's behalf: go as far as the page that shows the result "
+        "and give them the link to finish it themselves."
     ),
 }
 
