@@ -9,17 +9,18 @@ reply reading "[claude] Failed to authenticate: OAuth session expired and could
 not be refreshed", which is the CLI's error text passed through as if it were
 an answer.
 
-Three things follow from that, and this module is all three:
+Four things follow from that, and this module is all three:
 
   - SIGNAL, don't just log. A failure nobody is told about is a failure that
     gets found days later.
   - WARN AHEAD. The credentials carry their own expiry timestamps, so the last
     working moment is knowable in advance. Reaching a user before the break is
     worth far more than reaching them after it.
-  - WARN ONLY ABOUT THE CREDENTIAL IN FORCE. Two credentials can sit on the
-    machine and only one is used; the other's clock breaks nothing. Warning
-    about it trains the reader to ignore the alert, and ends in a subject
-    line saying the watchers are down while they answer. See token_in_force().
+  - CHECK THE CREDENTIAL IN FORCE. The watchers run on the long-lived token
+    in the keyring, so that token is the only credential examined here. The
+    /login session is a person's at a terminal: its clock breaks nothing, and
+    probing with it on 2026-11-06 reported the watchers down, every six hours,
+    while they answered. See token_env().
   - USE A CHANNEL THAT SURVIVES THE FAILURE. WhatsApp is the obvious place to
     shout, and usually works -- Claude auth and WhatsApp auth fail
     independently. But "usually" is the wrong bar for the one message whose
@@ -66,7 +67,6 @@ HOME = Path(os.path.expanduser("~"))
 ROOT = Path(__file__).resolve().parent
 STATE_PATH = ROOT / "auth_alert_state.json"
 LOG_PATH = ROOT / "auth_alert.log"
-CREDENTIALS_PATH = HOME / ".claude" / ".credentials.json"
 MAIL_SEND = HOME / "mail" / "bin" / "mail-send"
 
 # The long-lived token minted by `claude setup-token`, kept in the login
@@ -76,29 +76,9 @@ MAIL_SEND = HOME / "mail" / "bin" / "mail-send"
 KEYRING_SERVICE = os.environ.get(
     "CLAUDE_TOKEN_KEYRING_SERVICE") or "claude-code-token/anthropic.com"
 
-# Both watcher units load this via EnvironmentFile=, so a line here is what
-# moves them onto the token -- but the line names the keyring entry rather than
-# carrying the token, and systemd/with-claude-token does the lookup at start.
-ENV_FILE = ROOT / ".env"
+# systemd/with-claude-token puts the token here for a watcher; the timer that
+# runs this check gets only .env, which names the keyring entry.
 TOKEN_ENV_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
-# What .env actually carries: the name of the keyring entry, not its value.
-KEYRING_ENV_VAR = "CLAUDE_TOKEN_KEYRING_SERVICE"
-
-
-def watcher_units():
-    """The watcher units shipped alongside this script, discovered rather than
-    listed: which watchers exist is a per-deployment choice, and a stale list
-    here would silently leave one running on the dead credential. Marker is
-    PartOf=whatsapp-mcp.service, the thing that makes a unit a watcher. Falls
-    back to the direct watcher if the directory is missing."""
-    units = []
-    for unit in sorted((ROOT / "systemd").glob("*.service")):
-        try:
-            if "PartOf=whatsapp-mcp.service" in unit.read_text().splitlines():
-                units.append(unit.name)
-        except OSError:
-            continue
-    return tuple(units) or ("direct-session.service",)
 
 
 # Warn while there is still time to act. Three days survives a weekend, which
@@ -192,136 +172,19 @@ def looks_like_auth_failure(text):
     return any(p in low for p in AUTH_FAILURE_PATTERNS)
 
 
-def _ms_to_epoch(value):
-    """Credential timestamps are epoch ms; tolerate seconds just in case."""
-    try:
-        n = int(value)
-    except (TypeError, ValueError):
-        return None
-    return n / 1000.0 if n > 1e11 else float(n)
-
-
-def _login_problem(severity, text, facts):
-    """A /login-only problem, dropped when that credential is not in use."""
-    if login_session_unused():
-        facts["login_session_unused"] = True
-        return [], facts
-    return [(severity, text)], facts
-
-
-def login_session_unused():
-    """True when the watchers are running on the long-lived keyring token.
-
-    The `/login` session and the `setup-token` token are alternative
-    credentials, not layers: whichever is in CLAUDE_CODE_OAUTH_TOKEN is the
-    one every `claude -p` uses, and the other one's clock then decides
-    nothing. Warning about an unused credential is how this alert ends up
-    mailing daily, and eventually saying the watchers are down while they are
-    answering perfectly well -- so when the token is in force the /login
-    session is reported as context and never as a problem. It is still read:
-    a human at a terminal uses it, and the facts are worth printing.
-
-    Liveness is not inferred from this. check_claude_live() makes a real call
-    with whatever credential is in force, so a dead token still fails loudly."""
-    return bool(token_in_force()[0])
-
-
-def token_in_force():
-    """Is the long-lived token the credential the watchers use? (bool, why).
-
-    Two ways it can be, and this process usually sees the second one. A
-    watcher is launched through systemd/with-claude-token, which reads the
-    keyring and puts the token in CLAUDE_CODE_OAUTH_TOKEN -- but this alert is
-    started by its own timer with only EnvironmentFile=.env, so the token
-    itself is not in its environment and looking for it alone would conclude
-    the watchers are on /login when they are not. What .env does carry is
-    CLAUDE_TOKEN_KEYRING_SERVICE, written by the switchover, naming where the
-    token lives; a token actually stored there is what the next watcher start
-    will use, so that is the honest test from out here."""
-    if os.environ.get(TOKEN_ENV_VAR):
-        return True, "CLAUDE_CODE_OAUTH_TOKEN is set in this environment"
-    if not os.environ.get(KEYRING_ENV_VAR):
-        return False, f"{KEYRING_ENV_VAR} is not set, so .env names no token"
-    token, note = keyring_token()
-    if not token:
-        return False, f"{KEYRING_SERVICE} is named but holds no token ({note})"
-    return True, f"the watchers start on the token at {KEYRING_SERVICE}"
-
-
-def check_claude_credentials(now=None):
-    """Expiry of the `/login` OAuth session, read straight from disk.
-
-    Silent whenever login_session_unused(): facts only, no problems.
-
-    Two clocks matter and they are not the same. accessToken.expiresAt lapses
-    every few hours and is refreshed silently -- it says nothing about health.
-    refreshTokenExpiresAt is the one that ends the session: once it passes,
-    there is nothing left to refresh with and every `claude -p` fails. So the
-    warning is driven by the refresh token, and the access token is reported
-    only as context."""
-    now = now or time.time()
-    problems = []
-    facts = {}
-    try:
-        with open(CREDENTIALS_PATH) as f:
-            creds = json.load(f)
-    except FileNotFoundError:
-        return _login_problem("failed", "no Claude credentials file; the CLI is logged out", facts)
-    except (OSError, json.JSONDecodeError) as exc:
-        return _login_problem("failed", f"cannot read Claude credentials: {type(exc).__name__}", facts)
-
-    oauth = creds.get("claudeAiOauth") or {}
-    if not oauth:
-        return _login_problem("failed", "credentials file has no claudeAiOauth section", facts)
-
-    access_at = _ms_to_epoch(oauth.get("expiresAt"))
-    session_at = _ms_to_epoch(oauth.get("refreshTokenExpiresAt"))
-    facts["subscription"] = oauth.get("subscriptionType")
-    if access_at:
-        facts["access_token_expires_at"] = access_at
-    if session_at:
-        facts["session_expires_at"] = session_at
-    if login_session_unused():
-        facts["login_session_unused"] = True
-
-    if session_at is None:
-        # No stated session expiry: nothing to warn ahead about, and saying so
-        # is better than silently reporting health we cannot see.
-        problems.append(("unknown", "credentials carry no refresh-token expiry"))
-    elif session_at <= now:
-        problems.append(("failed", "the /login session has expired and cannot refresh"))
-    elif session_at - now <= WARN_AHEAD_SECONDS:
-        problems.append(("expiring", f"the /login session expires {fmt_when(session_at, now)}"))
-
-    # The access token lapsing is normal, but if it is already stale AND we
-    # cannot refresh, the next turn is the one that breaks.
-    if access_at and access_at <= now and session_at and session_at <= now:
-        problems.append(("failed", "access token stale with no usable refresh token"))
-    if problems and login_session_unused():
-        return [], facts
-    return problems, facts
-
-
 def check_cli_token(now=None):
-    """Expiry of a long-lived `claude setup-token` token, if one is in use.
+    """Expiry of the long-lived `claude setup-token` token.
 
-    Separate from the /login session and easy to forget precisely because it
-    lasts so long. It is opaque, so the mint date recorded at the time we ran
-    setup-token is the only handle on it; without that record we can say it is
-    in use but not when it dies."""
+    Easy to forget precisely because it lasts so long. It is opaque, so the
+    mint date recorded at the time we ran setup-token is the only handle on
+    it; without that record we can say it is in use but not when it dies. A
+    token that cannot be found is check_claude_live's to report."""
     now = now or time.time()
     problems = []
     facts = {}
-    # Not just this process's environment: the watchers get the token from the
-    # keyring at start, so an entry named in .env is a token in use even
-    # though the timer that runs this check never sees its value. Without
-    # that, dropping the /login warning would leave no credential warnable at
-    # all -- the used one invisible and the unused one silenced.
-    in_force, why = token_in_force()
-    if not in_force:
+    if not token_env()[0]:
         return problems, facts
     facts["cli_token_in_use"] = True
-    facts["cli_token_why"] = why
 
     state = load_state()
     minted = state.get("cli_token_minted_at")
@@ -330,7 +193,7 @@ def check_cli_token(now=None):
         # An unrecorded mint date used to be reported as "unknown", which
         # mails about something nobody can answer: the token is opaque, so
         # the date is not recoverable, and a nag that cannot be acted on is
-        # the same noise the /login warning was. First sight is a sound lower
+        # only noise. First sight is a sound lower
         # bound -- the token cannot have been minted after this machine saw
         # it -- so record that, flagged as an estimate, and warn off it.
         minted = now
@@ -347,34 +210,6 @@ def check_cli_token(now=None):
     elif expires_at - now <= WARN_AHEAD_SECONDS:
         problems.append(("expiring", f"the long-lived CLI token expires {fmt_when(expires_at, now)}"))
     return problems, facts
-
-
-def auth_status(env=None, timeout=30):
-    """Run `claude auth status`, which answers as JSON. Returns (rc, payload, blob).
-
-    payload["authMethod"] is the useful part: "claude.ai" means the /login
-    session is what is in force, "oauth_token" means the long-lived token is.
-    That is the only way to tell from outside which credential the watchers
-    are actually running on, and so whether a transition has taken effect.
-
-    It is NOT a health check. Measured 2026-09-09: with a garbage token in
-    CLAUDE_CODE_OAUTH_TOKEN it still answers {"loggedIn": true} and exits 0,
-    because it reports what is configured locally and never asks the server.
-    A revoked-but-unexpired credential looks perfectly healthy here. Use
-    probe_claude() for liveness."""
-    try:
-        proc = subprocess.run(["claude", "auth", "status"], env=env,
-                              capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None, {}, "timed out"
-    except OSError as exc:
-        return None, {}, f"cannot run the claude CLI: {type(exc).__name__}"
-    blob = f"{proc.stdout}\n{proc.stderr}"
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        payload = {}
-    return proc.returncode, payload, blob
 
 
 def probe_claude(env=None, timeout=120):
@@ -438,12 +273,11 @@ def cli_breakage(timeout=30):
 
 
 def check_claude_live(timeout=120):
-    """Ask the server, which is the only check that cannot be stale.
+    """Ask the server, with the token the watchers run on, whether it works.
 
-    Two questions, deliberately separate: `claude auth status` says WHICH
-    credential is configured (local, free, and blind to revocation), and
-    probe_claude says whether it actually WORKS. Only the second can fail
-    the run."""
+    The only check that cannot be stale. The token goes into the probe's own
+    environment because a bare `claude -p` from this timer would fall through
+    to the /login session and report on that instead."""
     facts = {}
     if not shutil.which("claude"):
         return [("unknown", "the claude CLI is not on PATH")], facts
@@ -454,13 +288,11 @@ def check_claude_live(timeout=120):
         return [("broken", f"the claude CLI is installed but will not run ({broken}) "
                            "-- a broken install, not an auth problem")], facts
 
-    rc, payload, _ = auth_status()
-    if payload.get("authMethod"):
-        facts["auth_method"] = payload["authMethod"]
-    if payload.get("loggedIn") is False:
-        return [("failed", "the claude CLI reports it is logged out")], facts
+    env, note = token_env()
+    if not env:
+        return [("failed", f"the long-lived token cannot be read: {note}")], facts
 
-    ok, detail = probe_claude(timeout=timeout)
+    ok, detail = probe_claude(env=env, timeout=timeout)
     if ok is False:
         return [("failed", f"a live API call was rejected: {detail}")], facts
     if ok is None:
@@ -499,7 +331,7 @@ def check_all(now=None):
     """Every signal, worst-first. Returns (severity, problems, facts)."""
     now = now or time.time()
     problems, facts = [], {}
-    for fn in (check_claude_credentials, check_cli_token, check_whatsapp):
+    for fn in (check_cli_token, check_whatsapp):
         p, f = fn(now)
         problems += p
         facts.update(f)
@@ -546,7 +378,7 @@ def fmt_duration(seconds):
 # --------------------------------------------------------------------------
 
 def mint_auth_url(session="services", window="auth-reauth", timeout=45):
-    """Start a real login flow and return the URL it wants opened.
+    """Start a real `claude setup-token` flow and return the URL it wants opened.
 
     The flow cannot be completed by us -- it ends in a browser, on whatever
     device is reading the alert -- but it can be *started* here, and the
@@ -558,7 +390,7 @@ def mint_auth_url(session="services", window="auth-reauth", timeout=45):
     always explains what happened, since an alert that silently lacks its link
     is worse than one that says why."""
     if not shutil.which("tmux"):
-        return None, "tmux is not installed, so no login flow could be started"
+        return None, "tmux is not installed, so no setup-token flow could be started"
     if not shutil.which("claude"):
         return None, "the claude CLI is not on PATH"
 
@@ -571,7 +403,7 @@ def mint_auth_url(session="services", window="auth-reauth", timeout=45):
         capture_output=True, text=True)
     if started.returncode != 0:
         detail = (started.stderr or "").strip()[:120]
-        return None, f"could not start the login flow in tmux: {detail}"
+        return None, f"could not start the setup-token flow in tmux: {detail}"
 
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -583,11 +415,11 @@ def mint_auth_url(session="services", window="auth-reauth", timeout=45):
         # Prefer an authorize URL; fall back to any https URL the flow printed.
         for u in urls:
             if "authorize" in u or "oauth" in u:
-                return u.rstrip(".,)"), f"login flow waiting in tmux window {session}:{window}"
+                return u.rstrip(".,)"), f"setup-token flow waiting in tmux window {session}:{window}"
         if urls:
-            return urls[0].rstrip(".,)"), f"login flow waiting in tmux window {session}:{window}"
+            return urls[0].rstrip(".,)"), f"setup-token flow waiting in tmux window {session}:{window}"
 
-    return None, (f"the login flow started in tmux window {session}:{window} but "
+    return None, (f"the setup-token flow started in tmux window {session}:{window} but "
                   f"printed no URL within {timeout}s -- attach and read it there")
 
 
@@ -599,8 +431,7 @@ def record_token_mint(now=None):
 
 
 # --------------------------------------------------------------------------
-# Transition: move the watchers onto the long-lived token before the
-# /login session runs out
+# The long-lived token
 # --------------------------------------------------------------------------
 
 def keyring_token():
@@ -623,155 +454,18 @@ def keyring_token():
     return token, "found"
 
 
-def verify_token(token, timeout=60):
-    """Does this token actually work, right now?
+def token_env():
+    """The environment a probe needs to use the watchers' token. (env, note).
 
-    Checked before it is written anywhere. Installing an unverified token
-    would replace a credential that is merely expiring with one that does not
-    work at all -- turning a warning into an outage, which is the exact
-    opposite of the point.
-
-    This makes a real API call. An earlier version asked `claude auth status`,
-    which answers "logged in" for any syntactically plausible string and so
-    verified nothing at all."""
-    env = dict(os.environ, **{TOKEN_ENV_VAR: token})
-    ok, detail = probe_claude(env=env, timeout=timeout)
-    if ok is False:
-        return False, detail
-    if ok is None:
-        # Could not find out. Refuse rather than install on a maybe: the whole
-        # point of verifying is not to replace an expiring credential with a
-        # dead one.
-        return False, f"could not verify ({detail})"
-    return True, detail
-
-
-def read_env_file():
-    """Parse .env into an ordered list of (key, value) plus raw comment lines.
-
-    Rewritten rather than appended to, so a second transition replaces the
-    token instead of stacking a duplicate the shell would silently resolve by
-    last-wins while systemd resolved it the same way for different reasons."""
-    lines = []
-    try:
-        with open(ENV_FILE) as f:
-            lines = f.read().splitlines()
-    except FileNotFoundError:
-        pass
-    return lines
-
-
-def enable_keyring_token_in_env(service=KEYRING_SERVICE):
-    """Point .env at the keyring entry -- never write the token itself.
-
-    A token in .env would be a plaintext credential sitting on disk forever,
-    surviving in backups and in anything that ever copies the file. The
-    keyring already stores it properly, so .env records only WHERE it lives;
-    systemd/with-claude-token does the lookup at start, and the token exists
-    only in the service's environment block.
-
-    (The lookup cannot live in .env itself: systemd's EnvironmentFile= is a
-    literal KEY=value parser with no command substitution, so a $(...) there
-    would reach the watcher as that literal text. The relaunch scripts, which
-    source .env through the shell, would expand it -- and the two paths
-    disagreeing silently is worse than either.)"""
-    lines = read_env_file()
-    out, replaced = [], False
-    for line in lines:
-        # Drop any token that a previous version of this wrote, along with
-        # duplicate references: the file should end up naming the keyring once
-        # and holding no credential at all.
-        if re.match(rf"\s*(export\s+)?{TOKEN_ENV_VAR}\s*=", line):
-            continue
-        if re.match(rf"\s*(export\s+)?{KEYRING_ENV_VAR}\s*=", line):
-            if not replaced:
-                out.append(f"{KEYRING_ENV_VAR}={service}")
-                replaced = True
-            continue
-        out.append(line)
-    if not replaced:
-        if out and out[-1].strip():
-            out.append("")
-        out += [
-            "# Where the long-lived `claude setup-token` token lives. Set by",
-            "# auth_alert.py when the /login session neared expiry; the token",
-            "# itself stays in the keyring and is fetched at service start by",
-            "# systemd/with-claude-token.",
-            f"{KEYRING_ENV_VAR}={service}",
-        ]
-
-    tmp = ENV_FILE.with_suffix(".env.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("\n".join(out) + "\n")
-    os.replace(tmp, ENV_FILE)
-    os.chmod(ENV_FILE, 0o600)
-    return replaced
-
-
-def restart_watchers():
-    """Pick up the new environment. EnvironmentFile is read at start, so a
-    running watcher keeps the old credential until it is restarted.
-
-    `try-restart` rather than `restart`: a watcher that is deliberately stopped
-    must stay stopped. On 2026-10-05 a credential rotation used `restart` and
-    so started the retired family watcher, which then worked through three days
-    of backlog and posted six replies into that group."""
-    results = []
-    for unit in watcher_units():
-        try:
-            proc = subprocess.run(["systemctl", "--user", "try-restart", unit],
-                                  capture_output=True, text=True, timeout=120)
-            results.append((unit, proc.returncode == 0,
-                            (proc.stderr or "").strip()[:120]))
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            results.append((unit, False, type(exc).__name__))
-    return results
-
-
-def transition_to_cli_token(now=None, force=False):
-    """Move the watchers from the /login session onto the long-lived token.
-
-    The /login session is the credential that dies on a schedule; the token
-    minted by `claude setup-token` lasts about a year. Swapping to it before
-    the session lapses converts an outage into a no-op, and is something the
-    machine can do unattended at 3am -- which is the point, since that is when
-    expiries actually land.
-
-    Refuses to act unless the token verifies first, and reports what it did
-    either way. Returns (moved, note)."""
-    now = now or time.time()
-    rc, payload, _ = auth_status()
-    if not force and payload.get("authMethod") == "oauth_token":
-        return False, "already running on the long-lived token"
-
+    A watcher already has the token in its environment, put there by
+    systemd/with-claude-token. This check's timer does not, so it reads the
+    same keyring entry. env is None when there is no token to be had."""
+    if os.environ.get(TOKEN_ENV_VAR):
+        return dict(os.environ), "from this environment"
     token, note = keyring_token()
     if not token:
-        return False, f"no long-lived token to switch to: {note}"
-
-    ok, detail = verify_token(token)
-    if not ok:
-        return False, f"the stored long-lived token does not work ({detail}); not installing it"
-
-    replaced = enable_keyring_token_in_env()
-    state = load_state()
-    # The token is opaque, so its true mint date is unknowable from here. First
-    # sight is a lower bound, and recording it is what makes the year-out
-    # expiry warnable at all -- flagged as approximate so it is not mistaken
-    # for a real mint date.
-    state.setdefault("cli_token_minted_at", now)
-    state.setdefault("cli_token_mint_date_is_estimate", True)
-    state["cli_token_installed_at"] = now
-    save_state(state)
-
-    restarts = restart_watchers()
-    failed = [u for u, ok_, _ in restarts if not ok_]
-    verb = "re-pointed" if replaced else "pointed"
-    if failed:
-        return True, (f"{verb} .env at the keyring token, but could not restart: "
-                      f"{', '.join(failed)} -- they keep the old credential until restarted")
-    return True, (f"{verb} .env at the keyring token and restarted "
-                  f"{', '.join(u for u, _, _ in restarts)}")
+        return None, note
+    return dict(os.environ, **{TOKEN_ENV_VAR: token}), note
 
 
 # --------------------------------------------------------------------------
@@ -808,8 +502,7 @@ def should_email(state, severity, now=None, force=False):
     return False, f"{phase} rate limit, {fmt_duration(wait)} to go"
 
 
-def compose_message(severity, problems, facts, url, url_note, now=None,
-                    transition_note=None):
+def compose_message(severity, problems, facts, url, url_note, now=None):
     """The alert body. Same text by email and WhatsApp, so there is one story."""
     now = now or time.time()
     head = {
@@ -826,14 +519,7 @@ def compose_message(severity, problems, facts, url, url_note, now=None,
     if not problems:
         lines.append("  (no problems found)")
 
-    if transition_note:
-        lines += ["", f"  Automatic switchover: {transition_note}."]
-
-    if facts.get("session_expires_at"):
-        unused = " (unused)" if facts.get("login_session_unused") else ""
-        lines += ["", f"  /login session expires:  {fmt_when(facts['session_expires_at'], now)}{unused}"]
-    if facts.get("access_token_expires_at"):
-        lines.append(f"  access token expires:    {fmt_when(facts['access_token_expires_at'], now)}")
+    lines.append("")
     if facts.get("cli_token_expires_at"):
         approx = " (estimated)" if facts.get("cli_token_expiry_is_estimate") else ""
         lines.append(f"  CLI token expires:       {fmt_when(facts['cli_token_expires_at'], now)}{approx}")
@@ -861,8 +547,8 @@ def compose_message(severity, problems, facts, url, url_note, now=None,
             "  Open this authorization URL and finish signing in:",
             f"    {url}",
             f"  ({url_note}.",
-            "   That window is what turns your sign-in back into working",
-            "   credentials, so leave it running until it says it is done.)",
+            "   That window prints the new token when you are done; it then",
+            f"   goes into the keyring entry {KEYRING_SERVICE}.)",
         ]
     else:
         lines += ["", f"  No authorization URL could be minted: {url_note}."]
@@ -870,8 +556,8 @@ def compose_message(severity, problems, facts, url, url_note, now=None,
     lines += [
         "",
         f"  Or on {HOST_LABEL} directly:",
-        "    claude auth login          # sign in again",
-        "    claude setup-token         # mint a long-lived token instead",
+        "    claude setup-token         # mint a new long-lived token",
+        f"    python3 {NUDGE_PY} --record-token-mint",
         "",
         f"To ask for a fresh alert with a new URL (a 'nudge'), run this on {HOST_LABEL}:",
         "",
@@ -926,20 +612,7 @@ def alert(force=False, mint=True, now=None):
     severity, problems, facts = check_all(now)
     state = load_state()
 
-    # Try to fix it before reporting it. The /login session is the credential
-    # that dies on a schedule, and there is usually a long-lived token sitting
-    # in the keyring that does not -- so the useful thing to do at 3am is to
-    # switch over, then send mail saying so, rather than send mail asking a
-    # sleeping person to do what this could have done itself.
-    transition_note = None
-    if severity in ("failed", "expiring") and facts.get("auth_method") != "oauth_token":
-        moved, transition_note = transition_to_cli_token(now)
-        log(f"transition: {transition_note}")
-        if moved:
-            severity, problems, facts = check_all(now)
-            facts["transitioned"] = True
-
-    if severity == "ok" and not force and not facts.get("transitioned"):
+    if severity == "ok" and not force:
         # Clear the history so the next genuine failure is treated as fresh
         # and gets an immediate email rather than inheriting an old cooldown.
         if state.pop("first_alert_at", None) or state.pop("last_email_at", None):
@@ -949,25 +622,19 @@ def alert(force=False, mint=True, now=None):
             log("auth healthy")
         return 0
 
-    # A switchover is a one-off change of which credential is in force, and the
-    # next thing to expire is now a different clock. Worth saying once even
-    # though the rate limit would otherwise swallow it.
-    send, reason = should_email(state, severity, now,
-                               force or bool(facts.get("transitioned")))
+    send, reason = should_email(state, severity, now, force)
     url, url_note = (None, "not attempted")
-    if mint and (send or force) and not facts.get("transitioned") and severity != "broken":
+    if mint and (send or force) and severity != "broken":
         url, url_note = mint_auth_url()
 
-    body = compose_message(severity, problems, facts, url, url_note, now,
-                           transition_note=transition_note)
+    body = compose_message(severity, problems, facts, url, url_note, now)
     subject = {
         "broken": f"[{HOST_LABEL}] claude CLI is BROKEN -- WhatsApp watchers are down",
         "failed": f"[{HOST_LABEL}] Claude auth FAILED -- WhatsApp watchers are down",
-        "switched": f"[{HOST_LABEL}] Claude auth switched to the long-lived token",
         "expiring": f"[{HOST_LABEL}] Claude auth expires soon",
         "unknown": f"[{HOST_LABEL}] Claude auth could not be checked",
         "ok": f"[{HOST_LABEL}] Claude auth is healthy",
-    }["switched" if facts.get("transitioned") and severity == "ok" else severity]
+    }[severity]
 
     # WhatsApp first: when it works it is the fastest way to be seen, and its
     # result is worth recording either way.
