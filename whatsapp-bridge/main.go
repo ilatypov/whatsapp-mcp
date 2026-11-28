@@ -780,7 +780,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, store *MessageStore, recipien
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title: proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				// Without FileName the phone saves the download with no
+				// extension, and Android then finds no app to open it.
+				FileName:      proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -798,6 +801,16 @@ func sendWhatsAppMessage(client *whatsmeow.Client, store *MessageStore, recipien
 	// Quote the message this one answers, when the caller named one.
 	if replyToMessageID != "" {
 		attachQuote(msg, buildQuoteContext(client, store, recipientJID, replyToMessageID, logger), message)
+	}
+
+	// The phone app sends a captioned document wrapped in
+	// DocumentWithCaptionMessage, and a bare DocumentMessage carrying a
+	// caption downloads on Android but won't open. Wrap it the same way,
+	// after attachQuote, which looks for msg.DocumentMessage.
+	if msg.DocumentMessage != nil && msg.DocumentMessage.GetCaption() != "" {
+		msg = &waProto.Message{DocumentWithCaptionMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{DocumentMessage: msg.DocumentMessage},
+		}}
 	}
 
 	// Send message
